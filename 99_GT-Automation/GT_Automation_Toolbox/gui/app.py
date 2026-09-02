@@ -1,0 +1,116 @@
+import sys
+import os
+import tkinter as tk
+from tkinter import ttk
+from tkinter.scrolledtext import ScrolledText
+
+# Ensure project root is importable regardless of cwd
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from toolbox.config_loader import load_settings
+from toolbox.logging_setup import setup_logging
+from toolbox.progress import ProgressReporter
+
+from gui.tabs.component_tab import ComponentTab
+from gui.tabs.version_tab import VersionTab
+from gui.tabs.results_tab import ResultsTab
+from gui.tabs.delete_tab import DeleteTab
+from gui.tabs.piping_tab import PipingTab
+
+
+class App:
+
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        root.title("GT Automation Tool")
+        root.geometry("1050x820")
+
+        self._settings = load_settings()
+        self._cancel_ref: list = [False]
+        self._running = False
+
+        notebook = ttk.Notebook(root)
+
+        comp_tab    = ComponentTab(notebook, self)
+        version_tab = VersionTab(notebook, self)
+        results_tab = ResultsTab(notebook, self)
+        delete_tab  = DeleteTab(notebook, self)
+        piping_tab  = PipingTab(notebook, self)
+
+        notebook.add(comp_tab,    text="Component Creation")
+        notebook.add(version_tab, text="Version Update")
+        notebook.add(results_tab, text="Write Results")
+        notebook.add(delete_tab,  text="Delete Files")
+        notebook.add(piping_tab,  text="Piping Creation")
+
+        notebook.pack(expand=1, fill="both")
+
+        # Shared log panel — visible across all tabs
+        log_frame = tk.LabelFrame(root, text=" Log ", padx=4, pady=2)
+        log_frame.pack(fill="both", padx=8, pady=(0, 6))
+
+        self._log_panel = ScrolledText(
+            log_frame,
+            height=7,
+            state="disabled",
+            bg="#0D1520",
+            fg="#D8E4F0",
+            font=("Consolas", 9),
+            relief="flat",
+            wrap="word",
+        )
+        self._log_panel.pack(fill="both", expand=True)
+
+        tk.Button(
+            log_frame, text="Clear Log",
+            command=self._clear_log,
+            font=("Segoe UI", 8),
+        ).pack(anchor="e", padx=2, pady=2)
+
+        setup_logging(log_widget=self._log_panel)
+
+    # ------------------------------------------------------------------
+    # Interface used by tab modules
+    # ------------------------------------------------------------------
+
+    def is_running(self) -> bool:
+        return self._running
+
+    def start_run(self) -> None:
+        """Reset cancel flag and mark running. Call from main thread before spawning worker."""
+        self._cancel_ref = [False]
+        self._running = True
+
+    def finish_run(self) -> None:
+        """Mark run complete. Call from worker thread's finally block."""
+        self._running = False
+
+    def cancel(self) -> None:
+        self._cancel_ref[0] = True
+
+    def make_reporter(self, progress_bar, status_label) -> ProgressReporter:
+        return ProgressReporter(progress_bar, status_label, self._cancel_ref, self.root)
+
+    def show_result_window(self, title: str, results: list) -> None:
+        win = tk.Toplevel(self.root)
+        win.title(title)
+        win.geometry("950x500")
+
+        cols = ("Supplier", "PDM", "Component", "Result")
+        tree = ttk.Treeview(win, columns=cols, show="headings")
+        for c in cols:
+            tree.heading(c, text=c)
+            tree.column(c, width=200)
+        for r in results:
+            tree.insert("", "end", values=(
+                r.get("supplier"), r.get("pdm"),
+                r.get("component"), r.get("error") or r.get("status"),
+            ))
+        tree.pack(fill="both", expand=True)
+
+    # ------------------------------------------------------------------
+
+    def _clear_log(self) -> None:
+        self._log_panel.configure(state="normal")
+        self._log_panel.delete("1.0", "end")
+        self._log_panel.configure(state="disabled")

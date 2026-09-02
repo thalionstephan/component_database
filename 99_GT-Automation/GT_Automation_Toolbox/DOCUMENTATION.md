@@ -1,0 +1,922 @@
+# GT Automation Toolbox — Documentation
+
+**Version:** August 2026  
+**Platform:** Windows 10/11, Python 3.11+, GT-SUITE 2026
+
+---
+
+## Table of Contents
+
+1. [Overview](#1-overview)
+2. [Quick Start](#2-quick-start)
+3. [Configuration — settings.toml](#3-configuration--settingstoml)
+4. [Project Structure](#4-project-structure)
+5. [GUI Architecture](#5-gui-architecture)
+6. [Tool Reference](#6-tool-reference)
+   - [Tab 1 — Component Creation](#tab-1--component-creation)
+   - [Tab 2 — Version Update](#tab-2--version-update)
+   - [Tab 3 — Write Results](#tab-3--write-results)
+   - [Tab 4 — Delete Files](#tab-4--delete-files)
+   - [Tab 5 — Piping Creation](#tab-5--piping-creation)
+7. [Piping Creation — Deep Dive](#7-piping-creation--deep-dive)
+   - [Workflow Modes](#workflow-modes)
+   - [Phase 1 — Build: SolidWorks → YAML](#phase-1--build-solidworks--yaml)
+   - [YAML Blueprint Format](#yaml-blueprint-format)
+   - [Phase 2 — Automation: YAML → GT-SUITE GTSUB](#phase-2--automation-yaml--gt-suite-gtsub)
+   - [Combined Workflow Data Flow](#combined-workflow-data-flow)
+   - [Technical Notes](#technical-notes)
+8. [Extending the Toolbox](#8-extending-the-toolbox)
+9. [GT-SUITE API Reference](#9-gt-suite-api-reference)
+10. [Change Log](#10-change-log)
+
+---
+
+## 1. Overview
+
+The GT Automation Toolbox is a Python desktop application (Tkinter GUI) that automates repetitive tasks in GT-SUITE simulation workflows. Five tools are available as tabs in a single window.
+
+| Tab | Purpose |
+|-----|---------|
+| Component Creation | Generate GT-SUITE component models from an Excel mapping database |
+| Version Update | Batch-update version references in `.gtc` files across a folder tree |
+| Write Results | Extract scalar and time-series simulation results into Excel templates |
+| Delete Files | Clean up simulation output files by extension |
+| **Piping Creation** | Build GT-SUITE piping sub-assemblies from SolidWorks assembly models |
+
+**System requirements:**
+- Python 3.11+ (`tomllib` used from stdlib; `tomli` as fallback on older versions)
+- GT-SUITE 2026 (for Component Creation, Write Results, Piping Automation)
+- SolidWorks (for Piping Creation — Build step only)
+- `GTIHOME` environment variable pointing to the GT-SUITE installation root
+- Windows (SolidWorks COM automation is Windows-only)
+
+**Python dependencies:** `pywin32`, `numpy`, `pandas`, `openpyxl`, `pyyaml`, `py4j`  
+All other dependencies (`tkinter`, `tomllib`, `re`, `threading`, `logging`) are stdlib.
+
+`py4j` must match the gateway jar shipped with the GT-SUITE install it talks to — for GT-SUITE 2026 that is `py4j-0.10.9.7.jar` (in `%GTIHOME%\v2026\GTsuite\ext\libs\`), so pin `py4j==0.10.9.7`. `gtisoft` is **not** a pip package: it is loaded out of `gtsuite.jar` via the `sys.path.append(...)` of `%GTIHOME%\v2026\GTsuite\ext\gtsuite.jar` that each backend does before importing it, so it only requires a valid `GTIHOME` — never `pip install`.
+
+There is no `requirements.txt`; the project venv (`.venv/`) is populated directly.
+
+---
+
+## 2. Quick Start
+
+```
+cd GT_Automation_Toolbox
+python gui_runner.py
+```
+
+The window opens at 1050 × 820 px. The shared log panel at the bottom streams all activity from every tab in real time (colour-coded: INFO white, WARNING amber, ERROR red).
+
+To cancel any running operation, click the **Cancel** button. Progress is checked at each iteration; the worker thread exits cleanly after the current step completes.
+
+---
+
+## 3. Configuration — settings.toml
+
+Edit `settings.toml` in the project root to configure paths and ports for your machine. The GUI pre-fills all Entry widgets from this file on startup. Changes in the GUI are runtime-only and are not written back to the file.
+
+```toml
+[paths]
+root_dir    = "D:/component-database"
+mapping     = "D:/.../VariableMapping.xlsx"
+write_base  = "D:/.../write_results"
+glx_bol     = "C:/.../PipeDiams.glx"
+glx_eol     = ""
+
+[gt_suite]
+port_ise    = 25333   # GT-ISE application port
+port_post   = 25335   # GT-POST application port
+
+[project]
+name         = "Nazara"
+pid_revision = "V02"
+pid_number   = "00"
+
+[piping]
+sw_exe         = "C:/Program Files/SOLIDWORKS Corp/SOLIDWORKS/SLDWORKS.exe"
+output_dir     = ""   # Directory where YAML blueprints are saved
+template_gtsub = ""   # Path to PipingAutomation.gtsub template
+component_lib  = ""   # Path to PipingComponentLibrary.gto
+fluid_lib      = ""   # Path to FluidProperties.gto
+port_piping    = 25125
+```
+
+Settings are loaded via `toolbox/config_loader.py` which exposes a `Settings` dataclass. All downstream modules that need configuration import via `load_settings()`, never by reading the file directly.
+
+---
+
+## 4. Project Structure
+
+```
+GT_Automation_Toolbox/
+│
+├── gui_runner.py                  Entry point — 9-line launcher
+├── settings.toml                  Machine-specific configuration
+│
+├── gui/                           GUI layer
+│   ├── __init__.py
+│   ├── app.py                     App class: root window, notebook, log panel
+│   └── tabs/
+│       ├── __init__.py
+│       ├── component_tab.py       Tab 1 — Component Creation
+│       ├── version_tab.py         Tab 2 — Version Update
+│       ├── results_tab.py         Tab 3 — Write Results
+│       ├── delete_tab.py          Tab 4 — Delete Files
+│       └── piping_tab.py          Tab 5 — Piping Creation
+│
+├── pytest.ini                     Test config (pythonpath, testpaths)
+├── tests/                         Hermetic test suite — no GT-SUITE/SolidWorks
+│   ├── README.md                  Scope, what's NOT covered, mutation-check rule
+│   ├── conftest.py                Fake GT parts/documents/gateway + fixtures
+│   ├── test_valve_logic.py        Gain equation matrix, NAMXYT, switch rate
+│   ├── test_session_teardown.py   License-seat release on success/failure/cancel
+│   ├── test_cancellation.py       OperationCancelled contract & propagation
+│   └── test_excel_cache.py        Memoised reads: equivalence + invalidation
+│
+├── toolbox/                       Shared infrastructure
+│   ├── __init__.py
+│   ├── config_loader.py           Settings dataclass + load_settings()
+│   ├── logging_setup.py           TkLogHandler, setup_logging()
+│   ├── excel_cache.py             Memoised Excel reads (read_sheet/read_mapping)
+│   └── progress.py                ProgressReporter + OperationCancelled
+│
+├── component_creation/
+│   ├── config.py
+│   └── core/
+│       └── component_creation_core.py
+│
+├── version_updated/
+│   └── core/
+│       └── model_update_core.py
+│
+├── write_results/
+│   └── Pipeline/
+│       ├── config.py
+│       ├── orchestrator.py
+│       ├── Models/                component.py, models.py
+│       ├── Population/            per-component-type populators
+│       ├── Results_Creation/      sensor_ts, summary, pipe tables
+│       ├── Results_Extraction/    glx reader, data_loader, merger
+│       └── Utils/                 errors, diagnostics, fs
+│
+├── delete_files/
+│   └── core/
+│       └── delete_files_core.py
+│
+├── piping_creation/               Piping automation (added 2026-07)
+│   ├── __init__.py
+│   └── core/
+│       ├── __init__.py
+│       ├── BuildGTModelFromSolidWorks.py  Original SolidWorks extraction script
+│       ├── PipingAutomation.py            Original GT-SUITE automation class
+│       ├── build_core.py                  GUI wrapper for the Build step
+│       ├── automation_core.py             HeadlessPipingAutomation (configurable ports/paths)
+│       └── orchestrator.py               PipingOrchestrator — defines run_build/run_automation/
+│                                          run_full, but run_full() is not actually called anywhere;
+│                                          the real Build/Automation/Combined dispatch lives in
+│                                          gui/tabs/piping_tab.py (see Section 7)
+│
+└── controller_parameter_creation/ Standalone script, not wired into any GUI tab
+    └── PID_Controller-Parameter_v02.py
+```
+
+`write_results/main.py` also exists at the package root (separate from the `Pipeline/` subtree above).
+
+---
+
+## 5. GUI Architecture
+
+### App class (`gui/app.py`)
+
+The `App` class owns the root window and provides the interface used by all tabs:
+
+```python
+app.is_running() -> bool           # True if any tool is active
+app.start_run()                    # Resets cancel flag, marks running (main thread)
+app.finish_run()                   # Marks idle (worker thread finally block)
+app.cancel()                       # Sets cancel flag; worker exits at next check
+app.make_reporter(pb, lbl)         # Returns a ProgressReporter bound to this run
+app.show_result_window(title, rows) # Opens a Treeview result popup
+```
+
+### Tab pattern
+
+Every tab is a `ttk.Frame` subclass. The lifecycle is identical across all tabs:
+
+```
+_start() [main thread]
+  ├── check app.is_running() — warn and return if busy
+  ├── app.start_run()
+  └── threading.Thread(target=_run, daemon=True).start()
+
+_run() [worker thread]
+  ├── reporter = app.make_reporter(progress_bar, status_label)
+  ├── ... call backend function(s) with reporter.update as progress_callback ...
+  ├── messagebox.showinfo("Done", ...)
+  except Exception:
+  │   messagebox.showerror("Error", str(e))
+  finally:
+      app.finish_run()
+      re-enable run button
+```
+
+### Thread safety
+
+- Tkinter widget state is only modified from the main thread via `root.after(0, fn)`
+- `ProgressReporter.update()` calls `root.update_idletasks()` after updating the bar and label
+- Cancellation uses a `_cancel_ref = [False]` mutable list; `reporter.is_cancelled()` reads `[0]`
+- py4j (GT-SUITE Java bridge) DEBUG logs are suppressed at WARNING level in `setup_logging()` to prevent the Tkinter event queue from flooding
+
+### Cancellation
+
+`ProgressReporter.update()` raises when the cancel flag is set, so any backend that calls `progress_callback` regularly gets cancellation "for free" without needing an explicit `cancel_callback` parameter. **How responsive Cancel actually is therefore depends entirely on how often each backend calls the callback** — that is the thing to check when adding a new tool.
+
+**`OperationCancelled` (added 2026-08):** `update()` previously raised a bare `RuntimeError("User cancelled")`, which was indistinguishable from a genuine failure. It now raises `toolbox.progress.OperationCancelled`, a `RuntimeError` subclass — so every pre-existing `except RuntimeError` / `except Exception` handler behaves exactly as before, while code that cares can tell a deliberate cancellation apart from an error. Two things use that:
+
+1. **Component Creation / Write Results / Version Update tabs** catch it ahead of their generic `except Exception` and show an informational "Cancelled" message instead of a red error dialog for something the user explicitly asked for.
+2. **`extracting_data()`** (Component Creation) re-raises it. Its blanket `except Exception` exists so one bad component can't abort the whole run — but the Postprocess-step `progress_callback` is invoked *inside* that `try`, so clicking Cancel there was being swallowed and the run simply continued to the next component. Verified both directions: a cancellation now propagates, and an unrelated per-component exception is still swallowed so the run degrades gracefully.
+
+Because cancellation now propagates as an exception through backends whose GT sessions are closed in a `finally` (all of Component Creation, Write Results, Version Update, and Piping Automation as of 2026-08), cancelling no longer leaks a license seat either.
+
+**Per-tool responsiveness:**
+
+| Tab | Cancel granularity |
+|---|---|
+| Delete Files | Best — explicit `cancel_callback`, checked before every file |
+| Version Update | Per file |
+| Component Creation | Per component (several calls each: Create GTC / Create GTM / Run Simulation / Postprocess) |
+| Write Results | Per component in the write phase (**improved 2026-08** — was 3–6 calls for the *entire* pipeline, so Cancel could hang for a whole phase) |
+| Piping Creation | Weakest — only 2–3 checkpoints, all *between* Build and Automation. Neither `BuildGTModelFromSolidWorks` nor `PipingAutomation.process_yaml_data()` takes a progress/cancel callback, so neither phase can be interrupted while running |
+
+### Logging
+
+`setup_logging()` is called once in `App.__init__`. It adds a `StreamHandler` (console) and a `TkLogHandler` (log panel) to the root logger. Every module uses the standard pattern:
+
+```python
+import logging
+logger = logging.getLogger(__name__)
+logger.info("...")
+```
+
+The `TkLogHandler` routes each record through `widget.after(0, ...)` — safe from worker threads — and colour-codes by level:
+
+| Level | Colour |
+|-------|--------|
+| DEBUG | `#6A84A0` muted blue-grey |
+| INFO | `#D8E4F0` near-white |
+| WARNING | `#F0A940` amber |
+| ERROR | `#F06060` red |
+| CRITICAL | `#FF4444` bold red |
+
+---
+
+## 6. Tool Reference
+
+### Tab 1 — Component Creation
+
+**Purpose:** Create GT-SUITE component models (`.gtc` or `.gtsub`) from a component database and an Excel variable-mapping file.
+
+**Inputs:**
+- Root folder — top-level directory of the component database
+- Variable mapping file — `VariableMapping.xlsx`
+- Component type checkboxes — select which categories to process
+- GT-ISE port (pre-filled from `settings.toml`, default 25333)
+
+**Backend:** `component_creation/core/component_creation_core.run_model_generation()`
+
+The function connects to a running GT-ISE instance, reads the mapping spreadsheet, iterates over selected component types, and sets attribute values via the GT-SUITE API. Results (component name, PDM, status) are shown in a popup Treeview when complete.
+
+**Component database → folder mapping:** each selectable component type maps to one fixed subfolder name under the root directory (see `component_type_path()` in `component_creation_core.py`), e.g. `4_CheckValve` → `CV`, `15_Sensor` → `F`. The folder-name numeric prefixes are not consistently zero-padded or aligned with the GUI's internal selection key (e.g. key `"8"` → folder `9_ThrottleValve` → short name `TV`) — this is intentional/consistent between `component_tab.py`'s `_COMPONENT_MAP` and `component_type_path()`, just not a tidy 1:1 numbering. The folder immediately inside each component-type folder is normally treated as a supplier name; `05_Filter` has no supplier level and its Excel workbook sits directly inside it. `15_Sensor` (updated 2026-07) now splits first by sensor kind, with suppliers *and* the GTC/GTM templates nested one level deeper, inside the mass-flow subfolder:
+
+```
+15_Sensor/
+├── 1_MassFlowSensor/            ← only this kind is processed
+│   ├── F_Template-GTC.gtc       ← template, looked up here (fallback)
+│   ├── F_StandAlone.gtm         ← template, looked up here (fallback)
+│   ├── <Supplier A>/            ← F_<Supplier A>.xlsx lives here
+│   └── <Supplier B>/
+├── 2_TemperatureSensor/         ← excluded
+├── 3_PressureSensor/            ← excluded
+├── 4_HumiditySensor/            ← excluded
+└── 5_LevelSensor/               ← excluded
+```
+
+Only suppliers under `1_MassFlowSensor` are generated into GT-SUITE components; the other four sensor-kind folders are skipped entirely (logged as `[SKIP] Sensor type not supported: ...`). Support for the other sensor kinds is not yet implemented.
+
+**GT-ISE/GT-POST session lifecycle (fixed 2026-07):** `run_model_generation()` starts GT-ISE (`port_ise`) and attaches a GT-POST view to it (`Application.get_instance(application_type='gtpost', port=port_post, from_application=ise_app)`). The whole database walk and generation loop runs inside a `try/finally`; the `finally` always calls `_close_gt_sessions(ise_app, post_app)`, which closes every open document on both applications, releases the GT-POST adapter (`post_app.close()` — this only decrements a reference count, since it is a view *into* GT-ISE, not a separate process), and finally force-closes GT-ISE itself (`ise_app.close(force=True)`), which is what actually ends the process and frees its license seat.
+
+Previously the function never closed either application — not even on a successful run — so GT-ISE stayed running (and holding a license) after Component Creation finished. Since **Write Results** starts its own, separate GT-POST session on a different port, running it afterwards without closing the Component Creation session required a second license seat at the same time. `process_glx_file()`'s GLX-document close was similarly not exception-safe (a comparison/Excel-writing error would leave that document open); it is now wrapped in `try/finally` as well.
+
+**Template lookup (`find_templates()`):** for every component type, `<short_name>_Template-GTC.gtc` / `<short_name>_StandAlone.gtm` are looked up first in the component-database root, then as a fallback inside the component-type folder itself (`root`). For `F` (sensor) specifically, there is a second fallback: `root/1_MassFlowSensor/`, since the sensor templates are stored there rather than directly under `15_Sensor`.
+
+**Ball-valve template routing — `resolve_short_name()` (fixed 2026-07):** `PV` and `SV` components can physically be realized as a ball valve rather than a linear-lift actuator, in which case `find_templates()` must load the `BV` template files instead of the `PV`/`SV` ones. `resolve_short_name()` decides this by checking whether the supplier's `"Max. valve angle"` row actually has a value, not merely whether the row label is present — both `"Max. valve lift"` and `"Max. valve angle"` exist as fixed rows in every PV/SV supplier sheet, with only the one that applies filled in, so a presence-only check matched every sheet and routed every PV/SV to the `BV` template regardless of how it was actually realized.
+
+`resolve_short_name()`'s `"BV"` result (`short_name_resolved`) selects **which template files to build from** — it is not the component's identity. A PV or SV realized as a ball valve is still a PV or SV: it is saved (`<short_name>_<PDM>.gtc` / `.gtm`), tracked in `ctx.short_name` during part processing, matched by prefix during simulation/extraction/cleanup, and recorded in the results sheet under its original `short_name` (`"PV"`/`"SV"`), never `"BV"`. Only `find_templates()` (called from `creating_gtc_model()` and `process_gtm_model()`) ever sees `short_name_resolved`; `creating_gtc_model()`, `process_gtm_model()`, `running_simulation()`, `extracting_data()`, `process_glx_file()`, and `cleanup_simulation_files()` all take/use the original `short_name` instead. `process_gtm_model()`'s signature therefore carries both: `short_name` (identity) and `short_name_resolved` (template variant, used only for its own `find_templates()` call). Genuine standalone `BV` components are unaffected — for those, `short_name` already *is* `"BV"`.
+
+**Δp vs. flow correlation (fixed 2026-07):** `calculate_KVs_from_pressure_loss()` (used for `F`, `FT`, `CV` — flow sensors, filters, check valves) compares the simulated flow at the simulated Δp against a curve fitted through the supplier's Excel Δp/Q data points. It now fits `Q = Kv · √Δp` with the exponent **fixed at 0.5** — the standard valve/orifice Kv sizing law (the same relation `write_results/Pipeline/00_Archive/CalcKv.py`'s `_kv_liquid()` uses: `Kv = Q · √(ρ_rel/Δp)`) — instead of the previous `np.polyfit(log(dp), log(Q), 1)`, which fit the exponent freely from the log-log data.
+
+The free-exponent fit could match the handful of supplier points closely while landing on an exponent noticeably different from the physically correct 0.5, since 2-parameter regressions are sensitive to noise in sparse data. Because `Δp^n` diverges very differently for different `n`, a fitted exponent that was merely "close enough" within the supplier's data range produced increasingly poor extrapolation the further `dp_sim` fell outside that range. Fixing `n = 0.5` leaves only one parameter (`Kv`) to fit — far more robust with few points — and matches the actual underlying physics, so it extrapolates correctly by construction rather than by chance. `[WARNING] poor regression quality` (R² < 0.95) now indicates the supplier data itself deviates from the √Δp law (e.g. a mixed laminar/turbulent regime) rather than an exponent-fitting artifact.
+
+**Valve-opening equation — `Gain` block (fixed 2026-07):** `process_math_equation()` sets the `EQUATION` attribute of the `MathEquation` part named `Gain` in the `PV`/`SV`/`BV` GTC/GTM templates, computing the effective valve opening from the compound model's `open` input. It must distinguish four cases: whether the component is a Proportional Valve (`PV`) or a Switch Valve (`SV`), and whether that valve is realized as a linear-lift actuator or a ball valve. The component is a ball valve if `ctx.short_name` is already `"BV"` (true only for a genuine standalone `BV` component — see the identity-vs-template split described above), or if `call_variable_mapping(ctx, ["ValveAngle"])` resolves to an actual non-`NaN` value for the `"Max. valve angle"` row (same value-presence requirement as `resolve_short_name()`'s template routing — an earlier, presence-only version of this check misclassified every lift-based PV/SV as a ball valve, since `"Max. valve angle"` and `"Max. valve lift"` both exist as fixed rows on every PV/SV sheet with only the relevant one populated). Because `ctx.short_name` always carries the original PV/SV identity — including during the GTM stage, per the fix above — this branch correctly tells a PV-as-ball-valve apart from an SV-as-ball-valve in both the GTC and GTM part-processing passes.
+
+| Type | Normally Open (`NO`) | Normally Closed (`NC`) |
+|---|---|---|
+| PV, lift-based | `=(100-open)*[Lift]/100` | `=open*[Lift]/100` |
+| PV, ball valve | `=(100-open)/100*90` | `=open/100*90` |
+| SV, lift-based | `=(1-open)*[Lift]` | `=open*[Lift]` |
+| SV, ball valve | `=(1-open)*90` | `=open*90` |
+
+`open` is a 0–100 percentage in both PV branches and a 0–1 fraction in both SV branches; ball-valve branches scale by the fixed 90° full-stroke angle instead of the `[Lift]` case-setup parameter (set from the `ValveLiftGain` mapping just before the equation is written, lift branches only). Previously the function always wrote a single lift-style equation regardless of PV/SV or lift/ball-valve (`=(1-open)*[Lift]` for `NO`, `=open*[Lift]` for `NC`) — missing the `/100` percentage scaling entirely, using the wrong `(1-open)` complement for `NO` on percentage-based PVs, and never routing ball-valve-realized PV/SV components to an angle-based equation at all.
+
+**Correction (2026-08, SV-lift swap):** the SV-lift row above previously read `NO = open*[Lift]`, `NC = (1-open)*[Lift]` — the opposite of what's shown now. Confirmed backwards by regenerating a known-NC component (Gemüe SV, sheet `2283`, `Normally Open/Close = "NC"`), which produced `=(1-open)*[Lift]` — the complement/inverse formula, which behaves like a NO valve, not NC. The other three branches (PV lift, PV ball, SV ball) all agree on the same convention — NC gets the direct formula (`open*...`), NO gets the complement (`(1-...)*...`) — so the SV-lift formulas were swapped to match. This is the bug behind the reported "Gemüe 2283 is NC but the generated component has a normally-open Gain block". Now pinned by a parametrised test over all eight realization × NO/NC combinations, plus an explicit guard test against this exact regression.
+
+**`resolve_normally_open_close()` (refactored 2026-08 — see correction below):** `NormallyOpenClose` is never written to a GT attribute; it only selects which equation / XYTable to apply. It is now read straight from the Excel cell via `get_excel_single()` (same pattern as the `VREFDIA` fallback), normalising case/whitespace and rejecting anything that isn't `NO`/`NC`, and is shared by `process_math_equation()` and `process_signal_generator()`.
+
+> **Correction — an earlier revision of this document claimed the old mapping-table lookup was "dead" and that every valve therefore silently defaulted to `"NO"`. That was wrong**, and the SV-lift entry above previously repeated the error by asserting its NC branch "had never executed". Verified empirically: `MappingValve`'s blank `Short Name in GT` cell arrives from pandas as `float('nan')`, and **`nan is not None`**, so it slips past `call_variable_mapping()`'s `if excel_var is None or short_gt is None: continue` guard rather than being skipped. `str(nan)` then keys the result dict under the literal string `'nan'`, and the old `next(iter(attributes.values()))[0]` read it back correctly. So the old lookup *did* return the right NO/NC value — the SV-lift swap was a genuine, fully-reachable bug, which is exactly why it was observable in the field.
+>
+> The refactor is therefore a **robustness improvement, not a bug fix**: it removes the dependency on that `'nan'`-key accident (which would collide if two blank-short-name attributes were ever requested together) and adds validation the old inline code lacked — previously any stray cell content was passed through verbatim, and every downstream `val == 'NO'` comparison would quietly treat it as NC. Both properties are pinned by tests. The lesson worth keeping: `is None` is not a blank-cell check for pandas data — use `pd.isna()`.
+
+**`SignalGenerator` / `NAMXYT` (fixed 2026-07):** every `PV_StandAlone.gtm` / `SV_StandAlone.gtm` / `1_ProportionalValves/BV_StandAlone.gtm` / `2_SwitchValves/BV_StandAlone.gtm` template contains a `SignalGenerator` part (named `SignalGenerator-1`) whose output feeds the `open` input of the wrapped `SubAssemblyExternal` — i.e. it drives the standalone simulation's valve-position test signal. Its `NAMXYT` attribute names which pre-built `XYTable` object to read that signal from; every template ships with both `ValveOpeningTime-NC` (0% → 100% at t=20s — starts closed) and `ValveOpeningTime-NO` (100% → 0% at t=20s — starts open) already defined, but `NAMXYT` was hardcoded to `"ValveOpeningTime-NC"` in every template and no code ever touched it — so every standalone simulation used the "starts closed" signal regardless of the component's actual NO/NC state, giving wrong results specifically for real NO valves. A new `process_signal_generator()` sets `NAMXYT` to `"ValveOpeningTime-NC"` or `"ValveOpeningTime-NO"` per `resolve_normally_open_close(ctx)`, registered under `"SignalGenerator"` in `process_functions`. It operates on `doc_gtm` (not `doc_gtc`) since the part only exists in the standalone GTM template — same reasoning as `process_sub_assembly_external()` above. The dedicated `10_BallValve/BV_StandAlone.gtm` (genuine standalone `BV`) uses a differently-named/typed object (`ValveAnglePercentage`, driven from a fixed case-setup parameter) instead, so it's unaffected by this dispatch.
+
+**Switch opening/closing travel rate — `Switch_Open-Close` (changed 2026-08):** `process_switch()` handles the `Switch` part in the `PV`/`SV`/`BV` GTC templates, renaming it to `Switch_Open-Close` and setting `INPUT1` (from the supplier's `"Opening Time"`) and `INPUT2` (from `"Closing Time"`). It previously scaled both by a fixed magic constant (`*= 0.993 / 5`). It now converts each time into a **travel rate** — full stroke divided by time:
+
+| Realization | Travel used | `INPUT1` | `INPUT2` |
+|---|---|---|---|
+| Lift-based PV/SV | max lift [mm] (`ValveLiftGain` → Excel `"Max. valve lift"`) | `lift / opening_time` | `lift / closing_time` |
+| Ball-valve-realized PV/SV (and genuine `BV`) | fixed 90° full stroke | `90 / opening_time` | `90 / closing_time` |
+
+The lift/angle split reuses the same `is_ball_valve_component(ctx)` helper as the `Gain` equation above (extracted from `process_math_equation()` so both paths share one definition of "is this actually a ball valve"). Because the written value is now a rate (mm/s or °/s) and no longer a time, the seconds unit inherited from the `ValveOpeningTime`/`ValveClosingTime` mapping lookup is explicitly replaced with `No Unit` — otherwise GT-SUITE would apply a time unit to a speed. Both rates are computed into locals first and only written if *both* succeed, so a failure (missing mapping, zero time) leaves the part untouched rather than writing a mix of converted and raw values.
+
+**This conversion is applied only when a `Limiter` part is actually connected in the component's GTC.** A connected `Limiter` is what consumes a slew rate; if the template instead routes through a `FirstOrderFilter`, that block wants the raw time directly as its time constant, so the times are written through unchanged (keeping their seconds unit). The check is `_find_connected_part_by_object_name(doc_gtc, "Limiter")`, which walks `doc_gtc.parts` — i.e. it tests **actual connected parts, not the object library**. This matters: all four current templates carry a `FirstOrderFilter` in their object table as an unused, unconnected leftover while `Limiter` is the one actually wired into the model, so a library-presence check would have matched every template and picked the wrong branch every time.
+
+**Known issue, not yet fixed (flagged 2026-08): `process_gain()` overwrites a manually-set `Gain` value.** `process_gain()` is dispatched for GT-SUITE's built-in `Gain` object type, and all four valve templates contain such a part (raw template name `Gain-1`). For any component that is not `WD`, it unconditionally renames the part to `Percentage-to-mm` and overwrites its `GAIN` attribute with `ValveLiftGain / 100` from the supplier sheet — there is no guard checking whether a value is already present or should be preserved. So a value set by hand in `PV_Template-GTC.gtc`, `SV_Template-GTC.gtc`, or either `BV_Template-GTC.gtc` is silently replaced the next time that component is generated. (Note this is a *different* part from the `MathEquation` block that `process_math_equation()` renames to `Gain` — that one holds the open/close `EQUATION` and is not affected.) Not yet changed pending a decision: restrict `process_gain()` to `WD` only, or skip the write when the template already carries a value.
+
+**`Generate Models` / `Run Simulation` checkboxes (fixed 2026-07):** `component_tab.py` builds an `options` dict (`do_generation`, `do_simulation`, `do_comparison`) from its "Generate Models (GTC/GTM)" and "Run Simulation" checkboxes and passes it into `run_model_generation()`. That function accepted `options`, defaulted it when `None`, and then never read it again — `creating_model_sequence()` always ran the full generate → simulate → extract pipeline regardless of the checkboxes. `run_model_generation()` now reads `do_generation`/`do_simulation` out of `options` and threads them through `creating_model_sequence()` into `process_gtm_model()`'s new `run_simulation` parameter: unchecking "Generate Models" skips a component's GTC/GTM creation (and, since there's then nothing to extract, its comparison/cleanup) entirely for that run; unchecking "Run Simulation" still builds and saves the GTC/GTM files but skips the `running_simulation()` call. `do_comparison` is still unused — there is no GUI toggle for it (`component_tab.py` always passes `True`), so nothing observable depends on it yet.
+
+**"NOT VERIFIED" result state (fixed 2026-08):** `process_glx_file()` coerced a `None` comparison result to `relative_error = 0`. All three comparison functions return `None` from a long list of guard paths — GLX part or plot missing, flow dataset absent, unit conversion failed, `validate_physical_values()` rejecting Q ≤ 0 or Δp ≤ 0, missing `ploss_data`, missing supplier Δp/Q columns, fewer than two usable regression points, `Kv == 0`, `Q_expected ≤ 0` — every one of which means *"this component was not verified"*. `create_excel()` then coloured by magnitude, so `0` fell into the `<= 2 %` bucket and was written as a clean white **0.00 %** row: the total absence of verification rendered not merely as a pass, but *better than* a genuinely good component (which would honestly report e.g. 0.8 %). A reviewer scanning for red and orange rows read the outright failures as the best results in the batch. The same `0` also reached the GUI results popup via `save_result()`.
+
+`create_excel()` now distinguishes three states explicitly — `is_warning` (the simulation itself failed → `"GENERAL ERROR"`, red), `relative_error is None` (it ran but could not be verified → `"NOT VERIFIED"`, grey `BFBFBF`), and numeric (red / orange / white by magnitude) — in **both** of its near-duplicate branches, so re-running an already-recorded component is covered too. `save_result()` translates `None` to the same label, because `show_result_window()` renders `r.get("error") or r.get("status")` and a raw `None` is falsy, which would have shown an empty cell and hidden the failure again.
+
+Two things worth knowing before touching this code. First, the `None → 0` coercion was **load-bearing**, not gratuitous: `create_excel()` compares `relative_error > 5`, and `None > 5` raises `TypeError: '>' not supported between instances of 'NoneType' and 'int'`. Deleting the coercion without adding the new branch crashes — verified by mutation test. Second, a genuine `0.0` deviation is still a legitimate pass and still renders white; the fix distinguishes *unverified* from *perfect*, it does not blanket-flag low numbers. Both properties are pinned by tests in `tests/test_result_reporting.py`.
+
+**Known issue, not yet fixed (flagged 2026-07, scope corrected 2026-08): `RV` *and* `WD` components crash the post-processing step silently.** `prefix_comparison` (the dict routing each `short_name` to its post-simulation Excel comparison function) has no entry for `"WD"`, even though Water Drainer is a fully real, selectable component type (its own folder, its own `process_pipe_wd`/`process_flowsplit_wd`/`process_gain` "WD" branch, checkbox key `"12"`). In `process_glx_file()`, the `if short_name in prefix_comparison: ... else: print("Missing function...")` branch never assigns `relative_error` in the `else` case, and the very next line unconditionally calls `create_excel(sheet, PDM, book, relative_error, ...)` — raising `UnboundLocalError: local variable 'relative_error' referenced before assignment` for every `WD` component, every time. That exception propagates out of `process_glx_file()`'s `try` (whose `finally` only closes the GLX document) up to `extracting_data()`'s own blanket `except Exception as e: print(f"Extraction error: {e}")`, which swallows it — so `WD` components silently never get a row in `simulation_results.xlsx`, and the log shows only a generic-looking one-line error instead of an obvious, permanent gap. Separately, even for component types that *are* in `prefix_comparison`: a `None` return (any of the comparison functions' "missing plot"/"invalid flow"/"not enough data" guards) is converted to `relative_error = 0` a few lines above, which `create_excel()` then renders identically to a genuinely-verified perfect match (white/unhighlighted row) — so "could not verify" and "verified and perfect" are indistinguishable in the QA sheet. Not yet fixed pending a decision on what `WD`'s actual comparison reference data should be (or whether it should just be skipped cleanly, without a crash).
+
+---
+
+### Tab 2 — Version Update
+
+**Purpose:** Re-save `.gtc`/`.gtsub` files across a folder tree through a running GT-SUITE instance, so every component ends up in whatever GT-SUITE version is listening on the given port.
+
+**Inputs (corrected 2026-07 — no version-string field exists):**
+- Root folder to scan
+- Port — the running GT-SUITE (GT-ISE) instance to re-save files through, default from `settings.toml` `[gt_suite] port_ise` (25333)
+
+There is no "target version string" input, and the mechanism is not a text/string replace: `run_model_update()` opens each matched file via `app.documents.open_document(...)` against the GT-SUITE instance on `port` and calls `doc.save_as(file)`, so the file is rewritten in whatever version that GT-SUITE process actually is. `process_gtc`/`process_gtsub`/`process_gtm` flags exist in the backend signature but are hardcoded (`True, True, False`) by `version_tab.py` with no corresponding GUI toggle.
+
+**Backend:** `version_updated/core/model_update_core.run_model_update()`
+
+**Destructive pre-pass — delete old-version files:** before any file is re-saved, `run_model_update()` deletes every matched file whose name contains an old version suffix (`-V2024`/`-V2025`/`-V2026`/`-V24`/`-V25`/`-V26`, case-insensitive) — this is a real, irreversible deletion with no backup, not mentioned anywhere in the UI.
+
+**Fixed 2026-07:** two issues in this pre-pass. (1) GTIHOME validation and the `gtisoft` import used to happen *after* the deletion loop — if `GTIHOME` was unset or the import failed, files were already deleted with no replacement generated before the crash. Validation now runs before any file is removed. (2) A deletion failure was silently swallowed (`except Exception: pass`), making a partially-failed cleanup look identical to a fully successful one. Failed deletions are now appended to the results list as `{"status": "delete_failed", "error": ...}` entries, which `show_result_window()` already renders since it reads result dicts defensively.
+
+**GT-SUITE session lifecycle (fixed 2026-08):** `run_model_update()` called `Application.get_instance(port)` and then *never closed the session at all* — there was no `app.close()` anywhere in the module and no `try/finally` around the function body, so **every** run (success, error, or cancellation) permanently leaked a GT-SUITE session holding a license seat. This was the worst of the three leaks because this tool defaults to port **25333** — the same port Component Creation uses — so a leaked session meant the next Component Creation run would attach to a stale, already-populated GT-ISE instead of a clean one. The whole body now runs inside `try/finally`, with the `finally` calling a new `_close_gt_session()` (mirroring Component Creation's `_close_gt_sessions()`): it closes every open document, then `app.close(force=True)` to end the process and release the seat.
+
+A second, compounding leak in the same function: the per-file block sequenced `doc.close()` *after* `doc.save_as(file)` inside a single `try`, so whenever `save_as` raised — a realistic outcome here, since re-saving old/incompatible-version files is the tool's entire purpose — `doc.close()` was skipped and that document stayed open inside the (never-closed) session. Failed files therefore accumulated open documents on top of the base leak. `doc.close()` now runs in a per-file `finally`. Verified against a simulated GT session across three paths — clean success, `save_as` raising, and mid-run cancellation — all of which now reach `app.close(force=True)`.
+
+---
+
+### Tab 3 — Write Results
+
+**Purpose:** Populate Excel report templates with scalar simulation results and optionally extract sensor time series from GT-POST `.glx` files.
+
+**Inputs:**
+- Project, PID revision, PID number — written into template headers
+- GLX BoL / GLX EoL — result files from beginning-of-life and end-of-life cases
+- POST Port — GT-POST port to connect to (default from `settings.toml`, `[gt_suite] port_post`, 25335)
+- Write Components — populate component result columns
+- Write Pipe Tables — populate piping diameter/length summary sheets
+- Extract Sensor Time Series — extract time-series data for all sensors
+- Time series mode: All / EoL / BoL / BoL100 / EoL100
+
+**Backend:** `write_results/Pipeline/orchestrator.run_pipeline()`
+
+The pipeline reads the GLX files via the GT-POST API, matches sensor names to Excel template rows, runs each component type through its dedicated populator, and writes the filled templates to the output directory.
+
+**GT-POST session lifecycle (fixed 2026-07):** `run_pipeline()` opens its GT-POST session with `Application.get_instance(application_type="gtpost", port=port_post)`. Everything from opening the GLX files through writing the summary runs inside a `try/finally`; the `finally` always calls `_close_gt_post_session()`, which closes every open document (`Documents` has no bulk-close method, so each is closed individually via `post_app.documents[name].close()`) and then calls `post_app.close(force=True)` to actually terminate the headless GT-POST process and its py4j gateway connection.
+
+Previously the session was left running in two ways: (1) `Application.get_instance()` was called without a `port`, so every run spawned a brand-new headless GT-POST process on an ephemeral port instead of attaching to the configured one; (2) cleanup called `post_app.close_all_documents()`, a method that does not exist on the API (silently swallowed by a bare `except Exception`), so documents and the application process itself were never actually closed — and since cleanup ran only after the full pipeline body with no `try/finally`, any exception skipped cleanup entirely.
+
+**Component population — broken imports (fixed 2026-07):** `template_populator.py`'s dispatch to the HE, Reactor, and Pump populators used bare, function-local `import he_populator as he` / `import reactor_populator as rx` / `import pump_populator as pu` statements. Nothing on `sys.path` makes `write_results/Pipeline/Population/` importable as a bare top-level package (only the project root is added, in `config.py`), so every HE, Reactor, or Pump component raised `ModuleNotFoundError` the moment it reached this dispatch branch. All three are now imported properly at module load via their full `write_results.Pipeline.Population.<module>` path, matching how the other populators (`populate_heater`, `populate_compressor`, `populate_valve`, `is_reactor`, `is_pump`) were already imported in the same file. Fixing the import also exposed a second, previously-masked bug: the HE dispatch call was passing `project`/`pid_revision`/`pid_number`/`fluid_info_by_component_and_case` keyword arguments that `populate_he()`'s actual signature (`wb, component_obj, *, helpers=None, var_to_label=None, diag=False`) doesn't accept — it derives everything it needs from `component_obj`/`wb` internally. The call site now passes only the arguments `populate_he()` actually takes.
+
+**Per-component progress (improved 2026-08):** `_run_component_phase()` reported a single `prog_step("Writing components")` for its entire loop. Since `progress_callback` is also what raises on cancellation, that made Cancel unresponsive for the whole (longest) phase of the run, with no per-component feedback. It now reports once per component, placed *before* the loop's `continue` guards so the bar advances for skipped components too. The step budget is widened by `len(components) - 1` immediately after `load_components_and_templates()` (the component count isn't known when `total_steps` is first computed); `prog_step` closes over `total_steps` and so picks up the new value. With N components and both phases enabled the totals line up exactly: `1 + 3 + 2 + (N-1)` steps issued and budgeted.
+
+**Per-component error isolation (fixed 2026-07):** the component-population loop in `run_pipeline()` already degraded gracefully for three failure cases — missing short name, no matching GLX block, missing template file — via `summary.add_failed(...)` followed by `continue`. The actual `populate_templates_from_memory(...)` call for a found, valid component had no equivalent try/except: any exception there (e.g. the `ModuleNotFoundError` above, before it was fixed) aborted the entire Write Results run, including pipe-table writing, sensor time-series extraction, and the summary file itself — the very diagnostics meant to record per-component failures never got written. That call is now wrapped in try/except, recording a `"population_error"` failure via `summary.add_failed(...)` and continuing to the next component instead of aborting the run.
+
+---
+
+### Tab 4 — Delete Files
+
+**Purpose:** Remove simulation output files by extension to free disk space after a run.
+
+**Extensions:** `.dat`, `.glx`, `.out`, `.err`, `.gtsub`, `.wrn`, `.sim`, `.glxlog`
+
+Select individual extensions using the checkboxes. The tool recurses into all subdirectories of the selected root folder and shows a results table with file path and deletion status.
+
+---
+
+### Tab 5 — Piping Creation
+
+**Purpose:** Build a GT-SUITE piping sub-assembly (`.gtsub`) from a SolidWorks assembly model. The process runs in two phases that can be used independently or chained.
+
+See Section 7 for the full workflow description.
+
+---
+
+## 7. Piping Creation — Deep Dive
+
+### Workflow Modes
+
+Select the workflow using the checkboxes at the top of the Piping Creation tab:
+
+| Checkbox state | Workflow |
+|---|---|
+| Only "Create pipe blueprint" checked | **Build only** — SolidWorks → YAML |
+| Only "Create GT model from blueprint" checked | **Automation only** — YAML → GTSUB |
+| Both checked | **Combined** — Build then Automation in one run |
+
+The Run button is disabled until at least one checkbox is checked.
+
+**Correction (2026-07):** this checkbox → workflow dispatch is implemented in `gui/tabs/piping_tab.py:_run()`, which checks `do_build`/`do_auto` directly and calls `run_build()` then `run_automation()` sequentially for the combined case. `piping_creation/core/orchestrator.PipingOrchestrator` does define `run_build()`, `run_automation()`, and a `run_full()` method that looks like it should implement "Combined" — but `run_full()` is never called from anywhere in the codebase; it's dead code, not the mechanism actually running Combined mode.
+
+---
+
+### Phase 1 — Build: SolidWorks → YAML
+
+**Core script:** `piping_creation/core/BuildGTModelFromSolidWorks.py`  
+**GUI wrapper:** `piping_creation/core/build_core.py`
+
+#### Prerequisites
+
+- SolidWorks must be open with the target assembly loaded
+- The assembly must be set to **Resolved** (not Lightweight) in SolidWorks
+- Configure the **YAML output directory** field before running
+- The assembly should represent one complete, self-contained fluid sub-system
+
+#### Step-by-step
+
+When you click **Run** with "Create pipe blueprint" checked, the tool:
+
+**Step 1 — Connect to SolidWorks**  
+Connects to the running instance via COM (`win32com.client.Dispatch("SLDWORKS.Application")`), reads the active assembly, and prepares the measurement interface.
+
+**Step 2 — Select Inlets** *(dialog appears)*  
+Select all inlet components in SolidWorks, then click OK in the dialog. The first component in the selection order becomes the algorithm's start point for the first branch. All selected inlets seed additional branches.
+
+**Step 3 — Select Outlets** *(dialog appears)*  
+Select all components where flow ends — including tanks, vents, and dead-end pipes — then click OK.
+
+**Step 4 — Select Branch-end Sensors** *(dialog appears)*  
+Select any sensors located at the terminal end of a flow branch (not inline sensors — those are detected automatically). Click OK; empty selection is also valid.
+
+**Step 5 — Select Special Parts** *(dialog appears)*  
+If any components have non-standard PDM identifiers that need to be included, select them now. Otherwise click OK with no selection.
+
+**Step 6 — Branch-building algorithm** *(automatic, no interaction)*  
+The algorithm iterates over all PDM-valid components, building ordered branches from inlet to outlet by comparing bounding-box overlap and SolidWorks distance measurements. Branches are created at flow splits; the algorithm continues until all components are assigned or maximum tolerance is reached.
+
+**Step 7 — Refine flow branches** *(automatic)*  
+Post-processing: fasteners, sealings, and non-flow PDMs are removed; T-splits and merges are identified; sensor attachment points are mapped; branches are oriented consistently (inlet first).
+
+**Step 8 — Port descriptions** *(dialog per inlet/outlet)*  
+For each inlet component, a text dialog asks for a port description (e.g. `"N2 supply"`). For each outlet, a similar dialog asks for the outlet description (enter `"cap"` to terminate without a port).
+
+**Step 9 — YAML saved**  
+The blueprint is written to `<output_dir>/flowBranches_YYYYMMDD_HHMM.yaml`. In combined mode, the path is automatically filled into the YAML file field for the Automation step.
+
+#### Branch-building algorithm detail
+
+`branchBuildingLoop()` starts from the first selected inlet. For each component at the current branch tip:
+
+1. **Bounding-box pre-filter** — checks if boxes of the tip and candidate overlap within current tolerance (starts at 2 mm)
+2. **Distance measurement** — uses `swMeasure.Calculate` to determine `IsIntersect` or distance < tolerance/2
+3. **Match count dispatch:**
+   - 0 matches → increase tolerance by 2 mm; restart if tolerance ≤ 10 mm, else move to next branch
+   - 1 match → append to current branch; reset tolerance
+   - 2+ matches → create one new branch per match (flow split); append the split component as the first element of each
+
+Components at outlets or secondary inlets terminate the current branch. Unused inlets seed new branches automatically.
+
+`refineFlowBranches()` post-processes the raw branches:
+- Removes PDMs in the filter list (`003.005`, `003.033`, hose nipples, sealings)
+- Identifies flow splits (T or X) and merges
+- Detects sensors at branch ends and maps them to their attachment component
+- Reverses branches where an inlet appears at the end instead of the start
+
+#### PDM classification
+
+| PDM prefix | GT type | Notes |
+|---|---|---|
+| `003.020`, `003.037` | `from_component` | Heat exchangers, special components |
+| `007.*` | `from_component` | Valves |
+| `009.*` | Sensor | Not placed in model — attached to adjacent pipe |
+| `011.*` (straight) | `straight_pipe` | Diameter and length extracted automatically |
+| `011.*` (curved) | `from_local` | Non-straight pipes require a local .gtsub |
+| `012.*` | `from_local` | Bends — always local |
+| `006.*` | `from_component` | Special valves |
+
+**Known issue, not yet fixed (flagged 2026-07):** the `003.020`/`003.037` sub-classification in `BuildGTModelFromSolidWorks.py` checks `component.Name2.split(".")[1]` — the raw SolidWorks component path string — instead of the already-parsed `pdm_no` variable used everywhere else in the function. Depending on assembly path depth/naming, this can misclassify a component between `from_component` and `std`. A correct version of this same check (using the parsed PDM) exists in unused legacy code nearby (`createExcelFromComponentList`), suggesting this is a regression rather than intentional. Left unfixed pending verification against real SolidWorks assembly naming.
+
+---
+
+### YAML Blueprint Format
+
+The handoff file between Build and Automation is a flat YAML list. Each entry represents one flow element in the order components appear along the flow path.
+
+```yaml
+# Inlet port
+- id: 0
+  type: port
+  port: "Inlet_1"
+  port_descr: "N2 supply"        # entered by user during Build
+
+# Straight pipe with sensor
+- id: 1
+  type: straight_pipe
+  pdm: "011.001.0042"
+  dimension: "D=25.0 L=450.5"   # mm, extracted from SolidWorks geometry
+  sensor_1: "PT001"              # P&ID instrument tag
+
+# Flow split (T-piece)
+- id: 2
+  type: t_split
+  pdm: "003.001.0055"
+  ref: "t_split_1"               # label referenced by downstream branch
+
+# Component from library (valve)
+- id: 3
+  type: from_component
+  pdm: "007.001.0200"
+  pnid_name: "XV001"             # P&ID tag (used as GT part name)
+  file_path: "D:/components/XV001.gtc"
+
+# Component on a split branch
+- id: 4
+  type: from_local
+  pdm: "012.001.0010"
+  connect_from: "t_split_1"     # resumes from the named split point
+
+# Flow merge
+- id: 5
+  type: t_merge
+  pdm: "003.001.0055"
+  ref: "t_merge_1"
+  connect_from: "t_split_1"
+  connect_to: "t_merge_1"
+
+# Elevation change
+- id: 6
+  type: straight_pipe
+  pdm: "011.001.0100"
+  dimension: "D=32.0 L=800.0"
+  elevation: 320.5               # mm; omitted if 0
+
+# Outlet port
+- id: 7
+  type: port
+  port: "Outlet_1"
+  port_descr: "N2 vent"
+
+# Dead end
+- id: 8
+  port: "cap"
+```
+
+**Correction (2026-07):** the "Dead end" example previously showed `type: cap`. That contradicts the Key Fields table below (which correctly documents `"cap"` as a `port` value) and the actual code: `BuildGTModelFromSolidWorks.py` sets `column_dict['port'] = 'cap'` and never sets `type` to `"cap"`; `PipingAutomation.py`'s `process_yaml_data()` dispatches `handle_cap` from the `port` check, not from its `type` match-case (which has no `'cap'` branch). The example now matches the table and the code.
+
+**Key fields:**
+
+| Field | Description |
+|---|---|
+| `id` | Sequential integer, assigned by Build |
+| `type` | Element type (see table above) |
+| `pdm` | PDM number without suffix (e.g. `"011.001.0042"`) |
+| `port` | Port identifier — `"Inlet_N"`, `"Outlet_N"`, or `"cap"` |
+| `port_descr` | Human-readable description used as the port's `DESC` attribute |
+| `dimension` | For straight pipes: `"D=<mm> L=<mm>"` |
+| `pnid_name` | P&ID tag; used as GT part name for valves and components |
+| `file_path` | Absolute path to `.gtc` or `.gtsub` file |
+| `ref` | Named label on a split or merge node |
+| `connect_from` | `ref` of the split point this branch starts from |
+| `connect_to` | `ref` of the merge point this branch ends at |
+| `elevation` | Elevation difference from previous component in mm |
+| `sensor_1` | Instrument tag of attached sensor (up to `sensor_3`) — **fixed 2026-07**: `BuildGTModelFromSolidWorks.py`'s multi-sensor branch did `for x in range(atch_index):` (passing a list to `range()`), raising `TypeError` for any component with more than one attached sensor, i.e. whenever `sensor_2`/`sensor_3` would apply. Now `range(len(atch_index))`. |
+| `cad_ass_no` | SolidWorks assembly component name (informational) |
+
+---
+
+### Phase 2 — Automation: YAML → GT-SUITE GTSUB
+
+**Core class:** `piping_creation/core/PipingAutomation.PipingAutomation`  
+**GUI wrapper:** `piping_creation/core/automation_core.HeadlessPipingAutomation`
+
+#### Prerequisites
+
+- GT-SUITE must be running and listening on the configured port (default 25125 — different from the ISE/POST ports used by other tabs)
+- The template GTSUB, component library (`.gto`), and fluid library (`.gto`) must be accessible
+- All `file_path` fields in the YAML that reference `.gtc` or `.gtsub` files must point to valid files
+
+#### Required inputs
+
+| Field | Description |
+|---|---|
+| GT port | Port of the running GT-SUITE instance (default 25125) |
+| YAML file | Blueprint from the Build step (auto-filled in combined mode) |
+| System prefix | Short identifier prepended to all part names (e.g. `BO`, `N2`, `LNG`) |
+| Fluid state | Initial fluid condition — select from the 12 available options |
+| Template GTSUB | `PipingAutomation.gtsub` — blank template with ExternalConn stubs |
+| Component lib | `PipingComponentLibrary.gto` — component object library |
+| Fluid lib | `FluidProperties.gto` — fluid initial state definitions |
+| Output GTSUB | Destination path for the generated model |
+
+#### Available fluid states
+
+`Init_AnodeOffgas`, `Init_BurnerOffgas`, `Init_CathodeOffgas`, `Init_Condesate`, `Init_CW-EL`, `Init_CW-HT`, `Init_CW-LT`, `Init_LNG`, `Init_N2`, `Init_PW`, `Init_REF`, `Init_SeloxAir`
+
+#### What the automation does
+
+`process_yaml_data()` dispatches most entries to a handler based on the `type` field, with one exception noted below:
+
+| YAML type | GT-SUITE action |
+|---|---|
+| `port` (inlet) | Creates `SubAssExternalConn`, sets `PORT#` and `DESC`; positions at left edge |
+| `port` (outlet) | Creates `SubAssExternalConn`, links to previous part |
+| `straight_pipe` | Creates `PipeRound` object with `D1`, `PIPEL`, `DXP` attributes; sets `PTCini` |
+| `std` | Copies object from component library, places in model |
+| `from_component` | Creates `SubAssemblyExternal` from `.gtc` file; adds valve signal connection |
+| `from_local` | Creates `SubAssemblyExternal` from `.gtsub` file |
+| `t_split` | Places `FlowSplitGeneral` or `FlowSplitTRight`; records reference for downstream links |
+| `t_merge` | Places merge T-piece; creates flow link back to the recorded split part |
+
+**Correction (2026-07):** `cap` (dead-end, places `BoundaryFlowCap`) is not one of the `type` match-case branches at all — it's dispatched from the same `port`-field check as the inlet/outlet rows above, since Build always writes a dead end as `port: "cap"` (see the YAML Blueprint Format correction above), never `type: cap`.
+
+After all components are placed, `ElevationActivated()` sets the `ELEV` attribute on pipe parts and the `ACCELF` flag on flow splits.
+
+`AddSensor()` creates a `SignalNode` and `SubAssExternalConn` for each attached sensor (`PT`, `TT`, `FT`, `MT`, `PI` prefixes map to the corresponding GT link type).
+
+`ValveSignalConnection()` creates a `SignalNode` and control port for each valve that is not in the skip list (`cv`, `pc`, `ft`, `pr`, `rv`, `tk`).
+
+After processing, `RenamePart()` prepends `<prefix>_` to all part names. The model is saved to the output path with `doc.save_as()`.
+
+---
+
+### Combined Workflow Data Flow
+
+```
+SolidWorks (assembly, Resolved)
+        │
+        │  win32com.client.Dispatch("SLDWORKS.Application")
+        ▼
+[4 × user selection dialog]
+  Inlets → Outlets → Branch-end sensors → Special parts
+        │
+        │  branchBuildingLoop()
+        │    bounding-box overlap + swMeasure.Distance
+        │    tolerance 2 mm → 4 mm → ... → 10 mm
+        ▼
+ordered_components[branch][position]
+        │
+        │  refineFlowBranches()
+        │    remove fasteners/sealings, detect splits/merges
+        ▼
+refined_comps, flow_splits, merge_comps, sensors_attached
+        │
+        │  createYAMLFromComponentList()
+        │    PDM classification, [inlet/outlet port description dialogs]
+        ▼
+flowBranches_YYYYMMDD_HHMM.yaml  ──→  saved to output_dir
+        │
+        │  (combined mode passes path directly)
+        │  (Automation-only mode: browse to file)
+        ▼
+HeadlessPipingAutomation.run_headless()
+        │
+        │  app.documents.open_document(template_gtsub)
+        │  app.documents.open_document(component_lib)
+        │  app.documents.open_document(fluid_lib)
+        ▼
+GT-SUITE document (in memory)
+        │
+        │  process_yaml_data() — one GT-SUITE part per entry
+        │  RenamePart()        — prefix_ all part names
+        │  doc.save_as()
+        ▼
+<output>.gtsub
+```
+
+---
+
+### Technical Notes
+
+#### Why `builtins.input` is monkey-patched
+
+The original `BuildGTModelFromSolidWorks.py` and `createYAMLFromComponentList()` use `input()` to block execution while the user acts in SolidWorks or types port descriptions. In the GUI context, worker threads cannot call Tkinter dialogs directly (thread-safety). `build_core.py` replaces `builtins.input` with a callback that schedules a `simpledialog.askstring` on the main thread via `root.after(0, ...)`, blocks the worker with a `threading.Event` until the user responds, and restores the original `input` in a `finally` block.
+
+#### Why `builtins.open` is intercepted
+
+`createYAMLFromComponentList` saves the YAML to a hardcoded `D:\Toolbox\...` path. The `open()` intercept in `build_core.py` detects writes to files matching `flowBranches_*.yaml` and redirects them to the user-configured `output_dir`.
+
+#### Why module globals are injected
+
+`branchBuildingLoop` and `createYAMLFromComponentList` reference `swSelData` and `sensors` as module-level globals (originally set in the script's `__main__` block). After importing the module, `build_core.py` sets `_bm.swSelData` and `_bm.sensors` directly on the module object before calling the functions.
+
+#### GT-SUITE API preservation
+
+**Correction (2026-07):** `HeadlessPipingAutomation` actually overrides three methods, not two — `initialize_gt_environment()` (configurable port), `load_libraries_and_documents()` (configurable paths), and also `initialize_variable()` (`automation_core.py`). All other methods — every call to `create_part()`, `create_link()`, `attribute_values[...].set_value()`, `save_as()` — are inherited from `PipingAutomation`. The GT-SUITE API call sites are frozen and must not be refactored.
+
+The `__getattr__` delegation itself is narrower than it may sound: `run_headless()` calls `PipingAutomation.process_yaml_data(self, yaml_data)` and `PipingAutomation.RenamePart(self)` as explicit unbound-method calls, not `self.process_yaml_data(...)` — `__getattr__` only fires on a failed attribute lookup, so it isn't exercised for these top-level entry points at all. It is exercised for the *nested* calls made from inside those methods (e.g. `self.handle_std(...)`), which is where the delegation actually matters for keeping the frozen API call sites untouched.
+
+#### GT-SUITE session lifecycle (fixed 2026-08)
+
+`HeadlessPipingAutomation` opens a GT-SUITE `Application` (port 25125) plus **three** documents — `self.doc` (template GTSUB), `self.CompLib`, `self.FluidLib` — and nothing ever closed any of them. Neither `automation_core.py`, `orchestrator.run_automation()`/`run_full()`, nor `piping_tab.py` contained a single `.close()` call, and the original interactive `PipingAutomation` has no `close()`/`cleanup()` method to inherit — so every Automation-only or Combined run permanently leaked a GT-SUITE session holding a license seat and three open documents.
+
+A new `HeadlessPipingAutomation.close()` closes the three documents and then calls `app.close(force=True)`; `orchestrator.run_automation()` wraps `run_headless()` in `try/finally` so the session is released even when the run fails partway through.
+
+One subtlety worth preserving if this is ever refactored: `close()` reads its attributes via `self.__dict__.get(...)`, **not** `getattr(self, name, None)`. The documents only exist once `load_libraries_and_documents()` has run, so teardown after an early failure must tolerate them being absent — but this class's `__getattr__` fallback *imports `PipingAutomation` on every missed lookup*, which can raise `ModuleNotFoundError` (e.g. a missing `pyyaml`) rather than the `AttributeError` that `getattr`'s default would swallow. Teardown must never itself be the thing that raises, so it bypasses the descriptor protocol entirely. Verified across three paths: a bare instance (nothing opened), a fully-loaded instance, and a document that refuses to close — in the last case the application is still force-closed, so a stuck document cannot strand the license seat.
+
+---
+
+## 8. Extending the Toolbox
+
+### Adding a new tab
+
+1. Create `gui/tabs/your_tab.py` with class `YourTab(ttk.Frame)`, constructor `(master, app)`
+2. In `gui/app.py`, import `YourTab` and add: `notebook.add(YourTab(notebook, self), text="Your Tool")`
+3. Follow the tab lifecycle pattern: `_start()` → daemon thread → `make_reporter()` → `finish_run()` in finally
+
+### Adding configuration keys
+
+1. Add keys to `settings.toml` under an appropriate section
+2. Add fields with defaults to the `Settings` dataclass in `toolbox/config_loader.py`
+3. Parse in `load_settings()` from the corresponding section dict
+4. Pre-fill GUI entry widgets from `app._settings` in the tab's `_build_ui()` method
+
+### Running the tests
+
+```
+.venv\Scripts\python.exe -m pytest
+```
+
+A hermetic pytest suite lives in `tests/` (added 2026-08, 115 tests) — no GT-SUITE, no SolidWorks, no license seat. GT-SUITE documents/parts and the `gtisoft` gateway are replaced by fakes in `tests/conftest.py`; workbooks are generated on the fly. It covers the valve equation matrix (all eight realization × NO/NC combinations), `NAMXYT` selection, the switch travel-rate conversion including the Limiter/Filter branch, GT session teardown on success/failure/cancellation, the `OperationCancelled` contract, and the Excel cache (equivalence, invalidation, `header`/`engine` keying, mutation isolation).
+
+**A green run does not prove a generated `.gtc`/`.gtm` is valid in GT-SUITE** — attribute names and units are asserted as the strings we pass to the API, not as things GT-SUITE accepted. See `tests/README.md` for scope, what's deliberately not covered, and the mutation-checking convention (reintroduce the bug, confirm the test fails, revert — this is how the `NormallyOpenClose` misdiagnosis was caught).
+
+### Adding a backend function
+
+All backend functions receive a `progress_callback(current, total, message)` callable and a `cancel_callback() -> bool` callable. They must check `cancel_callback()` regularly and raise `RuntimeError("User cancelled")` or return early when it returns `True`.
+
+---
+
+## 9. GT-SUITE API Reference
+
+These call patterns are used across the toolbox. The exact signatures are frozen — do not change the GT-SUITE API call sites when refactoring.
+
+```python
+# Connect to application
+from gtisoft.core.application import Application
+app = Application.get_instance(port)
+app = Application.get_instance(application_type="gtpost", port=25335, from_application=ise_app)
+
+# Units
+UNITS           = app.gtt.units
+UNIT_CATEGORIES = app.gtt.unit_categories
+
+# Documents
+doc     = app.documents.open_document(path)
+doc.save_as(path)
+
+# Parts
+part    = doc.parts.create_part(template_name, object_name,
+                                 location_x=x, location_y=y)
+part    = doc.parts.create_part(template_name, object_name, part_name,
+                                 location_x=x, location_y=y)
+parts   = doc.parts.find_parts(template_name, object_name, name_filter)
+
+# Objects
+results = lib.objects.find_objects(template_name, object_name)
+obj     = lib.objects.get_object(template_name, object_name)
+copy    = doc.objects.create_object_copy(obj)
+copy    = doc.objects.create_object(template_name, object_name)
+
+# Attributes
+part.attribute_values["KEY"].set_value(value)
+part.attribute_values["KEY"].set_value(value, UNITS["mm"])
+part.attribute_override_values["KEY"].set_value(value)
+part.attribute_values["KEY"].is_checkbox_on = True
+part.attribute_values["KEY"].is_radio_on    = True
+
+# Links
+link = doc.links.create_link(
+    start_part_name, start_port, start_conn_type,
+    end_part_name,   end_port,   end_conn_type,
+)
+
+# Results (GT-POST)
+cases   = doc.cases
+rlts    = doc.get_case_rlts(case_index)
+```
+
+**Port numbers used in this project:**
+
+| Application | Port | Used by |
+|---|---|---|
+| GT-ISE | 25333 | Component Creation, Version Update |
+| GT-POST | 25335 | Write Results, **and** Component Creation (`run_model_generation()` also attaches a GT-POST view via `from_application=ise_app` to read back `.glx` results after generation — see Tab 1) |
+| GT-SUITE (piping) | 25125 | Piping Creation — Automation step |
+
+---
+
+## 10. Change Log
+
+Per-change rationale lives inline in the sections above (search for the year-month tag, e.g. `fixed 2026-08`); this is the index.
+
+### 2026-08
+
+**Component Creation — valve behaviour**
+
+| Change | Where | Effect |
+|---|---|---|
+| SV-lift `NO`/`NC` equations un-swapped | `process_math_equation()` | **The reported bug.** The SV-lift branch had the two formulas the wrong way round (confirmed on Gemüe SV `2283`, a known-NC valve, which came out behaving normally-open). Now matches the convention the other three branches already used. |
+| `SignalGenerator` `NAMXYT` set per NO/NC | `process_signal_generator()` (new) | Was hardcoded to `ValveOpeningTime-NC` in every GTM template and never touched by code, so every standalone simulation used the "starts closed" signal — wrong results for real NO valves. |
+| NO/NC read refactored (**not** a bug fix) | `resolve_normally_open_close()` (new) | Removes reliance on a `'nan'`-key accident in `call_variable_mapping()` and adds case/whitespace normalisation plus NO/NC validation the old inline code lacked. An earlier revision of this document wrongly called the old lookup "dead"; see the correction in Tab 1. |
+| Opening/closing time → travel rate | `process_switch()` | Replaces a fixed `*0.993/5` constant with `full stroke / time`: max lift [mm] for lift-based, 90° for ball-valve-realized. Unit cleared to `No Unit` since the value is now a rate. Applied **only** when a `Limiter` is connected; with a `FirstOrderFilter` the raw time is passed through. |
+| Ball-valve detection shared | `is_ball_valve_component()` (new) | Extracted from `process_math_equation()`; now also used by `process_switch()`. |
+
+**GT session / license lifecycle** — the headline of this batch: 3 of 5 tools leaked a license seat.
+
+| Tool | Before | After |
+|---|---|---|
+| Version Update | Opened a session and **never closed it** — no `app.close()` in the module, no `try/finally`. Every run leaked a seat, on the *same port 25333* Component Creation uses. Plus `doc.close()` sat after `save_as()` in one `try`, so every failed file left another document open. | `_close_gt_session()` in a `finally`; per-file `doc.close()` in its own `finally`. Verified on success / `save_as` failure / cancellation. |
+| Piping Automation | Opened a session **and three documents**, closed none of them — no `.close()` anywhere in `automation_core.py`, `orchestrator.py`, or `piping_tab.py`, and nothing to inherit from `PipingAutomation`. | `HeadlessPipingAutomation.close()` (new) + `try/finally` in `run_automation()`. Reads attrs via `self.__dict__` — `getattr()` is unsafe here because `__getattr__` imports `PipingAutomation` on every miss and can raise `ModuleNotFoundError` instead of `AttributeError`. |
+| Component Creation, Write Results | Already correct (fixed 2026-07) | Unchanged. |
+
+**Cancellation**
+
+| Change | Effect |
+|---|---|
+| `OperationCancelled` added (`toolbox/progress.py`) | A `RuntimeError` subclass, so every existing handler behaves identically — but cancellation is now distinguishable from a genuine failure. |
+| `extracting_data()` re-raises it | Its blanket `except Exception` was **swallowing cancellations** (the Postprocess `progress_callback` fires inside that `try`), so Cancel was discarded and the run continued to the next component. |
+| Tabs show "Cancelled", not an error | Component Creation, Write Results, Version Update. |
+| Write Results reports per component | Was 3–6 callbacks for the *entire* pipeline, so Cancel could hang for a whole phase. |
+
+**Performance — memoised Excel reads (`toolbox/excel_cache.py`, new)**
+
+Measured on the reference machine: `VariableMapping.xlsx` cost **31 ms** per read and was re-read from disk on **every** `call_variable_mapping()` call, which runs **12–13× per PV/SV/BV component** (derived by mapping each template's parts through `process_functions`). A supplier PDM sheet cost **16 ms** and was read **4×** per component — `resolve_short_name()`, `creating_gtc_model()`, `process_gtm_model()`, `calculate_KVs_Value()` — three of which were pure waste.
+
+`read_sheet()` / `read_mapping()` memoise on `(path, sheet, header, mtime_ns, size)`. Measured end to end on the real workbooks with the real call pattern: **227 ms saved per component** — 20 simulated components dropped from 5.28 s to 0.04 s (2 disk reads instead of ~340; 79 cache hits). That's ~1.9 min over 500 components, ~4.8 min over the full 1270-file database. `run_model_generation()` calls `excel_cache.clear()` so each run starts cold.
+
+Three properties are load-bearing and each is pinned by a mutation-checked test:
+
+- **`header` is part of the key** — `calculate_KVs_Value()` reads `header=None` while every other caller uses `header=0`. Same sheet, different shape; collapsing them would feed a mis-shaped frame into the Kv comparison and produce wrong numbers with no exception.
+- **Reads return a `.copy()`** — `get_excel_single()` and `get_attribute_value_and_unit()` reassign `df.columns`, so a shared frame would leak mutations between callers. A copy costs 0.05 ms vs 16 ms to re-read.
+- **The mtime/size stamp** — the GUI is long-lived, so editing a workbook and re-running without restarting must pick the change up. Entries differing only by stamp are evicted, so the cache can't grow while a file is edited repeatedly.
+
+**Write Results — same cache, bigger win.** `attach_templates()` parses a template file once per **component**, but components share templates by *type*: on the real PID list, **332 components resolve to only 26 distinct template files**, so ~90% of the reads were redundant. Each of the three parameter parsers (`_read_parameters_from_operatingpoints`, `_read_parameters_from_he_sides`, `_read_template_parameters_legacy`) opened the workbook again per component.
+
+`read_sheet()` gained an `engine` parameter (part of the key — `write_results` pins `engine="openpyxl"` while `component_creation` lets pandas infer, and two engines can parse a sheet differently; it is only *passed* when given, so inference is preserved). A memoised `sheet_names()` was added so sheet-existence checks don't cost a `pd.ExcelFile()` open each time.
+
+Measured on the real workbooks: `load_components_and_templates()` went from **2657 ms → 540 ms (4.9×)**, with `pd.read_excel` calls dropping **282 → 26** and `pd.ExcelFile` **281 → 24**. That is per Write Results *run*, and it is startup latency the user waits through before any progress appears. Equivalence was verified against the original uncached implementations across all 26 real templates — **78 comparisons, 0 mismatches** — plus byte-identical PID and piping frames, and an unchanged 275 templates-with-parameters attached.
+
+One behavioural rewrite was needed: `_read_template_parameters_legacy()` relied on `pd.read_excel()` *raising* for each missing sheet to try the next candidate. A raise stores nothing, so that miss path would have hit the disk on every component. It now checks the memoised sheet list up front — same outcome, no exception per attempt, and repeated misses are free (pinned by a test asserting zero reads).
+
+`run_pipeline()` calls `excel_cache.clear()` at the start, like `run_model_generation()`.
+
+**Deliberately not cached:** `template_populator.py`'s `load_workbook(template_xlsx)`. That opens a template **for writing** — every component must populate its own fresh copy, so caching it would be actively wrong.
+
+**Environment** — `.venv` populated: `pandas`, `openpyxl`, `pyyaml`, `pywin32`, `pytest`, and `py4j==0.10.9.7` (pinned to the gateway jar in `%GTIHOME%\v2026\GTsuite\ext\libs\`). `pyyaml`/`pywin32` were missing entirely — the Piping tab would have failed on import.
+
+**QA reporting** — an unverifiable component is now written as `"NOT VERIFIED"` on a grey row instead of being coerced to a white `0.00 %` pass. See the *"NOT VERIFIED" result state* entry under Tab 1.
+
+**Tests** — a hermetic pytest suite was added (`tests/`, 115 tests). See §8 *Running the tests*.
+
+**Also fixed:** the `Generate Models` / `Run Simulation` checkboxes, which built an `options` dict that `run_model_generation()` accepted and then never read — the full pipeline always ran regardless of what was checked.
+
+### 2026-07
+
+Documented inline: GT-ISE/GT-POST session lifecycle (Component Creation, Write Results), Kv fit exponent fixed at 0.5, ball-valve template routing, valve-opening equation cases, broken HE/Reactor/Pump populator imports, per-component error isolation, Version Update deletion-order and error-swallowing, sensor `range()` `TypeError`, YAML `cap` documentation corrections.
+
+### Open items
+
+| Item | Where | Note |
+|---|---|---|
+| `RV` **and** `WD` post-processing crash | `prefix_comparison` / `process_glx_file()` | Neither has an entry, so the `else` branch never assigns `relative_error` → `UnboundLocalError` on **every** such component, swallowed by `extracting_data()`. The component then appears in *neither* the QA sheet nor the GUI popup (`save_result()` sits after the crash point). `3WV`/`TV` escape only because they have no template, so generation bails before extraction — add a template and they crash too. Needs a decision on comparison reference data (`RV` has an obvious candidate: the never-written `calculate_ActPress_MassFlow` in the commented-out dict line), or a clean "no comparison defined" row. |
+| `process_gain()` overwrites manual `Gain` | `process_gain()` | Overwrites a hand-set template value on every regeneration. |
+| Cracking Pressure unused | `process_check_valve()` | Present in supplier sheets, absent from `MappingCV`, referenced nowhere in code. |
+| SolidWorks PDM sub-classification | `BuildGTModelFromSolidWorks.py` | Pre-existing: checks `Name2.split(".")[1]` instead of the parsed `pdm_no`. |
+| `run_full()` is dead code | `PipingOrchestrator` | Combined mode is dispatched in `piping_tab.py` instead. |
+| Piping cancellation | Build / Automation phases | Can't be interrupted mid-phase; would require threading callbacks through frozen GT-SUITE API call sites. |
+| `do_comparison` unused | `run_model_generation()` | No GUI toggle; always `True`. |
+
+---
+
+*Last updated: August 2026*

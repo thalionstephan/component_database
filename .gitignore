@@ -1,0 +1,78 @@
+# ==========================================================================
+# Whitelist .gitignore
+#
+# Everything is ignored by default. Only GT-SUITE model files and Python
+# sources are tracked, so the repository stays clean and usable anywhere.
+#
+# To add a file that is normally ignored:  git add -f <path>
+# To check why a path is ignored:          git check-ignore -v <path>
+# ==========================================================================
+
+# --- 1. Ignore everything, but keep descending into directories ------------
+#     (!*/ is required, otherwise git never looks inside subfolders)
+*
+!*/
+
+# --- 2. Re-admit the file types that belong in the repository --------------
+!*.gtc
+!*.gtm
+!*.gtsub
+!*.gto
+!*.py
+
+# --- 3. Re-admit repository metadata --------------------------------------
+!.gitignore
+!.gitattributes
+!README.md
+!LICENSE
+!*.md
+
+# --- 4. Re-exclude paths that would otherwise slip through ----------------
+#     These come last: for equally specific rules the final match wins, and
+#     an excluded directory can never have its contents re-included.
+
+# Claude Code / AI assistant state - never upload
+.claude/
+.claude*/
+CLAUDE.md
+
+# Python virtual environments (thousands of third-party .py files)
+.venv/
+venv/
+env/
+ENV/
+site-packages/
+
+# Python caches and build output
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+
+# GT-SUITE run artefacts: logs, warnings, errors and solver scratch files
+*.wrn
+*.err
+*.out
+*.log
+*.dat
+*.rlt
+*.gdx
+*.glx
+*.gtlog
+*.gtsum
+*.tmp
+*.temp
+*~
+
+# Office / editor lock files
+~$*
+.~lock.*
+
+# OS cruft
+Thumbs.db
+Desktop.ini
+.DS_Store

@@ -1,0 +1,178 @@
+<?xml version="1.0" encoding="ISO-8859-1"?><gto ver="2025.1.32544">
+    <run_table>
+        <object name="RunSetup" t_id="16649">
+            <value>
+                <va a_id="1000120" unitID="0"/>
+                <va a_id="1000121" unitID="0"/>
+            </value>
+        </object>
+    </run_table>
+    <object_table>
+        <object desc="To adjust some energy related issues in the fuel cell" name="new_diff" t_id="42828">
+            <value>
+                <va a_id="42830" text="WhatYouKnow" unitID="0"/>
+                <va a_id="42851" text="off" unitID="0"/>
+                <va a_id="42915" text="off" unitID="0"/>
+                <va a_id="42916" text="off" unitID="0"/>
+                <va a_id="42917" text="off" unitID="0"/>
+                <va a_id="42918" text="off" unitID="0"/>
+                <va a_id="42920" text="off" unitID="0"/>
+                <va a_id="42941" text="off" unitID="0"/>
+                <va a_id="42942" text="off" unitID="0"/>
+                <va a_id="42945" text="def" unitID="0"/>
+                <va a_id="42973" text="def" unitID="0"/>
+                <va a_id="42978" text="def" unitID="0"/>
+                <va a_id="43003" text="def" unitID="0"/>
+                <va a_id="43008" text="1e-5" unitID="0"/>
+                <va a_id="43033" text="def" unitID="0"/>
+                <va a_id="43036" text="def" unitID="0"/>
+                <va a_id="43039" text="def" unitID="0"/>
+                <va a_id="329667" text="92507" unitID="0"/>
+                <va a_id="968872" text="def" unitID="0"/>
+                <va a_id="968873" text="def" unitID="0"/>
+                <va a_id="972051" text="def" unitID="0"/>
+                <va a_id="972052" text="def" unitID="0"/>
+                <va a_id="972053" text="def" unitID="0"/>
+                <va a_id="972054" text="def" unitID="0"/>
+                <va a_id="972939" text="" unitID="0"/>
+                <va a_id="1037707" text="h1000128" unitID="0"/>
+            </value>
+        </object>
+        <object desc="To avoid the timestep unconvergence problem " name="SemiExplicit" t_id="42828">
+            <lcomment><![CDATA[This solver patch leverages a combined implicit-explicit  approach, accelerating simulation speed. It is advicable to contact with GT in case of doubt.]]></lcomment>
+            <value>
+                <va a_id="42830" text="WhatYouKnow" unitID="0"/>
+                <va a_id="42851" text="off" unitID="0"/>
+                <va a_id="42915" text="off" unitID="0"/>
+                <va a_id="42916" text="off" unitID="0"/>
+                <va a_id="42917" text="off" unitID="0"/>
+                <va a_id="42918" text="off" unitID="0"/>
+                <va a_id="42920" text="off" unitID="0"/>
+                <va a_id="42941" text="off" unitID="0"/>
+                <va a_id="42942" text="off" unitID="0"/>
+                <va a_id="42945" text="def" unitID="0"/>
+                <va a_id="42973" text="def" unitID="0"/>
+                <va a_id="42978" text="def" unitID="0"/>
+                <va a_id="43003" text="def" unitID="0"/>
+                <va a_id="43008" text="1" unitID="0"/>
+                <va a_id="43033" text="def" unitID="0"/>
+                <va a_id="43036" text="def" unitID="0"/>
+                <va a_id="43039" text="def" unitID="0"/>
+                <va a_id="329667" text="100445" unitID="0"/>
+                <va a_id="968872" text="def" unitID="0"/>
+                <va a_id="968873" text="def" unitID="0"/>
+                <va a_id="972051" text="LT-CoolingCircuit" unitID="0"/>
+                <va a_id="972052" text="def" unitID="0"/>
+                <va a_id="972053" text="def" unitID="0"/>
+                <va a_id="972054" text="def" unitID="0"/>
+                <va a_id="972939" text="" unitID="0"/>
+                <va a_id="1037707" text="h1000128" unitID="0"/>
+            </value>
+        </object>
+        <object desc="To hlep the evaporation FluidLiqCompresible definition" name="Evap" t_id="42828">
+            <lcomment><![CDATA[Enhancing mass transfer in FluidLiqCompressible (e.g., h2o  ]]>&#129130;<![CDATA[ h2o-vap): This solver definition incorporates the ability to evaporate, allowing it to contain both liquid and vapor phases simultaneously. Developed by GT for Freudenberg.]]></lcomment>
+            <value>
+                <va a_id="42830" text="WhatYouKnow" unitID="0"/>
+                <va a_id="42851" text="off" unitID="0"/>
+                <va a_id="42915" text="off" unitID="0"/>
+                <va a_id="42916" text="off" unitID="0"/>
+                <va a_id="42917" text="off" unitID="0"/>
+                <va a_id="42918" text="off" unitID="0"/>
+                <va a_id="42920" text="off" unitID="0"/>
+                <va a_id="42941" text="off" unitID="0"/>
+                <va a_id="42942" text="off" unitID="0"/>
+                <va a_id="42945" text="def" unitID="0"/>
+                <va a_id="42973" text="def" unitID="0"/>
+                <va a_id="42978" text="def" unitID="0"/>
+                <va a_id="43003" text="def" unitID="0"/>
+                <va a_id="43008" text="0.8" unitID="0"/>
+                <va a_id="43033" text="400" unitID="0"/>
+                <va a_id="43036" text="def" unitID="0"/>
+                <va a_id="43039" text="def" unitID="0"/>
+                <va a_id="329667" text="35772" unitID="0"/>
+                <va a_id="968872" text="def" unitID="0"/>
+                <va a_id="968873" text="def" unitID="0"/>
+                <va a_id="972051" text="def" unitID="0"/>
+                <va a_id="972052" text="def" unitID="0"/>
+                <va a_id="972053" text="def" unitID="0"/>
+                <va a_id="972054" text="def" unitID="0"/>
+                <va a_id="972939" text="" unitID="0"/>
+                <va a_id="1037707" text="h1000128" unitID="0"/>
+            </value>
+        </object>
+        <object desc="To allow the run of the serpentine type Heat exchanger " name="Serpentine" t_id="42828">
+            <lcomment><![CDATA[Activating this special flag enables the use of custom layouts with round tubes in heat exchanger simulations. Without this flag, simulations will encounter an error and recommend contacting GT for support.]]></lcomment>
+            <value>
+                <va a_id="42830" text="WhatYouKnow" unitID="0"/>
+                <va a_id="42851" text="off" unitID="0"/>
+                <va a_id="42915" text="off" unitID="0"/>
+                <va a_id="42916" text="off" unitID="0"/>
+                <va a_id="42917" text="off" unitID="0"/>
+                <va a_id="42918" text="off" unitID="0"/>
+                <va a_id="42920" text="off" unitID="0"/>
+                <va a_id="42941" text="off" unitID="0"/>
+                <va a_id="42942" text="off" unitID="0"/>
+                <va a_id="42945" text="def" unitID="0"/>
+                <va a_id="42973" text="def" unitID="0"/>
+                <va a_id="42978" text="def" unitID="0"/>
+                <va a_id="43003" text="def" unitID="0"/>
+                <va a_id="43008" text="def" unitID="0"/>
+                <va a_id="43033" text="def" unitID="0"/>
+                <va a_id="43036" text="def" unitID="0"/>
+                <va a_id="43039" text="def" unitID="0"/>
+                <va a_id="329667" text="84069" unitID="0"/>
+                <va a_id="968872" text="def" unitID="0"/>
+                <va a_id="968873" text="def" unitID="0"/>
+                <va a_id="972051" text="def" unitID="0"/>
+                <va a_id="972052" text="def" unitID="0"/>
+                <va a_id="972053" text="def" unitID="0"/>
+                <va a_id="972054" text="def" unitID="0"/>
+                <va a_id="972939" text="" unitID="0"/>
+                <va a_id="1037707" text="h1000128" unitID="0"/>
+            </value>
+        </object>
+        <object desc="To improve conversion in case of Refrifgerant type Fluid" name="dens_relax" t_id="42828">
+            <lcomment><![CDATA[This solver (patch) addresses evaporation limitations in the Refrigerant definition during phase change. It achieves this by relaxing the refrigerant's density, thereby enhancing conversion and accelerating simulation speed]]></lcomment>
+            <value>
+                <va a_id="42830" text="WhatYouKnow" unitID="0"/>
+                <va a_id="42851" text="off" unitID="0"/>
+                <va a_id="42915" text="off" unitID="0"/>
+                <va a_id="42916" text="off" unitID="0"/>
+                <va a_id="42917" text="off" unitID="0"/>
+                <va a_id="42918" text="off" unitID="0"/>
+                <va a_id="42920" text="off" unitID="0"/>
+                <va a_id="42941" text="off" unitID="0"/>
+                <va a_id="42942" text="off" unitID="0"/>
+                <va a_id="42945" text="1" unitID="0"/>
+                <va a_id="42973" text="def" unitID="0"/>
+                <va a_id="42978" text="def" unitID="0"/>
+                <va a_id="43003" text="def" unitID="0"/>
+                <va a_id="43008" text="0.8" unitID="0"/>
+                <va a_id="43033" text="def" unitID="0"/>
+                <va a_id="43036" text="400" unitID="0"/>
+                <va a_id="43039" text="def" unitID="0"/>
+                <va a_id="329667" text="45711" unitID="0"/>
+                <va a_id="968872" text="def" unitID="0"/>
+                <va a_id="968873" text="def" unitID="0"/>
+                <va a_id="972051" text="def" unitID="0"/>
+                <va a_id="972052" text="def" unitID="0"/>
+                <va a_id="972053" text="def" unitID="0"/>
+                <va a_id="972054" text="def" unitID="0"/>
+                <va a_id="972939" text="" unitID="0"/>
+                <va a_id="1037707" text="h1000128" unitID="0"/>
+            </value>
+        </object>
+    </object_table>
+    <custom_group_table/>
+    <parameter_table/>
+    <folder_table>
+        <promo_folder id="1" name="Main" promo_folder_state="normal" type="regular"/>
+        <promo_folder id="100" name="EXCEL Data" promo_folder_state="normal" type="excel"/>
+        <promo_folder id="101" name="ASCII Data" promo_folder_state="normal" type="ascii"/>
+        <promo_folder id="102" name="Design of Experiments" promo_folder_state="normal" type="doe"/>
+    </folder_table>
+    <cases>
+        <case/>
+    </cases>
+    <on_the_fly_gtc_list/>
+</gto>

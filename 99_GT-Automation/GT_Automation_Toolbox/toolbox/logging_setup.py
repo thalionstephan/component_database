@@ -1,0 +1,131 @@
+"""
+Logging infrastructure for GT Automation Toolbox.
+
+Call setup_logging() once at application startup.  All modules then use:
+
+    import logging
+    logger = logging.getLogger(__name__)
+    logger.info("...")
+
+If a Tkinter ScrolledText widget is passed, log records are also appended
+there in real time (colour-coded by level) via TkLogHandler.
+"""
+from __future__ import annotations
+
+import logging
+import logging.handlers
+from typing import Optional
+
+
+# ---------------------------------------------------------------------------
+# Level → colour tag mapping (used by the TkLogHandler)
+# ---------------------------------------------------------------------------
+_LEVEL_TAG: dict[int, str] = {
+    logging.DEBUG:    "debug",
+    logging.INFO:     "info",
+    logging.WARNING:  "warning",
+    logging.ERROR:    "error",
+    logging.CRITICAL: "critical",
+}
+
+# Tag configurations applied to the ScrolledText widget once
+TAG_CONFIG: dict[str, dict] = {
+    "debug":    {"foreground": "#6A84A0"},           # muted blue-grey
+    "info":     {"foreground": "#D8E4F0"},           # near-white
+    "warning":  {"foreground": "#F0A940"},           # amber
+    "error":    {"foreground": "#F06060"},           # red
+    "critical": {"foreground": "#FF4444", "font": ("Consolas", 10, "bold")},
+}
+
+LOG_FORMAT = "%(asctime)s  %(levelname)-8s  %(name)s — %(message)s"
+LOG_DATE_FORMAT = "%H:%M:%S"
+
+
+class TkLogHandler(logging.Handler):
+    """
+    Logging handler that appends records to a tkinter ScrolledText widget.
+    Safe to call from worker threads: appends are scheduled via widget.after().
+    """
+
+    def __init__(self, widget) -> None:
+        super().__init__()
+        self._widget = widget
+        self.setFormatter(logging.Formatter(LOG_FORMAT, datefmt=LOG_DATE_FORMAT))
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = self.format(record) + "\n"
+            tag = _LEVEL_TAG.get(record.levelno, "info")
+            widget = self._widget
+            # Schedule on the main thread to avoid Tkinter thread-safety issues
+            widget.after(0, self._append, msg, tag)
+        except Exception:
+            self.handleError(record)
+
+    def _append(self, msg: str, tag: str) -> None:
+        widget = self._widget
+        try:
+            widget.configure(state="normal")
+            widget.insert("end", msg, tag)
+            widget.configure(state="disabled")
+            widget.see("end")
+        except Exception:
+            pass
+
+
+def _configure_widget_tags(widget) -> None:
+    """Apply colour/font tags to the ScrolledText widget once at setup."""
+    for tag_name, opts in TAG_CONFIG.items():
+        widget.tag_configure(tag_name, **opts)
+
+
+def setup_logging(
+    log_widget=None,
+    log_level: int = logging.DEBUG,
+    logger_name: Optional[str] = None,
+) -> logging.Logger:
+    """
+    Configure the root logger (or a named logger) for the toolbox.
+
+    Parameters
+    ----------
+    log_widget:
+        A tkinter.scrolledtext.ScrolledText instance.  When provided, a
+        TkLogHandler is attached so log output appears in the GUI panel.
+    log_level:
+        Minimum level forwarded to all handlers.
+    logger_name:
+        Logger to configure.  Defaults to the root logger (None).
+
+    Returns
+    -------
+    The configured logger.
+    """
+    logger = logging.getLogger(logger_name)
+    logger.setLevel(log_level)
+
+    # Avoid adding duplicate handlers if called more than once
+    if logger.handlers:
+        logger.handlers.clear()
+
+    fmt = logging.Formatter(LOG_FORMAT, datefmt=LOG_DATE_FORMAT)
+
+    # Console handler
+    console = logging.StreamHandler()
+    console.setLevel(log_level)
+    console.setFormatter(fmt)
+    logger.addHandler(console)
+
+    # Tkinter widget handler
+    if log_widget is not None:
+        _configure_widget_tags(log_widget)
+        tk_handler = TkLogHandler(log_widget)
+        tk_handler.setLevel(log_level)
+        logger.addHandler(tk_handler)
+
+    # Suppress noisy third-party loggers that produce hundreds of debug lines
+    # per GT-SUITE API call (py4j Java gateway communication)
+    for _noisy in ("py4j", "py4j.java_gateway", "py4j.clientserver"):
+        logging.getLogger(_noisy).setLevel(logging.WARNING)
+
+    return logger

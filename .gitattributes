@@ -1,0 +1,37 @@
+# ==========================================================================
+# Git attributes
+# ==========================================================================
+
+# Default: let git decide, and normalise text to LF in the repository.
+* text=auto
+
+# --- GT-SUITE model files -------------------------------------------------
+# These are XML but machine-generated with CRLF endings and single lines
+# tens of thousands of characters long. Marking them -text keeps them
+# byte-exact on every platform (no EOL rewriting, no spurious diffs), which
+# is what GT-SUITE expects. They still compress well in git, so they do NOT
+# belong in LFS.
+*.gtc    -text
+*.gtm    -text
+*.gtsub  -text
+*.gto    -text
+
+# --- Python ---------------------------------------------------------------
+*.py     text eol=lf
+*.md     text eol=lf
+*.toml   text eol=lf
+*.ini    text eol=lf
+
+# --- Git LFS: large binary documents --------------------------------------
+# The .gitignore whitelist means these are not tracked by default. These
+# rules are a safety net: if one is ever added deliberately with
+# `git add -f`, it goes to LFS instead of bloating the git history.
+# Requires `git lfs install` once per machine.
+*.xlsx   filter=lfs diff=lfs merge=lfs -text
+*.xlsm   filter=lfs diff=lfs merge=lfs -text
+*.xls    filter=lfs diff=lfs merge=lfs -text
+*.pptx   filter=lfs diff=lfs merge=lfs -text
+*.ppt    filter=lfs diff=lfs merge=lfs -text
+*.docx   filter=lfs diff=lfs merge=lfs -text
+*.doc    filter=lfs diff=lfs merge=lfs -text
+*.pdf    filter=lfs diff=lfs merge=lfs -text
