@@ -17,23 +17,23 @@ external sub-assembly for use in a larger system model.
 
 | Folder | Models |
 |---|---:|
-| `00_General` | 13 |
-| `01_Pumps` | 25 |
-| `02_Compressors` | 33 |
-| `03_HeatExchangers` | 7 |
-| `04_Valves` | 779 |
-| `05_Filter` | 37 |
+| `00_General` | 22 |
+| `01_Pumps` | 43 |
+| `02_Compressors` | 40 |
+| `03_HeatExchangers` | 8 |
+| `04_Valves` | 792 |
+| `05_Filter` | 41 |
 | `06_WaterSeparator` | 15 |
 | `07_JetEjector` | 12 |
-| `08_Blower` | 11 |
+| `08_Blower` | 12 |
 | `09_IndustrialBurner` | 1 |
 | `10_Electrical` | 12 |
 | `11_ExpansionTank` | 4 |
 | `12_Controls` | 6 |
-| `12_WaterDrainer` | 19 |
+| `12_WaterDrainer` | 22 |
 | `13_Tank` | 1 |
 | `14_Humidifier` | 295 |
-| `15_Sensor` | 6 |
+| `15_Sensor` | 10 |
 | `16_Pipes` | 48 |
 | `99_GT-Automation` | Python toolbox |
 
@@ -169,3 +169,19 @@ pip install -r requirements.txt
 `00`–`16` are otherwise complete with no gaps, so renumbering one of them
 means either taking `17` or shifting everything above it. Left as-is for now
 so that existing model paths keep resolving.
+
+---
+
+## Recovering the `.gtsub` sub-assemblies
+
+The 60 `.gtsub` external sub-assemblies are **not** in the working tree, but
+they are preserved in history at commit `cfbe99c`. To get them back:
+
+```bash
+git checkout cfbe99c -- '*.gtsub'          # restore all 60
+git checkout cfbe99c -- path/to/one.gtsub  # restore just one
+git show --stat cfbe99c                    # see everything in that commit
+```
+
+That commit also recovered 34 `.gtc` and 27 `.gtm` models that existed only
+in the old Azure history and were absent from the initial import.
