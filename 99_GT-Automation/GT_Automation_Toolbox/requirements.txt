@@ -1,0 +1,27 @@
+# GT Automation Toolbox - Python dependencies
+# Generated from the working .venv (Python 3.13.9, GT-SUITE 2026).
+#
+#   python -m venv .venv
+#   .venv\Scripts\activate
+#   pip install -r requirements.txt
+#
+# NOTE: `gtisoft` is deliberately absent. It is NOT a pip package - it is
+# loaded out of %GTIHOME%\v2026\GTsuite\ext\gtsuite.jar at runtime, so it
+# only needs a valid GTIHOME environment variable.
+
+# --- GT-SUITE gateway -----------------------------------------------------
+# Must match the py4j jar shipped with your GT-SUITE install.
+# GT-SUITE 2026 ships py4j-0.10.9.7.jar, so this pin is required.
+py4j==0.10.9.7
+
+# --- Windows COM (SolidWorks automation, Excel) ---------------------------
+pywin32==312
+
+# --- Data handling --------------------------------------------------------
+numpy==2.5.1
+pandas==3.0.5
+openpyxl==3.1.5
+PyYAML==6.0.3
+
+# --- Testing --------------------------------------------------------------
+pytest==9.1.1

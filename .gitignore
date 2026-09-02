@@ -1,8 +1,9 @@
 # ==========================================================================
 # Whitelist .gitignore
 #
-# Everything is ignored by default. Only GT-SUITE model files and Python
-# sources are tracked, so the repository stays clean and usable anywhere.
+# Everything is ignored by default. Only GT-SUITE model files, Python
+# sources and the config needed to run them are tracked, so the repository
+# stays clean and usable anywhere.
 #
 # To add a file that is normally ignored:  git add -f <path>
 # To check why a path is ignored:          git check-ignore -v <path>
@@ -27,9 +28,18 @@
 !LICENSE
 !*.md
 
+# --- 3b. Re-admit project config needed to actually run the toolbox -------
+!requirements.txt
+!*.ini
+!*.example
+
 # --- 4. Re-exclude paths that would otherwise slip through ----------------
 #     These come last: for equally specific rules the final match wins, and
 #     an excluded directory can never have its contents re-included.
+
+# Machine-specific config. settings.toml.example is shipped instead; each
+# user copies it to settings.toml and fills in their own local paths.
+settings.toml
 
 # Claude Code / AI assistant state - never upload
 .claude/

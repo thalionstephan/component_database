@@ -1,0 +1,46 @@
+# =============================================================
+# GT Automation Toolbox — Machine-specific settings
+# Edit this file for your local installation.
+# Do NOT commit project-specific file names (PID_EXCEL, etc.)
+# into this file — those live in write_results/Pipeline/config.py.
+# =============================================================
+
+[paths]
+# Root directory of the component database
+root_dir  = "D:/component-database"
+
+# Variable mapping Excel file for component creation
+mapping   = "D:/component-database/99_GT-Automation/GT_Automation_Toolbox/component_creation/variable_mapping/VariableMapping.xlsx"
+
+# Base directory for the write_results pipeline outputs
+write_base = "D:/component-database/99_GT-Automation/GT_Automation_Toolbox/write_results"
+
+# GLX result files (leave glx_eol empty if no End-of-Life file)
+glx_bol   = "C:/path/to/your/BeginOfLife.glx"
+glx_eol   = ""
+
+[gt_suite]
+# GT-SUITE application ports
+port_ise  = 25333
+port_post = 25335
+
+[project]
+# Project metadata written into output templates
+name         = "Nazara"
+pid_revision = "V02"
+pid_number   = "00"
+
+[piping]
+# SolidWorks executable (used to start SW if needed)
+sw_exe         = "C:/Program Files/SOLIDWORKS Corp/SOLIDWORKS/SLDWORKS.exe"
+
+# Default output directory for generated YAML blueprints
+output_dir     = ""
+
+# GT-SUITE piping automation template and library paths
+template_gtsub = ""
+component_lib  = ""
+fluid_lib      = ""
+
+# GT-SUITE port for piping automation (default 25125)
+port_piping    = 25125
