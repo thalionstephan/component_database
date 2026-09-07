@@ -840,6 +840,52 @@ rlts    = doc.get_case_rlts(case_index)
 
 Per-change rationale lives inline in the sections above (search for the year-month tag, e.g. `fixed 2026-08`); this is the index.
 
+### 2026-09
+
+**Component Creation — port sizes given as G threads**
+
+Supplier sheets used to name the port size only as `DNxx`. They now also use
+G threads (ISO 228 Whitworth pipe thread), so `convert_dn_to_mm()` was
+extended. A G size is mapped to its **DN equivalent** and then resolved
+through `DN_TO_MM`, so `G 1/2"` and `DN15` can never disagree about a port.
+
+| G size | DN | mm (DIN 2448 bore) |
+|---|---|---|
+| `G 1/8"` | DN6 | 6 |
+| `G 1/4"` | DN8 | 8 |
+| `G 3/8"` | DN10 | 13.6 |
+| `G 1/2"` | DN15 | 17.3 |
+| `G 3/4"` | DN20 | 22.3 |
+| `G 1"` | DN25 | 28.5 |
+| `G 1 1/4"` | DN32 | 37.2 |
+| `G 1 1/2"` | DN40 | 43.1 |
+| `G 2"` | DN50 | 54.5 |
+| `G 2 1/2"` | DN65 | 70.3 |
+| `G 3"` | DN80 | 82.5 |
+| `G 4"` | DN100 | 107.1 |
+
+Note the mm column is the **DIN 2448 inner diameter**, not the nominal size:
+`G 1/2"` yields **17.3 mm**, not 15 mm. This was a deliberate choice — the G/DN
+table asserts the two are the same port, and using the nominal 15 mm would make
+the two spellings produce different diameters, a ~33% flow-area difference that
+shifts every Kv fit. (`DN2`/`DN6` in `DN_TO_MM` are nominal rather than DIN
+bores, so the small sizes agree with the nominal reading anyway.)
+
+| Change | Where | Effect |
+|---|---|---|
+| G threads accepted | `G_INCH_TO_DN`, `_g_thread_inches()`, `_designation_to_mm()` (new) | `G1/2`, `G 3/4`, `G1`, `G 1 1/2`, `G1-1/2`, `G½`, `G1½`, trailing inch marks, lower case. Unknown sizes (`G 5"`, `G7/16`) return `None` with a warning rather than an interpolated diameter. |
+| Two-value cells resolve when they agree | `convert_dn_to_mm()` | The workbooks contain `G 3/4 G3/4` (8x) and `G3/8 G1/2` (8x), plus `DN20/DN25` (12x). `/` is both a fraction bar and a value separator, so cells are **matched** rather than split. Agreeing pairs now resolve (`G 3/4 G3/4` -> 22.3, previously `None`); differing pairs stay `None` but the warning names both sizes. |
+| Unit handling covers G | `is_size_designation()` (new), used by `call_variable_mapping()` | A size designation carries no unit. The old check was `startswith("DN")`, so a `G1/2` cell would have fallen through and been assigned a unit. |
+| `DN8` left out of `DN_TO_MM` on purpose | — | It occurs 8x in supplier data and `G 1/4"` maps to it. The numeric fallback already gives 8.0 mm; adding the DIN 2448 bore (~9.5 mm) would silently change those cells. Pinned by a test so adding it stays a conscious change. |
+
+Covered by `tests/test_diameter_parsing.py` (99 tests): the G/DN equivalence,
+every spelling found in the real workbooks, all 18 existing `DN_TO_MM` results
+as a regression guard, and `is_size_designation()`. Five mutations were checked
+(remapped G size, dual-value guard removed, fraction expansion off,
+`is_size_designation` stubbed, mixed-number handling disabled) - each fails the
+suite.
+
+
 ### 2026-08
 
 **Component Creation — valve behaviour**

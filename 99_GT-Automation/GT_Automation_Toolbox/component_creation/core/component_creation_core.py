@@ -8,6 +8,7 @@ import numpy as np
 from openpyxl import Workbook, load_workbook # for ExtractData
 from openpyxl.styles import PatternFill # for ExtractData
 import gc
+import re
 
 from toolbox import excel_cache
 from toolbox.progress import OperationCancelled
@@ -75,6 +76,56 @@ DN_TO_MM = {
     "DN300": 309.7
 }
 
+# DN8 is intentionally absent above. It occurs in supplier data and the
+# numeric fallback in convert_dn_to_mm already resolves it to 8.0 mm;
+# inventing a DIN 2448 inner diameter here would silently change those cells.
+
+# ----------------------------------------------------------------------
+# G-thread (Whitworth pipe thread, ISO 228) support
+# ----------------------------------------------------------------------
+# Supplier sheets increasingly give the port size as a G thread instead of a
+# DN size. Each G size maps onto its equivalent DN size and is then resolved
+# through DN_TO_MM, so "G 1/2" and "DN15" can never disagree about a port.
+G_INCH_TO_DN = {
+    0.125: "DN6",     # G 1/8"
+    0.25:  "DN8",     # G 1/4"
+    0.375: "DN10",    # G 3/8"
+    0.5:   "DN15",    # G 1/2"
+    0.75:  "DN20",    # G 3/4"
+    1.0:   "DN25",    # G 1"
+    1.25:  "DN32",    # G 1 1/4"
+    1.5:   "DN40",    # G 1 1/2"
+    2.0:   "DN50",    # G 2"
+    2.5:   "DN65",    # G 2 1/2"
+    3.0:   "DN80",    # G 3"
+    4.0:   "DN100",   # G 4"
+}
+
+# Vulgar fractions, as datasheets print them ('G 11/2"').
+_VULGAR_FRACTIONS = {
+    "⅛": " 1/8",
+    "¼": " 1/4",
+    "⅜": " 3/8",
+    "½": " 1/2",
+    "⅝": " 5/8",
+    "¾": " 3/4",
+    "⅞": " 7/8",
+}
+
+# One size designation. Cells sometimes hold two ("G 3/4 G3/4",
+# "DN20/DN25"), so designations are matched rather than split - "/" is both a
+# fraction bar and a value separator, so splitting on it cannot work.
+_DESIGNATION_RE = re.compile(
+    r"DN[\s-]*\d+(?:\.\d+)?"                      # DN15, DN 20, DN-15, DN20.0
+    r"|G[\s-]*\d+(?:\s*[-\s]\s*\d+\s*/\s*\d+"      # G1 1/2, G1-1/2
+    r"|\s*/\s*\d+)?",                             # G1/2, G3/8
+    re.IGNORECASE,
+)
+
+# The size part of a G designation: optional whole inches, then either a
+# fraction or a plain number.
+_G_SIZE_RE = re.compile(r"^(?:(\d+)[\s-]+)?(?:(\d+)\s*/\s*(\d+)|(\d+(?:\.\d+)?))$")
+
 
 def safe_delete(file_path, retries=10, delay=2):
 
@@ -101,43 +152,148 @@ def safe_delete(file_path, retries=10, delay=2):
     return False
 
 
+def _g_thread_inches(size_text):
+    """
+    Inches named by the size part of a G designation ("1 1/2" -> 1.5).
+
+    Returns None when the text is not a size, so callers can fall through.
+    """
+    match = _G_SIZE_RE.match(size_text.strip(" -"))
+
+    if not match:
+        return None
+
+    whole, numerator, denominator, plain = match.groups()
+
+    if plain is not None:
+        inches = float(plain)
+    else:
+        try:
+            inches = float(numerator) / float(denominator)
+        except (TypeError, ValueError, ZeroDivisionError):
+            return None
+
+    if whole:
+        inches += float(whole)
+
+    return inches
+
+
+def _designation_to_mm(token):
+    """Resolve a single DN or G designation to millimetres, or None."""
+    text = token.strip().upper()
+
+    # ---- DN size -----------------------------------------------------
+    if text.startswith("DN"):
+        digits = text[2:].strip(" -")
+
+        try:
+            key = "DN" + str(int(float(digits)))
+        except ValueError:
+            return None
+
+        if key in DN_TO_MM:
+            return DN_TO_MM[key]
+
+        # Not in the table (e.g. DN8): read the nominal size as millimetres.
+        try:
+            return float(digits)
+        except ValueError:
+            return None
+
+    # ---- G thread ----------------------------------------------------
+    if text.startswith("G"):
+        inches = _g_thread_inches(text[1:])
+
+        if inches is None:
+            return None
+
+        dn = G_INCH_TO_DN.get(round(inches, 4))
+
+        if dn is None:
+            print(f"[WARNING] No DN equivalent for thread size {token.strip()!r}")
+            return None
+
+        return _designation_to_mm(dn)
+
+    return None
+
+
+def is_size_designation(value):
+    """
+    True when a raw cell names a port size (DN15, G 1/2) rather than a number.
+
+    Such a cell carries no unit of its own, which is why the unit handling in
+    call_variable_mapping() has to recognise it.
+    """
+    if not isinstance(value, str):
+        return False
+
+    text = value.strip().upper()
+
+    for glyph, replacement in _VULGAR_FRACTIONS.items():
+        text = text.replace(glyph, replacement)
+
+    return bool(_DESIGNATION_RE.match(text))
+
+
 def convert_dn_to_mm(value):
+    """
+    Resolve a port-size cell to a diameter in millimetres.
+
+    Accepts DN sizes ("DN15", "DN 20", "DN-15", "DN20.0") and, since suppliers
+    started quoting threads, G sizes ("G1/2", "G 3/4", "G 1 1/2", "G2"). A G
+    size is mapped to its DN equivalent per ISO 228 and then resolved through
+    DN_TO_MM, so the two spellings of one port always give the same diameter.
+
+    A cell holding two designations resolves only when both mean the same size
+    ("G 3/4 G3/4"). Genuinely different pairs ("G3/8 G1/2", "DN20/DN25") stay
+    unresolved, because silently picking one of them would be a guess.
+    """
     if value is None:
         return None
 
-    val = str(value).strip().upper()
+    raw = str(value).strip()
 
-    # normalize
-    val = val.replace(" ", "")
-    val = val.replace(",", ".")
-    val = val.replace("-", "")
+    if not raw:
+        return None
 
-    # handle DN with float like DN20.0
-    if val.startswith("DN"):
-        try:
-            num = float(val.replace("DN", ""))
-            val_clean = f"DN{int(num)}"  # -> DN20
-        except:
-            val_clean = val
-    else:
-        val_clean = val
+    # German decimal commas, and vulgar fractions as datasheets print them.
+    text = raw.replace(",", ".")
 
-    # exact lookup
-    if val_clean in DN_TO_MM:
-        return DN_TO_MM[val_clean]
+    for glyph, replacement in _VULGAR_FRACTIONS.items():
+        text = text.replace(glyph, replacement)
 
-    # fallback (nur wenn kein mapping vorhanden)
-    if val.startswith("DN"):
-        try:
-            return float(val.replace("DN", ""))
-        except:
+    tokens = _DESIGNATION_RE.findall(text)
+
+    if tokens:
+        sizes = []
+
+        for token in tokens:
+            mm = _designation_to_mm(token)
+
+            if mm is not None and mm not in sizes:
+                sizes.append(mm)
+
+        if len(sizes) == 1:
+            return sizes[0]
+
+        if len(sizes) > 1:
+            print(f"[WARNING] {raw!r} names {len(sizes)} different sizes "
+                  f"{sizes} - a port size cell must name exactly one")
             return None
 
-    # normal numeric fallback
-    try:
-        return float(val)
-    except:
+        print(f"[WARNING] Could not resolve size designation {raw!r}")
         return None
+
+    # A plain number is already in millimetres.
+    try:
+        return float(text)
+    except ValueError:
+        print(f"[WARNING] Could not resolve size designation {raw!r}")
+        return None
+
+
 
 class ProcessingContext:
     def __init__(self, df, mapping_path, short_name, units):
@@ -531,12 +687,10 @@ def call_variable_mapping(ctx, attribute_names):
                 print(f"[DEBUG] H component → No Unit for {gt}")
                 continue
 
-            # SPECIAL CASE: DN values (NO UNIT!)
-            val_str = str(value).upper()
-
-            if isinstance(value, str) and val_str.startswith("DN"):
+            # SPECIAL CASE: size designations carry no unit (DN15, G 1/2)
+            if is_size_designation(value):
                 units[gt] = ctx.units['No Unit']
-                print(f"[DEBUG] DN detected for {gt} → No Unit")
+                print(f"[DEBUG] Size designation {value!r} for {gt} → No Unit")
                 continue
 
             # HANDLE VALID STRING UNITS
