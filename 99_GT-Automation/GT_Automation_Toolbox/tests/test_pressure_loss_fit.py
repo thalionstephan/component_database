@@ -23,8 +23,17 @@ comparison already uses. Verified on the real workbooks — k for the Pa sheets
 went 2706.9 → 27069.4, the bar sheet 15792.0 → 499.4, and both mbar sheets
 were unchanged to four decimals.
 
+The **flow** column had the same bug in a worse form: no conversion at all,
+so it was implicitly m³/h. 67 sheets are — but 10 are `L/min` and one is `L/h`.
+Reading L/min as m³/h makes the supplier flow 16.67x too large, which reported
+94.0% error on components that were fine; L/h is 1000x -> 99.9%. That, not the
+models, is what the 80-100% cluster in the QA sheet was: MannHummel 94.44%,
+Schwer 94.01%, Siemens 96.83%, Schwer (L/h) 99.84%. `convert_flow_to_m3h()`
+gained L/min and L/h, and both columns now go through their converter.
+
 The sharpest property here is unit-independence: one physical curve, written
-in mbar, Pa or bar, must produce the same fit and the same error.
+in any combination of those units, must produce the same fit and the same
+error.
 """
 from types import SimpleNamespace
 
@@ -151,6 +160,16 @@ def ploss_for(unit, short_name="FT"):
     return {"FLOWF_VFR": q_col, "DPRP": dp_col}
 
 
+def dp_unit(ccc, book, mapping, short_name="FT"):
+    return ccc.resolve_excel_column_unit(book, PDM, mapping, short_name,
+                                         ccc.DP_GT_KEYS, ccc.DEFAULT_DP_UNIT)
+
+
+def flow_unit(ccc, book, mapping, short_name="FT"):
+    return ccc.resolve_excel_column_unit(book, PDM, mapping, short_name,
+                                         ccc.FLOW_GT_KEYS, ccc.DEFAULT_FLOW_UNIT)
+
+
 def run_comparison(ccc, book, ploss, short_name="FT", results=None, mapping=None):
     ccc.UNITS = UNITS
     return ccc.calculate_KVs_from_pressure_loss(
@@ -167,7 +186,7 @@ class TestReadingTheDeltaPUnit:
     @pytest.mark.parametrize("unit", ["mbar", "Pa", "bar"])
     def test_unit_is_read_from_the_sheet(self, ccc, write_sheet, mapping_xlsx, unit):
         book = write_sheet(build_ploss_sheet(unit=unit))
-        assert ccc.resolve_excel_dp_unit(book, PDM, mapping_xlsx, "FT") == unit
+        assert dp_unit(ccc, book, mapping_xlsx) == unit
 
     def test_the_column_is_found_by_gt_key_not_position(self, ccc):
         """
@@ -186,7 +205,7 @@ class TestReadingTheDeltaPUnit:
         keeps such a sheet behaving as it always did, with a warning.
         """
         book = write_sheet(build_ploss_sheet(include_unit_row=False))
-        unit = ccc.resolve_excel_dp_unit(book, PDM, mapping_xlsx, "FT")
+        unit = dp_unit(ccc, book, mapping_xlsx)
 
         assert unit == ccc.DEFAULT_DP_UNIT == "mbar"
         assert "assuming mbar" in capsys.readouterr().out
@@ -195,7 +214,7 @@ class TestReadingTheDeltaPUnit:
                                                       mapping_xlsx):
         """`MappingH` has no Δp column at all — the caller then falls back."""
         book = write_sheet(build_ploss_sheet())
-        assert ccc.resolve_excel_dp_unit(book, PDM, mapping_xlsx, "H") is None
+        assert dp_unit(ccc, book, mapping_xlsx, short_name="H") is None
 
 
 # ======================================================================
@@ -301,3 +320,78 @@ class TestExtrapolationItself:
 
         out = capsys.readouterr().out
         assert f"{TRUE_K:.5f}" in out, f"expected k = {TRUE_K} in:\n{out}"
+
+
+# ======================================================================
+# The flow column — same bug, one column over
+# ======================================================================
+
+# The same curve again, with the FLOW column in each unit the sheets use.
+FLOW_FACTOR = {"m^3/h": 1.0, "L/min": 1 / 0.06, "L/h": 1000.0}
+
+
+def build_flow_unit_sheet(flow_unit_name):
+    """The mbar curve with its flow column expressed in `flow_unit_name`."""
+    points = [(dp, q * FLOW_FACTOR[flow_unit_name]) for dp, q in IN_UNIT["mbar"]]
+    return build_ploss_sheet(unit="mbar", points=points,
+                             flow_unit=flow_unit_name), points
+
+
+class TestFlowColumnUnits:
+
+    @pytest.mark.parametrize("unit_name", ["m^3/h", "L/min", "L/h"])
+    def test_flow_unit_is_read_from_the_sheet(self, ccc, write_sheet,
+                                              mapping_xlsx, unit_name):
+        sheet, _ = build_flow_unit_sheet(unit_name)
+        assert flow_unit(ccc, write_sheet(sheet), mapping_xlsx) == unit_name
+
+    @pytest.mark.parametrize("unit_name", ["m^3/h", "L/min", "L/h"])
+    def test_one_curve_in_any_flow_unit_gives_the_same_error(
+            self, ccc, write_sheet, mapping_xlsx, unit_name):
+        """
+        The property the missing conversion violated. L/min reported 94 % and
+        L/h 99.9 % on a component sitting exactly on its own curve.
+        """
+        sheet, points = build_flow_unit_sheet(unit_name)
+        book = write_sheet(sheet)
+        ploss = {"FLOWF_VFR": [q for _, q in points],
+                 "DPRP": [dp for dp, _ in points]}
+
+        result = run_comparison(ccc, book, ploss, mapping=mapping_xlsx)
+        assert result == pytest.approx(0.0, abs=1e-6)
+
+    @pytest.mark.parametrize("unit_name, factor", [("L/min", 0.06), ("L/h", 0.001)])
+    def test_converter_factors(self, ccc, unit_name, factor):
+        """1 L/min = 0.06 m³/h; 1 L/h = 0.001 m³/h."""
+        assert ccc.convert_flow_to_m3h(1.0, unit_name) == pytest.approx(factor)
+        assert ccc.convert_flow_to_m3h(1.0, unit_name.lower()) == pytest.approx(factor)
+
+    def test_previously_supported_flow_units_are_unchanged(self, ccc):
+        assert ccc.convert_flow_to_m3h(1.0, "L/s") == pytest.approx(3.6)
+        assert ccc.convert_flow_to_m3h(1.0, "m^3/s") == pytest.approx(3600.0)
+        assert ccc.convert_flow_to_m3h(2.5, "m^3/h") == pytest.approx(2.5)
+
+    def test_unsupported_flow_unit_is_not_verified(self, ccc, write_sheet,
+                                                   mapping_xlsx, capsys):
+        sheet, points = build_flow_unit_sheet("m^3/h")
+        sheet.iloc[8, 0] = "gpm"                       # the flow unit cell
+        book = write_sheet(sheet)
+        ploss = {"FLOWF_VFR": [q for _, q in points],
+                 "DPRP": [dp for dp, _ in points]}
+
+        assert run_comparison(ccc, book, ploss, mapping=mapping_xlsx) is None
+        assert "Unsupported flow unit" in capsys.readouterr().out
+
+    def test_both_columns_can_be_wrong_at_once(self, ccc, write_sheet, mapping_xlsx):
+        """
+        FFT 006.002.0001 and MannHummel 006.002.0002 are L/min *and* Pa; CV
+        Ruck 003.020.0124 is L/min *and* bar. Fixing only the Δp column would
+        have left them ~94 % out.
+        """
+        points = [(dp * 100000.0, q / 0.06) for dp, q in CURVE_BAR]   # Pa + L/min
+        sheet = build_ploss_sheet(unit="Pa", points=points, flow_unit="L/min")
+        book = write_sheet(sheet)
+        ploss = {"FLOWF_VFR": [q for _, q in points],
+                 "DPRP": [dp for dp, _ in points]}
+
+        assert run_comparison(ccc, book, ploss, mapping=mapping_xlsx) == pytest.approx(0.0, abs=1e-6)

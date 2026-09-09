@@ -399,7 +399,24 @@ The fix reads the unit the sheet declares (`resolve_excel_dp_unit()`) and routes
 
 Measured on the real workbooks: `k` for the two Pa sheets went 2706.9 → 27069.4 and 2636.6 → 26365.9, the bar sheet 15791.96 → 499.39, and both mbar sheets were identical to four decimals. **Existing QA numbers for the three affected components will change on their next run** — CV Ruck `003.020.0124` currently reports 99.77 %, which is this bug, not the model.
 
-**Still open (flagged 2026-09):** this function takes `np.mean()` of the whole simulated flow and Δp traces, where `calculate_KVs_direct()` and `calculate_KVs_Value()` both take `values[0]`. For a nonlinear law `mean(Q)` is not the flow at `mean(Δp)`, and a trace that includes a settling period from zero drags `Q_sim` down — which drives the relative error toward 100 % from below, the shape of the 80–100 % cluster in the QA sheet (Schwer 94 %, MannHummel 94 %, Siemens 96 %, Wille 99 %). Whether that is a second bug or the models genuinely being off needs a `.glx` opened from a high-error component, which needs a free GT-POST session; it has not been checked.
+**The flow column had the same bug, in a worse form (fixed 2026-09):** it had **no conversion at all** — `q_val = float(q)` — so it was implicitly m³/h. 67 sheets are; **10 are `L/min` and one is `L/h`**. Reading L/min as m³/h makes the supplier flow 16.67x too large, and `k` with it, which reported **94.0 %** error on a component sitting exactly on its own curve; `L/h` is 1000x, giving **99.9 %**. That is what the 80–100 % cluster in the QA sheet actually was, and the predictions land on the reported numbers:
+
+| Sheet | Flow | Δp | Predicted | QA sheet |
+|---|---|---|---|---|
+| MannHummel `006.002.0003` | L/min | mbar | 94.00 % | 94.44 % |
+| Schwer `006.002.0014` | L/min | mbar | 94.00 % | 94.01 % |
+| Schwer `003.037.0003` | L/min | mbar | 94.00 % | 92.85 % |
+| Siemens `2028` / `2253` / `2262` | L/min | mbar | 94.00 % | 93.90 / 96.83 / 95.02 % |
+| Schwer `007.001.0121` | **L/h** | mbar | 99.90 % | 99.84 % |
+| FFT `006.002.0001` | L/min | **Pa** | (both) | 82.86 % |
+| MannHummel `006.002.0002` | L/min | **Pa** | (both) | 85.47 % |
+| Ruck `003.020.0124` | L/min | **bar** | (both) | 99.77 % |
+
+The last three carry **both** unit bugs, and on the two Pa sheets they partly cancelled — Pa made `k` 10x small while L/min made it 16.7x large, netting 1.7x — which is why they reported 83–85 % rather than 94 %. Ruck compounded instead: 31.6 × 16.7 = 527x. Fixing only the Δp column would have left all three ~94 % out.
+
+`convert_flow_to_m3h()` gained `L/min` (× 0.06) and `L/h` (× 0.001) — additive, since both previously returned `None`. `resolve_excel_dp_unit()` became `resolve_excel_column_unit(..., gt_keys, default)`, called once per column with `DP_GT_KEYS` / `FLOW_GT_KEYS`. Measured on the real workbooks, `k` after the fix: FFT 2706.9 → 1624.2, MannHummel `0003` 247.1 → 14.83, Schwer `003.037.0003` 14.83 → 0.8895, Ruck 15792.0 → 29.96, Schwer `007.001.0121` 24.17 → 0.0242; the m³/h + mbar sheets unchanged to four decimals. **Thirteen components will report different — correct — errors on their next run.**
+
+**Closed (2026-09):** `np.mean()` over the simulated traces was suspected as a second cause, since `calculate_KVs_direct()` and `calculate_KVs_Value()` both take `values[0]` instead. It is not one — the standalone runs are steady-state, so the mean of a flat trace is its value. Left as `np.mean()`: equivalent here, and slightly more robust to sampling noise. It would **not** be equivalent if any of these models ever became transient.
 
 **Hand valves (`H`) — the Cd/XYTable path (documented 2026-09):** a hand valve has no actuator, so almost none of the valve machinery in this section applies to it — no NO/NC state, no `Gain` equation, no `SignalGenerator` signal, no opening/closing time, no ball-valve template routing. What it has instead is a **lift/Kv table** on the supplier sheet, and that table *is* the model. `H` is fully implemented and has been producing components for a while (`04_Valves/7_HandValves` currently holds Ari, Heco, HyLok, Landefeld, Nieruf, Pfister and Schwer); it is simply implemented along a different path from every other component type, which is what this entry documents.
 
@@ -918,7 +935,7 @@ One subtlety worth preserving if this is ever refactored: `close()` reads its at
 .venv\Scripts\python.exe -m pytest
 ```
 
-A hermetic pytest suite lives in `tests/` (added 2026-08, 402 tests) — no GT-SUITE, no SolidWorks, no license seat. GT-SUITE documents/parts, its object library and the `gtisoft` gateway are replaced by fakes in `tests/conftest.py`; workbooks are generated on the fly. It covers the valve equation matrix (all eight realization × NO/NC combinations), `NAMXYT` selection, the switch travel-rate conversion including the Limiter/Filter branch, DN/G port-size parsing, the hand-valve Cd/XYTable path and its direct-Kv comparison, the ball-valve angle sheet and its Cd-table label handling, the filter's two data shapes and the template/comparison routing between them, which workbook sheets count as component data, unit-independence of the Δp/flow fit, GT session teardown on success/failure/cancellation, the `OperationCancelled` contract, and the Excel cache (equivalence, invalidation, `header`/`engine` keying, mutation isolation).
+A hermetic pytest suite lives in `tests/` (added 2026-08, 413 tests) — no GT-SUITE, no SolidWorks, no license seat. GT-SUITE documents/parts, its object library and the `gtisoft` gateway are replaced by fakes in `tests/conftest.py`; workbooks are generated on the fly. It covers the valve equation matrix (all eight realization × NO/NC combinations), `NAMXYT` selection, the switch travel-rate conversion including the Limiter/Filter branch, DN/G port-size parsing, the hand-valve Cd/XYTable path and its direct-Kv comparison, the ball-valve angle sheet and its Cd-table label handling, the filter's two data shapes and the template/comparison routing between them, which workbook sheets count as component data, unit-independence of the Δp/flow fit in both columns, GT session teardown on success/failure/cancellation, the `OperationCancelled` contract, and the Excel cache (equivalence, invalidation, `header`/`engine` keying, mutation isolation).
 
 **A green run does not prove a generated `.gtc`/`.gtm` is valid in GT-SUITE** — attribute names and units are asserted as the strings we pass to the API, not as things GT-SUITE accepted. See `tests/README.md` for scope, what's deliberately not covered, and the mutation-checking convention (reintroduce the bug, confirm the test fails, revert — this is how the `NormallyOpenClose` misdiagnosis was caught).
 
@@ -1069,7 +1086,7 @@ matching literal `90` was replaced in the same way, so the ball-valve travel
 rate is `angle / time` — the rate and the commanded angle have to describe the
 same valve. Seventeen tests added; seven mutations checked, all caught.
 
-**Component Creation — Δp column units in the pressure-loss fit**
+**Component Creation — supplier units in the pressure-loss fit**
 
 The reported symptom was "the error explodes every time it extrapolates". The
 cause was one line in `calculate_KVs_from_pressure_loss()`: `dp_val / 1000.0`
@@ -1090,13 +1107,27 @@ Measured on the real workbooks: k 2706.9 → 27069.4 and 2636.6 → 26365.9 (Pa)
 15791.96 → 499.39 (bar), mbar unchanged to four decimals. The three affected
 components will report different — correct — errors on their next run.
 
-Covered by `tests/test_pressure_loss_fit.py` (19 tests), whose central
-property is unit-independence: one physical curve written in mbar, Pa or bar
-must produce the same fit and the same error. Plus the NOT VERIFIED path for
-an unknown unit, the mbar no-op guard, `CV`'s own GT keys, and two tests that
-extrapolating a correct component reports ~0 % error — the fact that makes an
-exploding error while extrapolating a reliable unit-scale symptom. Five
-mutations checked, all five fail the suite.
+**The flow column had the same bug** and it was the bigger one: no conversion
+at all, so `L/min` (10 sheets) read as m3/h reported 94.0 % on components that
+were fine, and `L/h` (1 sheet) 99.9 %. That was the 80-100 % cluster in the QA
+sheet, matched sheet by sheet against the reported numbers.
+`convert_flow_to_m3h()` gained L/min and L/h; `resolve_excel_dp_unit()` became
+`resolve_excel_column_unit(..., gt_keys, default)` and is called once per
+column. Thirteen components in total will report corrected errors next run.
+
+`np.mean()` over the simulated traces, flagged as a possible second cause, is
+**not** one: the standalone runs are steady-state, so it equals `values[0]`.
+Left as-is and recorded.
+
+Covered by `tests/test_pressure_loss_fit.py` (30 tests), whose central
+property is unit-independence: one physical curve written in any combination
+of those units must produce the same fit and the same error — including the
+sheets that carry both bugs at once. Plus the NOT VERIFIED paths for an
+unknown unit in either column, the no-op guards for m3/h and mbar, `CV`'s own
+GT keys, the converter factors, and two tests that extrapolating a correct
+component reports ~0 % error — the fact that makes an exploding error while
+extrapolating a reliable unit-scale symptom. Ten mutations checked, all ten
+fail the suite.
 
 **Component Creation — the non-data sheet list never fully worked**
 

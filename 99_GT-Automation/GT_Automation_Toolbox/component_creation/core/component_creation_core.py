@@ -312,6 +312,14 @@ def convert_flow_to_m3h(value, unit):
     if unit in ["L/s", "l/s"]:
         return value * 3.6
 
+    elif unit in ["L/min", "l/min"]:
+        # 1 L/min = 0.06 m³/h. Used by 10 supplier sheets (filters, check
+        # valves, mass-flow sensors) whose Volume Flow column is in L/min.
+        return value * 0.06
+
+    elif unit in ["L/h", "l/h"]:
+        return value * 0.001
+
     elif unit in ["m^3/s", "m³/s"]:
         return value * 3600.0
 
@@ -2363,27 +2371,31 @@ def calculate_KVs_Value(case_rlts, PDM, ExcelFile,
 
     return relative_error
 
-# GT keys that hold the supplier Δp column, across MappingCV / MappingFilter /
-# MappingSensor. Used to find which Excel label that column has, without
-# assuming the order of the comma-separated mapping pairs.
+# GT keys for the two columns of a Δp/flow characteristic, across MappingCV /
+# MappingFilter / MappingSensor. Used to find which Excel label each column
+# has, without assuming the order of the comma-separated mapping pairs.
 DP_GT_KEYS = ("DP", "DPRP")
+FLOW_GT_KEYS = ("Q", "FLOWF_VFR")
 
-# What the Δp column is assumed to be when the sheet does not say. Every sheet
-# in the database does say (88x mbar, 2x Pa, 1x bar), so this is defensive.
+# What each column is assumed to be when the sheet does not say. Every sheet
+# in the database does say, so these are defensive.
 DEFAULT_DP_UNIT = "mbar"
+DEFAULT_FLOW_UNIT = "m^3/h"
 
 
-def resolve_excel_dp_unit(ExcelFile, sheet_name, mapping_path, short_name):
+def resolve_excel_column_unit(ExcelFile, sheet_name, mapping_path, short_name,
+                              gt_keys, default):
     """
-    The unit the supplier sheet declares for its Δp column, e.g. "mbar".
+    The unit the supplier sheet declares for one column of its Δp/flow table,
+    e.g. "mbar" or "L/min".
 
     `ploss_data` carries only values — call_variable_mapping() resolves the
     unit into a GT unit object and the raw name is dropped — so the comparison
     has to read it back from the sheet. The Excel label is taken from the same
     mapping row the write used, paired by GT key rather than by position.
 
-    Returns `DEFAULT_DP_UNIT` when the sheet has no unit cell (with a warning),
-    and `None` when the mapping itself cannot be resolved.
+    Returns `default` when the sheet has no unit cell (with a warning), and
+    `None` when the mapping itself cannot be resolved.
     """
     try:
         mapping = excel_cache.read_mapping(mapping_path,
@@ -2392,7 +2404,7 @@ def resolve_excel_dp_unit(ExcelFile, sheet_name, mapping_path, short_name):
         print(f"[WARNING] Could not read mapping for the Δp unit: {e}")
         return None
 
-    dp_label = None
+    column_label = None
 
     for excel_var, short_gt in mapping.values():
         if excel_var is None or short_gt is None:
@@ -2401,29 +2413,30 @@ def resolve_excel_dp_unit(ExcelFile, sheet_name, mapping_path, short_name):
         pairs = zip(str(excel_var).split(","), str(short_gt).split(","))
 
         for label, gt in pairs:
-            if gt.strip() in DP_GT_KEYS:
-                dp_label = label.strip()
+            if gt.strip() in gt_keys:
+                column_label = label.strip()
                 break
 
-        if dp_label:
+        if column_label:
             break
 
-    if dp_label is None:
-        print(f"[WARNING] No Δp column in {mapping_sheet_for(short_name)}")
+    if column_label is None:
+        print(f"[WARNING] No {gt_keys[0]} column in "
+              f"{mapping_sheet_for(short_name)}")
         return None
 
     df_local = excel_cache.read_sheet(ExcelFile, sheet_name)
     probe = ProcessingContext(df=df_local, mapping_path=None,
                               short_name=None, units=None)
 
-    _, unit = get_excel_table(probe, dp_label)
+    _, unit = get_excel_table(probe, column_label)
 
     if unit is None or pd.isna(unit) or not str(unit).strip():
-        print(f"[WARNING] No unit cell under {dp_label!r}"
-              f" -> assuming {DEFAULT_DP_UNIT}")
-        return DEFAULT_DP_UNIT
+        print(f"[WARNING] No unit cell under {column_label!r}"
+              f" -> assuming {default}")
+        return default
 
-    print(f"[DEBUG] Excel Δp unit for {dp_label!r}: {str(unit).strip()}")
+    print(f"[DEBUG] Excel unit for {column_label!r}: {str(unit).strip()}")
 
     return str(unit).strip()
 
@@ -2505,12 +2518,25 @@ def calculate_KVs_from_pressure_loss(case_rlts, PDM, ExcelFile,
     # always arrived together with the "extrapolation" warning. Fixed 2026-09
     # by reading the unit the sheet declares and routing it through the same
     # converter every other comparison uses.
-    dp_unit_excel = resolve_excel_dp_unit(ExcelFile, PDM,
-                                          variable_mapping_path, short_name)
+    dp_unit_excel = resolve_excel_column_unit(
+        ExcelFile, PDM, variable_mapping_path, short_name,
+        DP_GT_KEYS, DEFAULT_DP_UNIT)
 
     if dp_unit_excel is None:
         print(f"[WARNING] Falling back to {DEFAULT_DP_UNIT} for the Δp column")
         dp_unit_excel = DEFAULT_DP_UNIT
+
+    # The flow column had no conversion at all — it was implicitly assumed to
+    # be m³/h. 67 sheets are, but 10 are L/min and one is L/h, and reading
+    # L/min as m³/h makes the supplier flow 16.67x too large, which reported
+    # 94% error on components that were fine (L/h: 1000x -> 99.9%).
+    flow_unit_excel = resolve_excel_column_unit(
+        ExcelFile, PDM, variable_mapping_path, short_name,
+        FLOW_GT_KEYS, DEFAULT_FLOW_UNIT)
+
+    if flow_unit_excel is None:
+        print(f"[WARNING] Falling back to {DEFAULT_FLOW_UNIT} for the flow column")
+        flow_unit_excel = DEFAULT_FLOW_UNIT
 
     dp_vals = []
     q_vals = []
@@ -2518,7 +2544,12 @@ def calculate_KVs_from_pressure_loss(case_rlts, PDM, ExcelFile,
     for q, dp in zip(Q_excel, DP_excel):
 
         try:
-            q_val = float(q)
+            q_val = convert_flow_to_m3h(float(q), flow_unit_excel)
+
+            if q_val is None:
+                print(f"[CRITICAL] Unsupported flow unit {flow_unit_excel!r}"
+                      f" in {PDM} - cannot compare")
+                return None
 
             if isinstance(dp, str):
                 dp = dp.replace(",", ".")
