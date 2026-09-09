@@ -28,6 +28,10 @@ COM, or the real component database still needs a manual run.
 | `test_session_teardown.py` | GT session / license-seat release on success, failure, and cancellation (Version Update + Piping Automation) |
 | `test_cancellation.py` | `OperationCancelled` contract, `ProgressReporter`, and that `extracting_data()` propagates cancellation while still swallowing per-component errors |
 | `test_result_reporting.py` | The three QA-sheet outcomes stay distinct — `GENERAL ERROR` / `NOT VERIFIED` / numeric — in both `create_excel()` branches, plus `save_result()` and the `process_glx_file()` call site |
+| `test_ball_valve.py` | PV/SV realized as a ball valve: angle-sheet → BV template routing, detection agreeing with routing, the Cd-table abscissa resolving from either `Valve angle` or `Valve Lift` (the aliased `MappingValve` row), column alignment, the skip-and-continue mechanism that alias depends on, `process_ball_valve()`'s writes, and the full-stroke angle coming from the sheet in both places that need it — the `Gain` equation and `process_switch()`'s travel rate |
+| `test_filter_kv.py` | Filters (`FT`): the lift/Kv vs Δp/flow data-shape detector (both `KV`/`Kv` spellings, plus guards that a third spelling or a lone column is not detected), `FT`→`FT_KV` template routing, the Cd XYTable write, a regression guard on the classic `FlowPDropTableRef` write, and `resolve_comparison()` across every component type |
+| `test_hand_valve.py` | Hand valves (`H`): folder/GUI/comparison routing, `MappingH` selection, the blanket `No Unit` rule, the lift/Kv block as paired columns, the `Cd-Table_values` XYTable write (incl. `VREFDIA` in mm and the PDM rename the result lookup depends on), and `calculate_KVs_direct()` — unit conversion, the Kvs-is-the-last-row rule, every unverified path, and the Δp ≠ 1 bar warning |
+| `test_sheet_selection.py` | `is_data_sheet()`: every known non-data sheet exception against the real sheet name it exists for, case/whitespace handling, guards for both halves of the 2026-09 keyword bug (missing commas, capitalised entries), the PDM spellings that must stay data, and the substring consequence of the broad `"data"` keyword |
 | `test_excel_cache.py` | Memoised reads: equivalence with uncached reads, that disk reads actually stop, `header`/`engine` as part of the key, mutation isolation, mtime invalidation, no unbounded growth, and the `write_results` template-parameter parsers |
 
 ## Not covered
@@ -45,3 +49,11 @@ NO/NC test kept passing with the old implementation restored, which is how the
 "dead lookup" misdiagnosis in `DOCUMENTATION.md` was caught (the blank mapping
 cell is `float('nan')`, and `nan is not None`, so the old code worked after
 all). A test that passes with the bug present is worse than no test.
+
+One honest exception worth knowing about: in `test_hand_valve.py`,
+`test_missing_kv_column_writes_no_half_table` does not fail when the
+`VLift is None or Kv is None` guard alone is flipped to `and` — the float
+coercion below it raises first, so the write still never starts. The test pins
+the *contract* (nothing written, `None` returned) rather than that one line;
+breaking it takes removing both defences. Noted so the next mutation run reads
+that survivor correctly instead of "fixing" a test that is doing its job.

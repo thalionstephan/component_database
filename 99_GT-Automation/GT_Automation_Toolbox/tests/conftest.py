@@ -67,6 +67,38 @@ class FakeAttributeValues:
             self.written[key] = (value, units.get(key))
 
 
+class FakeObject:
+    """
+    Stands in for an entry of `doc.objects` — an `XYTable`, a
+    `FlowCoefficient`, a `FlowPDropTableRef`. Objects live in the document's
+    object library rather than on the flow path, so they are addressed by
+    (type, name) instead of by part name.
+    """
+
+    def __init__(self, object_type, name, attributes=None):
+        self.object_type = object_type
+        self.name = name
+        self.attribute_values = FakeAttributeValues(attributes)
+
+
+class FakeObjects:
+    """
+    Stands in for `doc.objects`.
+
+    Every lookup is recorded — misses included — because for some components
+    *which* object the code reaches for is the behaviour under test (a hand
+    valve must go to the XYTable and never to a FlowPDropTableRef).
+    """
+
+    def __init__(self, objects):
+        self._objects = {(o.object_type, o.name): o for o in objects}
+        self.lookups = []
+
+    def get_object(self, object_type, name):
+        self.lookups.append((object_type, name))
+        return self._objects.get((object_type, name))
+
+
 class FakePart:
     def __init__(self, part_name, object_name, attributes=None):
         self.part_name = part_name
@@ -93,8 +125,9 @@ class FakeCaseSetup:
 
 
 class FakeDoc:
-    def __init__(self, parts=()):
+    def __init__(self, parts=(), objects=()):
         self.parts = FakeParts(parts)
+        self.objects = FakeObjects(objects)
         self.case_setup = FakeCaseSetup()
         self.closed = False
 
@@ -112,31 +145,69 @@ def units():
     return {"No Unit": "<nounit>", "s": "<s>", "mm": "<mm>", "L": "<L>"}
 
 
+MAPPING_COLUMNS = [
+    "Variable in Python Script",
+    "Variable Name in Excel Data",
+    "Short Name in GT",
+]
+
+# Mirrors the real MappingValve sheet — including `NormallyOpenClose` having an
+# EMPTY 'Short Name in GT', which is why resolve_normally_open_close() reads the
+# Excel cell directly instead of going through call_variable_mapping().
+MAPPING_VALVE_ROWS = [
+    ("ValveOpeningTime", "Opening Time", "INPUT1"),
+    ("ValveClosingTime", "Closing Time", "INPUT2"),
+    ("ValveLiftGain", "Max. valve lift", "GAIN"),
+    ("ValveAngle", "Max. valve angle", "THRANG"),
+    ("BallValveReferenceDia", "Reference Diameter", "DIA"),
+    # Two Excel labels for ONE GT key: a lift valve's Cd table is indexed by
+    # lift, a ball valve's by angle, and the sheets are labelled accordingly.
+    # Mirrors the real MappingValve row (2026-09).
+    ("ValveAngleCoefficient",
+     "Valve Lift,Valve angle,Forward CD,Reverse CD",
+     "THETA,THETA,CD11,CD22"),
+    ("NormallyOpenClose", "Normally Open/Close", None),
+]
+
+# Mirrors the real MappingH sheet verbatim. Note `ValveFlowRate`: one python
+# variable, two comma-separated Excel columns, two comma-separated GT keys —
+# that pairing is what turns the supplier's lift/Kv block into USER1/USER2.
+MAPPING_H_ROWS = [
+    ("ValveFlowRate", "Valve lift in fraction, Kv", "USER1,USER2"),
+    ("PipeDia", "Nennweite", "D1"),
+    ("ValveReferenceDia", "Reference Diameter", "VREFDIA"),
+]
+
+
+# Mirrors the real MappingFilter sheet. `ValveFlowRate` lists three Excel
+# labels against two GT keys: a filter sheet spells the Kv column "KV", a
+# hand-valve sheet "Kv", and whichever is present fills USER2 (2026-09).
+MAPPING_FILTER_ROWS = [
+    ("FlowRateFilter", "Volume Flow,Pressure Drop", "FLOWF_VFR, DPRP"),
+    ("PipeDia", "Nennweite", "D1"),
+    ("PipeInletDia", "Reference Diameter", "D1"),
+    ("PipeOutletDia", "Reference Diameter", "D1"),
+    ("ValveFlowRate", "Valve lift in fraction,KV,Kv", "USER1,USER2,USER2"),
+    ("ValveReferenceDia", "Reference Diameter", "VREFDIA"),
+]
+
+
 @pytest.fixture(scope="session")
 def mapping_xlsx(tmp_path_factory):
     """
-    Generate a minimal VariableMapping.xlsx.
+    Generate a minimal VariableMapping.xlsx with the sheets the tests need.
 
-    Rows mirror the real MappingValve sheet — including `NormallyOpenClose`
-    having an EMPTY 'Short Name in GT', which is the whole reason
-    call_variable_mapping() can never resolve it and why
-    resolve_normally_open_close() reads the Excel cell directly instead.
+    Both sheets are present in one workbook, as in the real file, so a test can
+    prove that `short_name` picks the right one rather than there being only a
+    single sheet to find.
     """
     path = tmp_path_factory.mktemp("mapping") / "VariableMapping.xlsx"
-    pd.DataFrame(
-        [
-            ("ValveOpeningTime", "Opening Time", "INPUT1"),
-            ("ValveClosingTime", "Closing Time", "INPUT2"),
-            ("ValveLiftGain", "Max. valve lift", "GAIN"),
-            ("ValveAngle", "Max. valve angle", "THRANG"),
-            ("NormallyOpenClose", "Normally Open/Close", None),
-        ],
-        columns=[
-            "Variable in Python Script",
-            "Variable Name in Excel Data",
-            "Short Name in GT",
-        ],
-    ).to_excel(path, sheet_name="MappingValve", index=False)
+    with pd.ExcelWriter(path) as writer:
+        for sheet, rows in (("MappingValve", MAPPING_VALVE_ROWS),
+                            ("MappingH", MAPPING_H_ROWS),
+                            ("MappingFilter", MAPPING_FILTER_ROWS)):
+            pd.DataFrame(rows, columns=MAPPING_COLUMNS).to_excel(
+                writer, sheet_name=sheet, index=False)
     return str(path)
 
 

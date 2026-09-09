@@ -615,6 +615,11 @@ def call_variable_mapping(ctx, attribute_names):
     attributes = {}
     units = {}
 
+    # Once per call, not per attribute: uses_cd_table() scans the sheet for an
+    # FT component, and this function runs 12-13x per component. Values that
+    # go into a Cd XYTable carry no unit of their own (see below).
+    cd_table_component = uses_cd_table(ctx)
+
     # =========================
     # TABLE VARIABLES
     # =========================
@@ -682,9 +687,9 @@ def call_variable_mapping(ctx, attribute_names):
             # =========================
 
             # SPECIAL CASE: XY tables
-            if ctx.short_name == "H":
+            if cd_table_component:
                 units[gt] = ctx.units['No Unit']
-                print(f"[DEBUG] H component → No Unit for {gt}")
+                print(f"[DEBUG] Cd-table component → No Unit for {gt}")
                 continue
 
             # SPECIAL CASE: size designations carry no unit (DN15, G 1/2)
@@ -1130,6 +1135,90 @@ def process_position_switch(part_name, object_name, sheet_name, ctx):
     if attributes:
         part.attribute_values.copy_values(attributes, units)
     
+# Sheet names that are NOT component data. Matched case-insensitively, as
+# substrings of the sheet name: every other sheet in a supplier workbook is
+# taken to be one component's data.
+#
+# Each entry needs its trailing comma. Three of them once sat here without
+# one, so Python concatenated the literals into a single unmatchable
+# "DataExstractedDataUebersicht" — and because the entries were capitalised
+# while the sheet name is lower-cased, they could not have matched even with
+# the commas. The sheets they exist to exclude (`DATA`, `Uebersicht`,
+# `DataExstracted_RITAG`) were built as components instead, one per supplier,
+# every run. Fixed 2026-09.
+NON_DATA_SHEET_KEYWORDS = (
+    "template",
+    "change",
+    "log",
+    "general",
+    "considerations",
+    "pd mnr",
+    "pdmnr",
+    "overview",
+    "readme",
+    "tabelle",
+    "sheet",
+    "table",
+    "dataexstracted",       # subsumed by "data", kept as the author wrote it
+    "data",
+    "uebersicht",
+)
+
+
+def is_data_sheet(sheet_name):
+    """
+    True when a workbook sheet holds one component's data.
+
+    The rule is "use what is in the workbook": every sheet is component data
+    unless its name matches one of the known exceptions above.
+    """
+    clean = str(sheet_name).strip().lower()
+
+    return not any(keyword in clean for keyword in NON_DATA_SHEET_KEYWORDS)
+
+
+# Filter sheets spell the Kv column "KV"; hand-valve sheets spell it "Kv".
+KV_TABLE_LABELS = ("KV", "Kv")
+
+
+def sheet_has_kv_table(df):
+    """
+    True when a supplier sheet gives its flow characteristic as a lift/Kv
+    table instead of a Δp/flow curve.
+
+    Filters arrive in both shapes: the classic sheet has "Volume Flow" /
+    "Pressure Drop" columns, the newer one a "Valve lift in fraction" column
+    against a Kv column — the same shape hand valves use, which is why such a
+    filter is built from the FT_KV templates and written the same way.
+
+    Both decisions that depend on the shape call this one function — the
+    template routing (resolve_short_name, reading the workbook) and the part
+    processing (uses_cd_table, reading ctx.df) — so they cannot disagree.
+    """
+    probe = ProcessingContext(df=df, mapping_path=None, short_name=None, units=None)
+
+    lift, _ = get_excel_table(probe, "Valve lift in fraction")
+
+    if not lift:
+        return False
+
+    return any(get_excel_table(probe, label)[0] for label in KV_TABLE_LABELS)
+
+
+def uses_cd_table(ctx):
+    """
+    True when this component's characteristic goes into the template's Cd
+    XYTable (`Cd-Table_values`) rather than a `FlowPDropTableRef`.
+
+    Hand valves always do. Filters do when their sheet carries a lift/Kv
+    table — the same condition that routed them onto the FT_KV templates.
+    """
+    if ctx.short_name == "H":
+        return True
+
+    return ctx.short_name == "FT" and sheet_has_kv_table(ctx.df)
+
+
 def process_pressure_loss_conn(part_name, object_name, sheet_name, ctx):
 
     print("\n===================================")
@@ -1152,7 +1241,7 @@ def process_pressure_loss_conn(part_name, object_name, sheet_name, ctx):
     # ==================================================
     # OBJECT SELECTION
     # ==================================================
-    if ctx.short_name == "H":
+    if uses_cd_table(ctx):
         xytable_obj = doc_gtc.objects.get_object("XYTable", "Cd-Table_values")
 
         if xytable_obj is None:
@@ -1173,15 +1262,18 @@ def process_pressure_loss_conn(part_name, object_name, sheet_name, ctx):
     # ==================================================
     # SELECT MAPPING
     # ==================================================
-    if ctx.short_name == "F":
+    # The Cd-table check comes first: it covers H, and the FT sheets that
+    # carry a lift/Kv table instead of the Δp/flow columns FlowRateFilter
+    # would look for.
+    if uses_cd_table(ctx):
+        attribute_names = ["ValveFlowRate"]
+
+    elif ctx.short_name == "F":
         attribute_names = ["FlowRateSensor"]
 
     elif ctx.short_name == "FT":
         attribute_names = ["FlowRateFilter"]
 
-    elif ctx.short_name == "H":
-        attribute_names = ["ValveFlowRate"]
-        
     elif ctx.short_name == "WD":
         attribute_names = ["WDFlowRate"]  # or correct mapping for your WD dp-table
 
@@ -1205,9 +1297,9 @@ def process_pressure_loss_conn(part_name, object_name, sheet_name, ctx):
     try:
 
         # ==================================================
-        # H → XYTable WRITE
+        # Cd XYTable WRITE (H, and FT with a lift/Kv sheet)
         # ==================================================
-        if ctx.short_name == "H":
+        if uses_cd_table(ctx):
 
             # -------------------------
             # VREFDIA
@@ -1352,6 +1444,28 @@ def is_ball_valve_component(ctx):
     angle_attributes, _ = call_variable_mapping(ctx, ["ValveAngle"])
     return ctx.short_name == "BV" or bool(angle_attributes)
 
+def resolve_ball_valve_angle(ctx, default=90.0):
+    # Full stroke of a ball valve, in degrees: the supplier's "Max. valve angle"
+    # (ValveAngle -> THRANG) — the same row that identifies the valve as a ball
+    # valve in the first place, and the same value process_ball_valve() writes
+    # to the BallValve part. Reading it here keeps the commanded angle and the
+    # valve's own travel from disagreeing.
+    #
+    # Falls back to `default` for a genuine standalone BV: those sheets record
+    # the stroke as "Max. valve lift" in degrees and resolve no ValveAngle at
+    # all, and 90 is what every such sheet in the database holds.
+    angle_attributes, _ = call_variable_mapping(ctx, ["ValveAngle"])
+    values = angle_attributes.get("THRANG") if angle_attributes else None
+
+    if values:
+        try:
+            return float(values[0])
+        except (TypeError, ValueError):
+            print(f"[WARNING] Unusable 'Max. valve angle' value {values[0]!r}"
+                  f" -> using {default}")
+
+    return default
+
 def _find_connected_part_by_object_name(doc, target_object_name):
     for existing_part_name in doc.parts:
         existing_part = doc.parts.get_part(existing_part_name)
@@ -1379,12 +1493,13 @@ def process_switch(part_name, object_name, sheet_name, ctx):
 
     if has_limiter:
         # INPUT1/INPUT2 become a speed (travel distance / time) — full lift
-        # [mm] for lift-based valves, the fixed 90° full stroke for
-        # ball-valve-realized ones (same lift/angle distinction
-        # process_math_equation uses for the Gain equation).
+        # [mm] for lift-based valves, the full-stroke ANGLE for ball-valve-
+        # realized ones. Same lift/angle distinction as the Gain equation, and
+        # now the same stroke: both take it from "Max. valve angle", so the
+        # rate cannot assume more travel than the valve is commanded to move.
         try:
             if is_ball_valve_component(ctx):
-                travel = 90.0
+                travel = resolve_ball_valve_angle(ctx)
             else:
                 lift_attributes, _ = call_variable_mapping(ctx, ["ValveLiftGain"])
                 travel = lift_attributes['GAIN'][0]
@@ -1494,18 +1609,24 @@ def process_math_equation(part_name, object_name, sheet_name, ctx):
     val = resolve_normally_open_close(ctx)
 
     if is_ball_valve:
+        # Full stroke from the sheet rather than a hardcoded 90: a valve whose
+        # "Max. valve angle" is not 90° was previously commanded past its own
+        # travel, since process_ball_valve() writes that same angle to THRANG.
+        # ":g" keeps an integral angle looking like one (90.0 -> "90").
+        angle = f"{resolve_ball_valve_angle(ctx):g}"
+
         if ctx.short_name == "SV":
-            # SV realized as ball valve → fractional open (0-1), 90° full-stroke
+            # SV realized as ball valve → fractional open (0-1)
             if val == 'NO':
-                part.attribute_values['EQUATION'].set_value('=(1-open)*90')
+                part.attribute_values['EQUATION'].set_value(f'=(1-open)*{angle}')
             else:
-                part.attribute_values['EQUATION'].set_value('=open*90')
+                part.attribute_values['EQUATION'].set_value(f'=open*{angle}')
         else:
-            # PV realized as ball valve (or genuine BV) → percentage open (0-100), 90° full-stroke
+            # PV realized as ball valve (or genuine BV) → percentage open (0-100)
             if val == 'NO':
-                part.attribute_values['EQUATION'].set_value('=(100-open)/100*90')
+                part.attribute_values['EQUATION'].set_value(f'=(100-open)/100*{angle}')
             else:
-                part.attribute_values['EQUATION'].set_value('=open/100*90')
+                part.attribute_values['EQUATION'].set_value(f'=open/100*{angle}')
         return
 
     # ===== LIFT (linear valves) =====
@@ -1687,15 +1808,25 @@ def find_templates(short_name):
 def resolve_short_name(ExcelFile, sheet_name, short_name):
     """
     PV and SV can switch to BV.
+    FT can switch to FT_KV.
     BV stays BV.
     All others unchanged.
     """
 
-    if short_name not in ["PV", "SV"]:
+    if short_name not in ["PV", "SV", "FT"]:
         return short_name
 
     df_local = excel_cache.read_sheet(ExcelFile, sheet_name)
     df_local.columns = range(len(df_local.columns))
+
+    # RULE: a filter whose sheet gives lift/Kv instead of Δp/flow is built
+    # from the FT_KV templates — the Cd XYTable pair, same as a hand valve.
+    if short_name == "FT":
+        if sheet_has_kv_table(df_local):
+            print("FT → FT_KV detected → using FT_KV template")
+            return "FT_KV"
+        return short_name
+
     first_column = df_local.iloc[:, 0]
 
     # RULE: angle → BV, but only if "Max. valve angle" actually has a value —
@@ -2410,6 +2541,22 @@ prefix_comparison = {
     
     }
 
+def resolve_comparison(short_name, ploss_data=None):
+    """
+    Pick the post-simulation comparison for a component.
+
+    `prefix_comparison` keys on `short_name` alone, but a filter has two
+    shapes: the Δp/flow sheet is fitted (`calculate_KVs_from_pressure_loss`),
+    while the lift/Kv sheet is compared straight against its Kv exactly as a
+    hand valve is. `USER2` in `ploss_data` is the signal — it is written only
+    by the Cd XYTable path, i.e. only for the FT_KV variant.
+    """
+    if short_name == "FT" and ploss_data and "USER2" in ploss_data:
+        return calculate_KVs_direct
+
+    return prefix_comparison.get(short_name)
+
+
 # Extracting simulation results and compare to the provided supplier data in excel    
 def extracting_data(sheet_name, path_01, ExcelFile, port_post, short_name, progress_callback=None, current=None, total=None, port_ise=None, variable_mapping_path=None, ploss_data=None):
 
@@ -2577,8 +2724,10 @@ def process_glx_file(glx_file, sheet_name, ExcelFile, sheet, book, short_name,po
         # Call the appropriate function based on the prefix
         # For example for Proportional Valve, we want to calculate the relative error for KVs value only
 
-        if short_name in prefix_comparison:
-            relative_error = prefix_comparison[short_name](case_rlts, PDM, ExcelFile, variable_mapping_path, short_name, ploss_data)
+        comparison = resolve_comparison(short_name, ploss_data)
+
+        if comparison is not None:
+            relative_error = comparison(case_rlts, PDM, ExcelFile, variable_mapping_path, short_name, ploss_data)
 
             # A None result means the comparison could not be computed. It used
             # to be coerced to 0 here, which create_excel() then rendered as a
@@ -2652,30 +2801,9 @@ def creating_model_sequence(short_name, component_type, variable_mapping_path, p
 
         for sheet_name in PDMs:
 
-            sheet_clean = sheet_name.strip().lower()
-            
             print(f"[PROCESS] Sheet: {sheet_name}")
-            
-            invalid_keywords = [
-                "template",
-                "change",
-                "log",
-                "general",
-                "considerations",
-                "pd mnr",
-                "pdmnr",
-                "overview",
-                "readme",
-                "tabelle",
-                "sheet",
-                "table",
-                "overview",
-                "DataExstracted"
-                "Data"
-                "Uebersicht"
-            ]
-            
-            if any(keyword in sheet_clean for keyword in invalid_keywords):
+
+            if not is_data_sheet(sheet_name):
                 print(f"[SKIP] Ignoring non-data sheet: {sheet_name}")
                 continue
 

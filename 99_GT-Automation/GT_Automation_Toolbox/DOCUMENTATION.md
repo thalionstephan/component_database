@@ -287,7 +287,7 @@ The `TkLogHandler` routes each record through `widget.after(0, ...)` — safe fr
 
 The function connects to a running GT-ISE instance, reads the mapping spreadsheet, iterates over selected component types, and sets attribute values via the GT-SUITE API. Results (component name, PDM, status) are shown in a popup Treeview when complete.
 
-**Component database → folder mapping:** each selectable component type maps to one fixed subfolder name under the root directory (see `component_type_path()` in `component_creation_core.py`), e.g. `4_CheckValve` → `CV`, `15_Sensor` → `F`. The folder-name numeric prefixes are not consistently zero-padded or aligned with the GUI's internal selection key (e.g. key `"8"` → folder `9_ThrottleValve` → short name `TV`) — this is intentional/consistent between `component_tab.py`'s `_COMPONENT_MAP` and `component_type_path()`, just not a tidy 1:1 numbering. The folder immediately inside each component-type folder is normally treated as a supplier name; `05_Filter` has no supplier level and its Excel workbook sits directly inside it. `15_Sensor` (updated 2026-07) now splits first by sensor kind, with suppliers *and* the GTC/GTM templates nested one level deeper, inside the mass-flow subfolder:
+**Component database → folder mapping:** each selectable component type maps to one fixed subfolder name under the root directory (see `component_type_path()` in `component_creation_core.py`), e.g. `4_CheckValve` → `CV`, `15_Sensor` → `F`. The folder-name numeric prefixes are not consistently zero-padded or aligned with the GUI's internal selection key (e.g. key `"8"` → folder `9_ThrottleValve` → short name `TV`) — this is intentional/consistent between `component_tab.py`'s `_COMPONENT_MAP` and `component_type_path()`, just not a tidy 1:1 numbering. The folder immediately inside each component-type folder is normally treated as a supplier name. `05_Filter` used to keep its workbook directly inside the component-type folder and now has supplier folders like everything else (Ari, Eaton, Herose, KNF, …); the walk handles both, since `effective_dirs = dirs if len(dirs) > 0 else [None]` falls back to treating the component-type folder itself as the supplier (`NO_SUPPLIER`). `15_Sensor` (updated 2026-07) now splits first by sensor kind, with suppliers *and* the GTC/GTM templates nested one level deeper, inside the mass-flow subfolder:
 
 ```
 15_Sensor/
@@ -304,9 +304,49 @@ The function connects to a running GT-ISE instance, reads the mapping spreadshee
 
 Only suppliers under `1_MassFlowSensor` are generated into GT-SUITE components; the other four sensor-kind folders are skipped entirely (logged as `[SKIP] Sensor type not supported: ...`). Support for the other sensor kinds is not yet implemented.
 
+**Workbook and sheet selection (fixed 2026-09):** inside each supplier folder, `creating_model_sequence()` opens only files named `<short_name>_*.xlsx` that sit **directly** in that folder — subfolders are skipped, as are entries whose name starts with `96_`/`97_`/`98_`/`99_`. So a workbook nested one level deeper (e.g. `4_CheckValve/WITT/003.020.0120/CV_003_020_0120_v01.xlsx`, or anything under a `00_Data`/`99_Data` folder) is never read.
+
+Within a workbook the rule is **"use what is in the document"**: every sheet is taken to be one component's data unless its name matches a known exception. That list is `NON_DATA_SHEET_KEYWORDS`, matched case-insensitively as a *substring* of the sheet name (which is what makes `OverviewMeOH500` and `Template_PDMNr` match), and the check is `is_data_sheet()`.
+
+Both used to be inline in `creating_model_sequence()`, and the keyword list carried **two defects that hid each other**:
+
+```python
+    "table",
+    "overview",
+    "DataExstracted"      # ← no comma
+    "Data"                # ← no comma
+    "Uebersicht"
+]
+```
+
+Python concatenates adjacent string literals, so those three entries became a single `'DataExstractedDataUebersicht'` — the list had 14 entries, not 16, and no sheet name can contain that string. And the comparison is against `sheet_name.strip().lower()`, so three capitalised entries could not have matched *even with* the commas; every keyword that did work is lower-case. No syntax error and no warning either way.
+
+The consequence was silent and permanent: the sheets those exceptions exist to exclude were built as components, one folder per supplier, on every run — `DATA` and `Uebersicht` under `5_SafetyValve`, `DataExstracted_RITAG` under `4_CheckValve/RITAG` — each with real `.gtc`/`.gtm` files and a `NOT VERIFIED` row in the QA sheet. The list is now module level (one entry per line, all lower-case, all comma-terminated) behind `is_data_sheet()`, which is also what made it testable: `creating_model_sequence()` needs a live GT-SUITE session to reach, so nothing could pin the old inline list. Old and new were diffed across all **387 reachable sheets** in the database: exactly **4** change status, and they are precisely those three names.
+
+**Sheets that are still built although their names are not PDM numbers** — `List` (three `3_PressureControlValve` suppliers), `TestRigExhFlap`, `DN25Intermediate`, `CheckValveFromAirSupplyModule`, `Valve_block-006.000.0281`, `Archive-003.037.0002`. That follows from the rule, not from an oversight: a sheet is data unless it matches a known exception, and none of these do. Excluding any of them is one new keyword; the alternative — a positive rule about what a sheet must contain to count — was considered and deliberately rejected, because the workbooks are the source of truth. The junk folders and QA rows produced before the fix are still on disk; removing them is a data decision, not a code one.
+
 **GT-ISE/GT-POST session lifecycle (fixed 2026-07):** `run_model_generation()` starts GT-ISE (`port_ise`) and attaches a GT-POST view to it (`Application.get_instance(application_type='gtpost', port=port_post, from_application=ise_app)`). The whole database walk and generation loop runs inside a `try/finally`; the `finally` always calls `_close_gt_sessions(ise_app, post_app)`, which closes every open document on both applications, releases the GT-POST adapter (`post_app.close()` — this only decrements a reference count, since it is a view *into* GT-ISE, not a separate process), and finally force-closes GT-ISE itself (`ise_app.close(force=True)`), which is what actually ends the process and frees its license seat.
 
 Previously the function never closed either application — not even on a successful run — so GT-ISE stayed running (and holding a license) after Component Creation finished. Since **Write Results** starts its own, separate GT-POST session on a different port, running it afterwards without closing the Component Creation session required a second license seat at the same time. `process_glx_file()`'s GLX-document close was similarly not exception-safe (a comparison/Excel-writing error would leave that document open); it is now wrapped in `try/finally` as well.
+
+**Startup race on the GT-ISE gateway — open topic (diagnosed 2026-09, not fixed).** A run can die at the very first step with two `ERROR py4j.java_gateway ... ConnectionRefusedError` tracebacks followed by `RuntimeError: Could not launch application; an unknown error occurred.` Neither traceback is the failure: `gtisoft`'s `Application.__connect_to_gateway()` catches its own exception and returns `(None, None)`, but py4j logs the exception before it does. What `Application.get_instance(port=...)` actually does is
+
+1. try to connect to the port — refused when nothing is running yet (first traceback),
+2. launch `%GTIHOME%\bin\gtisec.bat -v<version> -gateway -port <port>`,
+3. read that process's stdout until a `GATEWAY_PORT=` line appears,
+4. connect **once**, with no retry — and `raise RuntimeError` if that single attempt fails (second traceback).
+
+GT-ISE prints `GATEWAY_PORT=` before its socket is accepting, so on a cold start step 4 loses the race by a second or two and the whole run is lost. Verified piece by piece on the reference machine: launching a headless instance works, connecting from the venv's py4j (0.10.9.7) works and returns 691 units, a licence seat was free, and the same init that had just failed succeeded in 0.1 s a few minutes later — because the instance the failed run had launched was by then listening. That is the other half of the problem: **the orphaned instance keeps running and keeps its licence seat**, since the `try/finally` above never gets a handle to close.
+
+Two ways round it until it is fixed. Start the gateway yourself and wait for it to announce itself, so step 1 succeeds and steps 2-4 never run:
+
+```powershell
+& "$env:GTIHOME\bin\GTisec.bat" -v2026 -gateway -port 25333    # wait for GATEWAY_PORT=25333
+```
+
+Or simply re-run: a failed attempt usually leaves a working instance on the port. Check for orphans with `netstat -ano | findstr 2533` before blaming licences.
+
+The fix under consideration is a short retry with backoff around `run_model_generation()`'s `get_instance()` call — the vendor API has none, so it has to live on our side. Not done yet: it is the run entry point, and a retry that keeps a half-started instance alive would make the orphan problem worse rather than better, so it wants deciding together with who closes an instance this code did not open.
 
 **Template lookup (`find_templates()`):** for every component type, `<short_name>_Template-GTC.gtc` / `<short_name>_StandAlone.gtm` are looked up first in the component-database root, then as a fallback inside the component-type folder itself (`root`). For `F` (sensor) specifically, there is a second fallback: `root/1_MassFlowSensor/`, since the sensor templates are stored there rather than directly under `15_Sensor`.
 
@@ -314,20 +354,115 @@ Previously the function never closed either application — not even on a succes
 
 `resolve_short_name()`'s `"BV"` result (`short_name_resolved`) selects **which template files to build from** — it is not the component's identity. A PV or SV realized as a ball valve is still a PV or SV: it is saved (`<short_name>_<PDM>.gtc` / `.gtm`), tracked in `ctx.short_name` during part processing, matched by prefix during simulation/extraction/cleanup, and recorded in the results sheet under its original `short_name` (`"PV"`/`"SV"`), never `"BV"`. Only `find_templates()` (called from `creating_gtc_model()` and `process_gtm_model()`) ever sees `short_name_resolved`; `creating_gtc_model()`, `process_gtm_model()`, `running_simulation()`, `extracting_data()`, `process_glx_file()`, and `cleanup_simulation_files()` all take/use the original `short_name` instead. `process_gtm_model()`'s signature therefore carries both: `short_name` (identity) and `short_name_resolved` (template variant, used only for its own `find_templates()` call). Genuine standalone `BV` components are unaffected — for those, `short_name` already *is* `"BV"`.
 
+**Ball-valve sheets — lift becomes angle (fixed 2026-09):** a valve realized as a ball valve has no lift; its stroke is an **angle**, and a supplier sheet says so in two places at once:
+
+| Block | Lift-based PV/SV | Realized as a ball valve |
+|---|---|---|
+| Geometry row | `Max. valve lift`, in mm | `Max. valve angle`, in degrees |
+| Cd-table abscissa (`Calculation reference data`) | `Valve Lift`, a 0-1 fraction | `Valve angle`, in degrees |
+| Cd columns | `Forward CD` / `Reverse CD` | unchanged |
+
+The **first** substitution has always been understood — it is exactly what `resolve_short_name()` and `is_ball_valve_component()` key on (above). The **second** was not: `MappingValve`'s `ValveAngleCoefficient` row named only `"Valve Lift"` for the `THETA` breakpoints. On an angle-labelled sheet that lookup missed while `Forward CD`/`Reverse CD` still resolved, so `process_ball_valve()` wrote the Cd *values* over the template's default *angles* — a Cd curve re-indexed onto the wrong abscissa, whose only symptom was one `[ERROR] TABLE 'Valve Lift' NOT FOUND` line in an otherwise successful run.
+
+Fixed **in the mapping workbook rather than in code**, by naming both spellings against the same GT key:
+
+```
+ValveAngleCoefficient | Valve Lift,Valve angle,Forward CD,Reverse CD | THETA,THETA,CD11,CD22
+```
+
+That works because `call_variable_mapping()` zips the two comma-separated lists pairwise and `continue`s past a pair whose Excel label is not present in the sheet — so whichever spelling the sheet uses fills `THETA`, and the other is skipped with a harmless `[ERROR] TABLE not found` line. Verified against both sheets in the database that take this path:
+
+| Sheet | Header | `THETA` before | after |
+|---|---|---|---|
+| SV `2297` (Gemüe) | `Valve angle` | **missing** | `[0, 90]` |
+| PV `007.001.0156` (Norgren) | `Valve Lift` | 19 points | 19 points, unchanged |
+
+Two things to keep in mind. `Valve Lift` is retained only for Norgren, which stores **degrees** under the lift label — the angle spelling is the convention for new sheets, and the alias exists so the older sheet need not be rewritten. And the fix is **data, not code**: `VariableMapping.xlsx` is not in version control, so a restore from an older copy silently reverts it. `tests/test_ball_valve.py` mirrors the row in its fixture and pins the skip-and-continue mechanism the row depends on, but it cannot see the real workbook — the change is recorded in that workbook's own `ChangeLog` sheet instead.
+
+A detail worth not being surprised by: an angle sheet usually writes `°` in the unit cell, which is not a name GT's unit table carries, so `call_variable_mapping()` logs `[WARNING] Unknown unit '°' → fallback` and falls back to `No Unit`. That is the correct outcome — `THRANG` and `THETA` are written unitless — and Norgren avoids the warning only by leaving the unit cell empty.
+
 **Δp vs. flow correlation (fixed 2026-07):** `calculate_KVs_from_pressure_loss()` (used for `F`, `FT`, `CV` — flow sensors, filters, check valves) compares the simulated flow at the simulated Δp against a curve fitted through the supplier's Excel Δp/Q data points. It now fits `Q = Kv · √Δp` with the exponent **fixed at 0.5** — the standard valve/orifice Kv sizing law (the same relation `write_results/Pipeline/00_Archive/CalcKv.py`'s `_kv_liquid()` uses: `Kv = Q · √(ρ_rel/Δp)`) — instead of the previous `np.polyfit(log(dp), log(Q), 1)`, which fit the exponent freely from the log-log data.
 
 The free-exponent fit could match the handful of supplier points closely while landing on an exponent noticeably different from the physically correct 0.5, since 2-parameter regressions are sensitive to noise in sparse data. Because `Δp^n` diverges very differently for different `n`, a fitted exponent that was merely "close enough" within the supplier's data range produced increasingly poor extrapolation the further `dp_sim` fell outside that range. Fixing `n = 0.5` leaves only one parameter (`Kv`) to fit — far more robust with few points — and matches the actual underlying physics, so it extrapolates correctly by construction rather than by chance. `[WARNING] poor regression quality` (R² < 0.95) now indicates the supplier data itself deviates from the √Δp law (e.g. a mixed laminar/turbulent regime) rather than an exponent-fitting artifact.
+
+**Hand valves (`H`) — the Cd/XYTable path (documented 2026-09):** a hand valve has no actuator, so almost none of the valve machinery in this section applies to it — no NO/NC state, no `Gain` equation, no `SignalGenerator` signal, no opening/closing time, no ball-valve template routing. What it has instead is a **lift/Kv table** on the supplier sheet, and that table *is* the model. `H` is fully implemented and has been producing components for a while (`04_Valves/7_HandValves` currently holds Ari, Heco, HyLok, Landefeld, Nieruf, Pfister and Schwer); it is simply implemented along a different path from every other component type, which is what this entry documents.
+
+Two things make that path easy to miss. There is **no `process_hand_valve()` and no `"HandValve"` key in `process_functions`** — even though `component_type_path("7")` returns the triple `("7_HandValves", "H", "HandValve")`, that third element is only a label and nothing dispatches on it. And the H behaviour is not one function but a handful of `short_name`-conditional branches scattered across functions whose main job is something else — two in `call_variable_mapping()`, three in `process_pressure_loss_conn()`, plus one `prefix_comparison` entry. The GTC template's part list is short enough to give in full:
+
+| Part | Object | Dispatches to | Effect for `H` |
+|---|---|---|---|
+| `Inlet`, `Outlet`, `1` | `def` | — | not in `process_functions`, skipped |
+| `Inlet_Pipe` / `Outlet_Pipe` | `PipeRound` | `process_pipe_inlet()` / `process_pipe_outlet()` — routed by **part name**, the one exception to object-type dispatch | port diameter. `MappingH` has no `PipeInletDia`/`PipeOutletDia` row, so both take the `"Nennweite"` fallback and its `convert_dn_to_mm()` conversion |
+| `Template` | `PressureLossConn` | `process_pressure_loss_conn()` | renamed to the PDM, then writes the Cd table (below) |
+| `SignalGenerator-1` | `SignalGenerator` | `process_signal_generator()` | nothing — that function returns immediately unless `short_name` is `PV`/`SV`/`BV` |
+
+**What the H branch writes.** Every other component that reaches `process_pressure_loss_conn()` (`F`, `FT`, `CV`, `WD`) writes a `FlowPDropTableRef` — a Δp/flow curve to be fitted later. A hand valve has no such curve, so the `H` branch resolves the template's `XYTable` object **`Cd-Table_values`** instead and writes:
+
+| GT target | Source column | Note |
+|---|---|---|
+| `USER1` (XYTable `Cd-Table_values`) | `"Valve lift in fraction"` | 0 … 1, shut → fully open |
+| `USER2` (same XYTable) | `"Kv"` | m³/h, one Kv per lift point |
+| `VREFDIA` (`FlowCoefficient` object `Cd-Table`) | `"Reference Diameter"` via the `ValveReferenceDia` mapping, falling back to a direct `get_excel_single()` read | passed through `convert_dn_to_mm()`, so a cell reading `32` and one reading `DN32` both resolve |
+
+The column pairing comes from `MappingH`, selected by `ctx.short_name` in `call_variable_mapping()`. It has three rows, and the interesting one is `ValveFlowRate`: a single python variable mapping onto **two** comma-separated Excel columns and two comma-separated GT keys (`"Valve lift in fraction, Kv"` → `USER1,USER2`). Both are read as tables (`ValveFlowRate` is in the `CalcData` list), which is what keeps them index-aligned as one curve rather than two independent lookups. Its third row, `PipeDia` → `D1`, is **dead**: nothing anywhere requests `"PipeDia"` — the pipe parts ask for `PipeInletDia`/`PipeOutletDia`, which `MappingH` does not define.
+
+**Units are stripped for `H`, deliberately.** `call_variable_mapping()` tags every `H` value `No Unit` before any other unit handling, because the XY table's ordinates are raw numbers in the unit the table is already declared in — letting GT-SUITE apply the sheet's `m^3/h` on top would rescale values that are already correct. The rule is blanket, so it strips the `mm` off `"Reference Diameter"` too; that is only harmless because `process_pressure_loss_conn()` re-applies `UNITS['mm']` explicitly at the `VREFDIA` write site rather than using the units dict it got back. Both halves of that arrangement are pinned by tests — removing either one alone breaks a hand valve quietly.
+
+**Verification — `calculate_KVs_direct()` (`prefix_comparison["H"]`).** Kv *is* by definition the volumetric flow at Δp = 1 bar, so for a hand valve there is nothing to fit: the simulated flow at 1 bar is the simulated Kv, and the comparison is just `|Q_sim − Kv| / Kv`. This is why `H` does not use `calculate_KVs_Value()` or the `Q = Kv·√Δp` regression described above — with one Kv per lift point there is no Δp/flow curve to regress. Details worth knowing:
+
+- **The reference Kv is the *last* row of `USER2`**, i.e. fully open. The first row is the shut valve (`Kv = 0`), which would make every hand valve unverifiable — the function returns `None` on `Kv == 0`.
+- **It addresses the simulated part as `f"{PDM}!{PDM}"`.** That is why `process_pressure_loss_conn()` renames the part to the PDM at the top; a part left named `Template` yields no flow dataset and the component silently reports `NOT VERIFIED`.
+- **Δp is checked, not assumed.** If the simulated Δp is more than 0.2 bar away from 1 bar the result is still returned but a `physically inconsistent` warning is logged — the number is then not a Kv. (The `dp` row on the supplier sheets — 2 bar in the Heco data — is *not* read by the toolbox; `MappingH` does not map it. The 1 bar comes from the GTM case setup.)
+- Every guard path returns `None`, which `create_excel()` renders as the grey **NOT VERIFIED** state rather than a `0.00 %` pass — see the "NOT VERIFIED" entry below.
+
+**Known issue, not yet fixed (flagged 2026-09, affects every component type): `process_pipe_outlet()` reads the wrong document during the GTC pass.** `process_pipe_inlet()` looks its part up in `doc_gtc` (falling back to `doc_gtm`), but `process_pipe_outlet()` reads `doc_gtm` *only*. Both are dispatched from `creating_gtc_model()`'s loop over the **GTC** parts, where `doc_gtm` is still `None` on the first component of a run and points at the *previous* component's standalone model after that — so the GTC's own `Outlet_Pipe` is not the part being written. The resulting `AttributeError` is swallowed by the `make_safe_process()` wrapper, so it surfaces only as one `ERROR in process_pipe_outlet` line in the log. `process_gtm_model()` dispatches the same two functions over the GTM parts afterwards, where `Outlet_Pipe` *is* found correctly, so the standalone model does get its outlet diameter; what the GTC keeps is the template default. Every template carries `Inlet_Pipe` and `Outlet_Pipe` (`PV`, `SV`, `CV`, `H`, …), so this is not `H`-specific — it is called out here because for a hand valve those two parts are the only geometry there is. The mirror-image case (`process_pipe_inlet()` finding a *closed* `doc_gtc` during the GTM pass) has not been verified against a live GT-SUITE session and may behave differently; both directions should be checked before this is changed.
+
+**Filters (`FT`) — two supplier data shapes (added 2026-09):** a filter sheet used to always carry a Δp/flow curve. Suppliers now also deliver a **lift/Kv table** — the hand-valve shape — and such a filter is built the hand-valve way. The shape of the data decides everything:
+
+| | Δp/flow sheet | lift/Kv sheet |
+|---|---|---|
+| Table columns | `Volume Flow` / `Pressure Drop` | `Valve lift in fraction` / `KV` |
+| Templates | `FT_Template-GTC.gtc` + `FT_StandAlone.gtm` | `FT_KV_Template-GTC.gtc` + `FT_KV_StandAlone.gtm` |
+| Written into | `FlowPDropTableRef` `dp_Table` → `FLOWF_VFR`,`DPRP` | `XYTable` `Cd-Table_values` → `USER1`,`USER2`, plus `VREFDIA` on the `FlowCoefficient` `Cd-Table` |
+| Mapping row | `FlowRateFilter` | `ValveFlowRate` (+ `ValveReferenceDia`) |
+| Verified by | `calculate_KVs_from_pressure_loss()` — the `Q = Kv·√Δp` fit | `calculate_KVs_direct()` — flow at Δp = 1 bar against the last Kv |
+
+`FT_KV_Template-GTC.gtc` is structurally `H_Template-GTC.gtc`: the same part set and the same `Cd-Table` (`FlowCoefficient`) + `Cd-Table_values` (`XYTable`) object pair, where the plain FT template has `dp_Table`. So "the same as a hand valve" is literal — the `H` write path serves both.
+
+**One detector, three decisions.** `sheet_has_kv_table(df)` is true when a `"Valve lift in fraction"` table *and* a Kv table both resolve with values. Everything keys off it:
+
+- `resolve_short_name()` returns `"FT_KV"`, so `find_templates()` opens the other pair (reading the workbook, before any `ProcessingContext` exists);
+- `uses_cd_table(ctx)` — `ctx.short_name == "H"`, or `FT` with such a sheet — replaces the three former `ctx.short_name == "H"` tests inside `process_pressure_loss_conn()` (object selection, mapping selection, write) and the `No Unit` rule in `call_variable_mapping()`;
+- `resolve_comparison()` picks `calculate_KVs_direct` when `ploss_data` carries `USER2`, which only the Cd write produces.
+
+Routing and writing therefore read the same criterion through the same function and cannot drift apart — the failure mode called out for the ball valve above, avoided by construction here.
+
+**`"FT_KV"` names a template pair, never a component.** The identity stays `FT`: files are `FT_<PDM>.gtc`/`.gtm`, `ctx.short_name` is `FT` during part processing, and the QA row says `FT` — the same identity-vs-template split as a PV/SV realized as a ball valve.
+
+**Two spellings, one row.** Filter sheets head the column `KV`; hand-valve sheets use `Kv`, and the lookup is case-sensitive. `MappingFilter`'s `ValveFlowRate` row therefore lists both against the same GT key, exactly like the ball-valve `THETA` row:
+
+```
+ValveFlowRate | Valve lift in fraction,KV,Kv | USER1,USER2,USER2
+```
+
+Anything else — `Kvs`, say — is deliberately *not* guessed: an unrecognised spelling leaves the sheet on the Δp route, where the missing `Volume Flow` columns fail visibly, rather than half-filling a Cd table. `ValveReferenceDia` → `VREFDIA` was added in the same edit; the write site already fell back to a direct `"Reference Diameter"` read, so it is belt and braces.
+
+**What this fixes.** Before it, a lift/Kv filter sheet was built from the plain `FT` template and `call_variable_mapping(ctx, ["FlowRateFilter"])` returned `{}` — no `Volume Flow`/`Pressure Drop` rows to find. Nothing was written, the component silently kept the template's default Δp table, and the comparison then reported NOT VERIFIED. Two such sheets were already in the database when this was implemented (Ari `1990`, Herose `2065`), neither yet generated. Both now resolve `USER1`/`USER2` and the correct `VREFDIA`, verified against the real workbooks; a classic sheet (Ari `003.037.0013`) still writes `FLOWF_VFR`/`DPRP`/`flowtype` to `dp_Table` and is still fitted.
 
 **Valve-opening equation — `Gain` block (fixed 2026-07):** `process_math_equation()` sets the `EQUATION` attribute of the `MathEquation` part named `Gain` in the `PV`/`SV`/`BV` GTC/GTM templates, computing the effective valve opening from the compound model's `open` input. It must distinguish four cases: whether the component is a Proportional Valve (`PV`) or a Switch Valve (`SV`), and whether that valve is realized as a linear-lift actuator or a ball valve. The component is a ball valve if `ctx.short_name` is already `"BV"` (true only for a genuine standalone `BV` component — see the identity-vs-template split described above), or if `call_variable_mapping(ctx, ["ValveAngle"])` resolves to an actual non-`NaN` value for the `"Max. valve angle"` row (same value-presence requirement as `resolve_short_name()`'s template routing — an earlier, presence-only version of this check misclassified every lift-based PV/SV as a ball valve, since `"Max. valve angle"` and `"Max. valve lift"` both exist as fixed rows on every PV/SV sheet with only the relevant one populated). Because `ctx.short_name` always carries the original PV/SV identity — including during the GTM stage, per the fix above — this branch correctly tells a PV-as-ball-valve apart from an SV-as-ball-valve in both the GTC and GTM part-processing passes.
 
 | Type | Normally Open (`NO`) | Normally Closed (`NC`) |
 |---|---|---|
 | PV, lift-based | `=(100-open)*[Lift]/100` | `=open*[Lift]/100` |
-| PV, ball valve | `=(100-open)/100*90` | `=open/100*90` |
+| PV, ball valve | `=(100-open)/100*<angle>` | `=open/100*<angle>` |
 | SV, lift-based | `=(1-open)*[Lift]` | `=open*[Lift]` |
-| SV, ball valve | `=(1-open)*90` | `=open*90` |
+| SV, ball valve | `=(1-open)*<angle>` | `=open*<angle>` |
 
-`open` is a 0–100 percentage in both PV branches and a 0–1 fraction in both SV branches; ball-valve branches scale by the fixed 90° full-stroke angle instead of the `[Lift]` case-setup parameter (set from the `ValveLiftGain` mapping just before the equation is written, lift branches only). Previously the function always wrote a single lift-style equation regardless of PV/SV or lift/ball-valve (`=(1-open)*[Lift]` for `NO`, `=open*[Lift]` for `NC`) — missing the `/100` percentage scaling entirely, using the wrong `(1-open)` complement for `NO` on percentage-based PVs, and never routing ball-valve-realized PV/SV components to an angle-based equation at all.
+`open` is a 0–100 percentage in both PV branches and a 0–1 fraction in both SV branches; ball-valve branches scale by the valve's full-stroke **angle** instead of the `[Lift]` case-setup parameter (set from the `ValveLiftGain` mapping just before the equation is written, lift branches only). Previously the function always wrote a single lift-style equation regardless of PV/SV or lift/ball-valve (`=(1-open)*[Lift]` for `NO`, `=open*[Lift]` for `NC`) — missing the `/100` percentage scaling entirely, using the wrong `(1-open)` complement for `NO` on percentage-based PVs, and never routing ball-valve-realized PV/SV components to an angle-based equation at all.
+
+`<angle>` is `resolve_ball_valve_angle(ctx)` (added 2026-09): the supplier's `"Max. valve angle"` row — `ValveAngle` → `THRANG`, the same row that identifies the valve as a ball valve and the same value `process_ball_valve()` writes to the `BallValve` part. It was a hardcoded `90` until then, so a valve whose stroke is not 90° was commanded past its own travel while its `THRANG` said otherwise. A genuine standalone `BV` resolves no `ValveAngle` (those sheets record the stroke as `"Max. valve lift"` in degrees) and falls back to **90**, which is what every such sheet in the database holds — so the change is a no-op for every component that exists today. The value is formatted with `:g`, so an integral angle still reads `=open*90` rather than `=open*90.0`.
+
+`process_switch()` takes its ball-valve stroke from the same helper, so the travel rate is `<angle> / opening_time` rather than `90 / opening_time`. The two had to move together: a rate built on 90° while the command tops out at 60° describes a valve that does not exist — it would report reaching full open sooner than it can.
 
 **Correction (2026-08, SV-lift swap):** the SV-lift row above previously read `NO = open*[Lift]`, `NC = (1-open)*[Lift]` — the opposite of what's shown now. Confirmed backwards by regenerating a known-NC component (Gemüe SV, sheet `2283`, `Normally Open/Close = "NC"`), which produced `=(1-open)*[Lift]` — the complement/inverse formula, which behaves like a NO valve, not NC. The other three branches (PV lift, PV ball, SV ball) all agree on the same convention — NC gets the direct formula (`open*...`), NO gets the complement (`(1-...)*...`) — so the SV-lift formulas were swapped to match. This is the bug behind the reported "Gemüe 2283 is NC but the generated component has a normally-open Gain block". Now pinned by a parametrised test over all eight realization × NO/NC combinations, plus an explicit guard test against this exact regression.
 
@@ -344,7 +479,7 @@ The free-exponent fit could match the handful of supplier points closely while l
 | Realization | Travel used | `INPUT1` | `INPUT2` |
 |---|---|---|---|
 | Lift-based PV/SV | max lift [mm] (`ValveLiftGain` → Excel `"Max. valve lift"`) | `lift / opening_time` | `lift / closing_time` |
-| Ball-valve-realized PV/SV (and genuine `BV`) | fixed 90° full stroke | `90 / opening_time` | `90 / closing_time` |
+| Ball-valve-realized PV/SV (and genuine `BV`) | full-stroke angle (`ValveAngle` → Excel `"Max. valve angle"`; 90° when the sheet has no such row) | `angle / opening_time` | `angle / closing_time` |
 
 The lift/angle split reuses the same `is_ball_valve_component(ctx)` helper as the `Gain` equation above (extracted from `process_math_equation()` so both paths share one definition of "is this actually a ball valve"). Because the written value is now a rate (mm/s or °/s) and no longer a time, the seconds unit inherited from the `ValveOpeningTime`/`ValveClosingTime` mapping lookup is explicitly replaced with `No Unit` — otherwise GT-SUITE would apply a time unit to a speed. Both rates are computed into locals first and only written if *both* succeed, so a failure (missing mapping, zero time) leaves the part untouched rather than writing a mix of converted and raw values.
 
@@ -767,7 +902,7 @@ One subtlety worth preserving if this is ever refactored: `close()` reads its at
 .venv\Scripts\python.exe -m pytest
 ```
 
-A hermetic pytest suite lives in `tests/` (added 2026-08, 115 tests) — no GT-SUITE, no SolidWorks, no license seat. GT-SUITE documents/parts and the `gtisoft` gateway are replaced by fakes in `tests/conftest.py`; workbooks are generated on the fly. It covers the valve equation matrix (all eight realization × NO/NC combinations), `NAMXYT` selection, the switch travel-rate conversion including the Limiter/Filter branch, GT session teardown on success/failure/cancellation, the `OperationCancelled` contract, and the Excel cache (equivalence, invalidation, `header`/`engine` keying, mutation isolation).
+A hermetic pytest suite lives in `tests/` (added 2026-08, 383 tests) — no GT-SUITE, no SolidWorks, no license seat. GT-SUITE documents/parts, its object library and the `gtisoft` gateway are replaced by fakes in `tests/conftest.py`; workbooks are generated on the fly. It covers the valve equation matrix (all eight realization × NO/NC combinations), `NAMXYT` selection, the switch travel-rate conversion including the Limiter/Filter branch, DN/G port-size parsing, the hand-valve Cd/XYTable path and its direct-Kv comparison, the ball-valve angle sheet and its Cd-table label handling, the filter's two data shapes and the template/comparison routing between them, which workbook sheets count as component data, GT session teardown on success/failure/cancellation, the `OperationCancelled` contract, and the Excel cache (equivalence, invalidation, `header`/`engine` keying, mutation isolation).
 
 **A green run does not prove a generated `.gtc`/`.gtm` is valid in GT-SUITE** — attribute names and units are asserted as the strings we pass to the API, not as things GT-SUITE accepted. See `tests/README.md` for scope, what's deliberately not covered, and the mutation-checking convention (reintroduce the bug, confirm the test fails, revert — this is how the `NormallyOpenClose` misdiagnosis was caught).
 
@@ -886,6 +1021,121 @@ as a regression guard, and `is_size_designation()`. Five mutations were checked
 suite.
 
 
+**Component Creation — ball-valve sheets label the Cd table by angle**
+
+A PV/SV realized as a ball valve replaces `Max. valve lift` with
+`Max. valve angle` *and* labels the Cd table's abscissa `Valve angle` instead
+of `Valve Lift`. Only the first substitution was understood; the second lost
+the `THETA` breakpoints while still writing `CD11`/`CD22`, leaving the Cd curve
+indexed on the template's default angles. Surfaced on the first switch valve to
+take this path (Gemüe SV `2297`).
+
+| Change | Where | Effect |
+|---|---|---|
+| Both spellings map to `THETA` | `MappingValve` row `ValveAngleCoefficient` (workbook, **not** code) | `Valve Lift,Valve angle,Forward CD,Reverse CD` → `THETA,THETA,CD11,CD22`. Uses the existing pairwise zip: a label absent from the sheet is skipped, so whichever spelling is present fills the key. Norgren PV `007.001.0156` (degrees under the old `Valve Lift` label) is unaffected — verified, still 19 points. |
+
+Covered by `tests/test_ball_valve.py` (37 tests): angle-sheet → BV template
+routing for both PV and SV, detection agreeing with routing, both abscissa
+spellings resolving `THETA`, columns staying index-aligned, an unknown spelling
+still yielding no `THETA` (so the tests are not vacuous), the skip-and-continue
+mechanism itself, and `process_ball_valve()`'s writes including the PDM rename
+that `calculate_KVs_Value()` depends on. Six mutations checked, all six fail
+the suite — including reverting the mapping row in the fixture.
+
+**Follow-on, same day — the `Gain` equation now reads the sheet's angle.** The
+four ball-valve equations ended in a literal `90` while `process_ball_valve()`
+wrote the sheet's own `"Max. valve angle"` to `THRANG`; a new
+`resolve_ball_valve_angle()` reads that row for the equation too, falling back
+to 90 when a sheet resolves no `ValveAngle` (genuine standalone `BV`). A no-op
+for every component in the database — all of them are 90 — and formatted with
+`:g` so integral angles still render as `=open*90`. `process_switch()`'s
+matching literal `90` was replaced in the same way, so the ball-valve travel
+rate is `angle / time` — the rate and the commanded angle have to describe the
+same valve. Seventeen tests added; seven mutations checked, all caught.
+
+**Component Creation — the non-data sheet list never fully worked**
+
+`creating_model_sequence()`'s inline `invalid_keywords` list had three entries
+written without commas between them, so Python concatenated the literals into
+one unmatchable `'DataExstractedDataUebersicht'`; and those same three were
+capitalised while the sheet name is lower-cased before comparison, so they
+could not have matched even with the commas. Two mistakes, each of which
+would have been enough on its own, and neither raising anything.
+
+| Change | Where | Effect |
+|---|---|---|
+| Keyword list fixed and lifted out | `NON_DATA_SHEET_KEYWORDS` (new, module level) | One entry per line, all lower-case, all comma-terminated. |
+| Predicate extracted | `is_data_sheet()` (new) | The call site in `creating_model_sequence()` is one line. Extraction is what makes it testable at all — that function needs a live GT-SUITE session to reach, which is why the bug survived. |
+
+Effect on the database: old and new behaviour diffed across all 387 reachable
+sheets, **4 change status** — `DATA` and `Uebersicht` (`5_SafetyValve/Ari`),
+`Uebersicht` (`5_SafetyValve/Niezgodka`), `DataExstracted_RITAG`
+(`4_CheckValve/RITAG`). Each had been built as a component on every run, with
+a `NOT VERIFIED` row in the QA sheet. Those artifacts are still on disk.
+
+Covered by `tests/test_sheet_selection.py` (44 tests): every known exception
+against the real sheet name it exists for, case and whitespace handling, a
+direct guard that no keyword is capitalised (the second defect), the three
+formerly-concatenated names (the first), all nine real PDM sheet spellings
+still counting as data, the six non-numeric names that are still built by
+design, and the substring consequence — `"data"` is broad enough that a sheet
+named `003.020.0024_data` would be skipped, pinned so that is a choice rather
+than a surprise.
+
+**Component Creation — filters accept a lift/Kv sheet (`FT_KV`)**
+
+Supplier data for a filter can now arrive in either of two shapes, and the
+shape selects the templates, the write and the comparison.
+
+| Change | Where | Effect |
+|---|---|---|
+| Data-shape detector | `sheet_has_kv_table()` (new) | True when a `"Valve lift in fraction"` table *and* a Kv table both resolve. The single source for all three decisions below, so routing and writing cannot disagree. |
+| Template routing | `resolve_short_name()` | `FT` → `"FT_KV"` for a lift/Kv sheet, so `find_templates()` opens `FT_KV_Template-GTC.gtc` / `FT_KV_StandAlone.gtm`. Identity stays `FT` — files remain `FT_<PDM>`. |
+| Cd path generalised | `uses_cd_table()` (new), used in `process_pressure_loss_conn()` ×3 and `call_variable_mapping()` | The three `ctx.short_name == "H"` tests (object, mapping, write) and the `No Unit` rule now serve `H` **and** an `FT` with a Kv sheet. The mapping-*sheet* selection is untouched: `FT` still reads `MappingFilter`. |
+| Comparison routing | `resolve_comparison()` (new) | `calculate_KVs_direct` when `ploss_data` carries `USER2` (only the Cd write produces it), otherwise the `prefix_comparison` default. No new arguments threaded through `extracting_data()`. |
+| Mapping rows | `MappingFilter` (workbook, **not** code) | `ValveFlowRate` = `Valve lift in fraction,KV,Kv` → `USER1,USER2,USER2` — filter sheets head the column `KV`, hand-valve sheets `Kv`; plus `ValveReferenceDia` → `VREFDIA`. |
+
+Before this, such a sheet was built from the plain `FT` template with
+`FlowRateFilter` resolving to `{}` — nothing written, the template's default Δp
+table kept, and NOT VERIFIED reported. Verified on the real workbooks: Ari
+`1990` and Herose `2065` now resolve `USER1`/`USER2` and `VREFDIA`, while Ari
+`003.037.0013` still writes `FLOWF_VFR`/`DPRP` and is still fitted.
+
+Covered by `tests/test_filter_kv.py` (41 tests): detection including both Kv
+spellings and three guards that a third spelling, a lone column or an empty
+table are *not* detected; routing both ways and for other component types;
+the Cd write and a regression guard on the Δp write; and the comparison
+dispatch across every component type. Nine mutations checked, all nine fail
+the suite.
+
+**Component Creation — hand valves (`H`) documented and pinned**
+
+No behaviour change: `H` was already fully implemented, but it was undocumented
+and untested, and its implementation is spread across `short_name` branches
+inside functions that exist for other component types — so nothing recorded
+that it existed, and nothing would have caught it breaking.
+
+| Where | What it does for `H` |
+|---|---|
+| `component_type_path("7")` / `ComponentTab._COMPONENT_MAP["7"]` | `04_Valves/7_HandValves`, short name `H`. Off by default in the GUI (only PV/SV/PCV are pre-ticked). |
+| `call_variable_mapping()` | selects the `MappingH` sheet; tags every `H` value `No Unit` (XY-table ordinates are raw numbers) |
+| `process_pressure_loss_conn()` | three `H` branches: use the `XYTable` `Cd-Table_values` instead of a `FlowPDropTableRef`, read `ValveFlowRate`, write `USER1`/`USER2` plus `VREFDIA` on the `FlowCoefficient` `Cd-Table` |
+| `prefix_comparison["H"]` | `calculate_KVs_direct()` — compares simulated flow at Δp = 1 bar against the last Kv in the table, with no curve fit |
+
+Now covered by `tests/test_hand_valve.py` (47 tests): routing, `MappingH`
+selection, the unit-stripping rule and the `mm` that survives it, the paired
+lift/Kv columns, the XYTable write and its failure modes, and every
+`calculate_KVs_direct()` path including the Δp ≠ 1 bar warning. Twelve
+mutations were checked; eleven fail the suite. The twelfth
+(`VLift is None or Kv is None` → `and`) does not, because the float coercion
+below it raises first — recorded in `tests/README.md` so the survivor is not
+misread as a gap.
+
+Two things found while documenting, **both left as-is**: the `PipeDia` → `D1`
+row in `MappingH` is dead (nothing requests `"PipeDia"`), and
+`process_pipe_outlet()` reads `doc_gtm` during the GTC pass — see the flagged
+issue in Tab 1.
+
 ### 2026-08
 
 **Component Creation — valve behaviour**
@@ -956,6 +1206,10 @@ Documented inline: GT-ISE/GT-POST session lifecycle (Component Creation, Write R
 | Item | Where | Note |
 |---|---|---|
 | `RV` **and** `WD` post-processing crash | `prefix_comparison` / `process_glx_file()` | Neither has an entry, so the `else` branch never assigns `relative_error` → `UnboundLocalError` on **every** such component, swallowed by `extracting_data()`. The component then appears in *neither* the QA sheet nor the GUI popup (`save_result()` sits after the crash point). `3WV`/`TV` escape only because they have no template, so generation bails before extraction — add a template and they crash too. Needs a decision on comparison reference data (`RV` has an obvious candidate: the never-written `calculate_ActPress_MassFlow` in the commented-out dict line), or a clean "no comparison defined" row. |
+| `process_pipe_outlet()` reads `doc_gtm` in the GTC pass | `process_pipe_outlet()` / `creating_gtc_model()` | The GTC's own `Outlet_Pipe` is never the part written (`doc_gtm` is `None` on the first component, the previous component's model after that); the error is swallowed by `make_safe_process()`. The GTM pass writes it correctly, so only the GTC keeps the template default. Affects every template. |
+| `PipeDia` → `D1` row in `MappingH` is dead | `MappingH` sheet | Nothing requests `"PipeDia"`; the pipe parts ask for `PipeInletDia`/`PipeOutletDia` and fall back to `"Nennweite"`. Harmless, but misleading when reading the sheet. |
+| GT-ISE gateway startup race | `run_model_generation()` / `gtisoft.Application.get_instance()` | The vendor API connects once after `GATEWAY_PORT=` with no retry, so a cold GT-ISE start loses the race and the run dies with `Could not launch application; an unknown error occurred.` The launched instance survives and holds a licence seat. Candidate fix: retry with backoff around `get_instance()` — see the diagnosis in Tab 1. Workaround: start `GTisec.bat -gateway -port <ise>` first, or re-run. |
+| GUI "POST Port" field is inert | `run_model_generation()` | It passes `port=port_post` **and** `from_application=ise_app` to `get_instance()`, and the API ignores the port in that case (it warns). GT-POST is an adapter onto the ISE session, not a second process, so the field changes nothing. Either drop it from the tab or stop passing the argument. |
 | `process_gain()` overwrites manual `Gain` | `process_gain()` | Overwrites a hand-set template value on every regeneration. |
 | Cracking Pressure unused | `process_check_valve()` | Present in supplier sheets, absent from `MappingCV`, referenced nowhere in code. |
 | SolidWorks PDM sub-classification | `BuildGTModelFromSolidWorks.py` | Pre-existing: checks `Name2.split(".")[1]` instead of the parsed `pdm_no`. |
@@ -965,4 +1219,4 @@ Documented inline: GT-ISE/GT-POST session lifecycle (Component Creation, Write R
 
 ---
 
-*Last updated: August 2026*
+*Last updated: September 2026*
