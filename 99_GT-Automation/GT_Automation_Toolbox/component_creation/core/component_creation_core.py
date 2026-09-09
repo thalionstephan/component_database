@@ -1179,6 +1179,65 @@ NON_DATA_SHEET_KEYWORDS = (
 )
 
 
+# The three exclusive modes of the GUI's "General" radio group.
+#   yes : build everything, overwriting existing files
+#   no  : build everything, but skip components that already exist
+#   new : build only NEW PDM numbers, overwriting them
+OVERWRITE_MODES = ("yes", "no", "new")
+
+
+def is_new_pdm(sheet_name):
+    """
+    True for a "new" PDM number — one without the dotted structure.
+
+    The database carries two generations of PDM number: the dotted
+    `003.020.0024` form and the plain `2297` form. A sheet name with no `.`
+    in it is the new form.
+    """
+    return "." not in str(sheet_name)
+
+
+def overwrites_existing(overwrite_mode):
+    """Whether the selected mode replaces a component that already exists."""
+    return overwrite_mode in ("yes", "new")
+
+
+def in_overwrite_scope(sheet_name, overwrite_mode):
+    """
+    Whether a sheet is in scope at all for the selected mode.
+
+    Only "new" narrows the scope — to PDM numbers without the dotted
+    structure. The other two modes build every data sheet, and differ only in
+    what they do about files that already exist.
+    """
+    if overwrite_mode == "new":
+        return is_new_pdm(sheet_name)
+
+    return True
+
+
+def sheets_to_build(sheet_names, overwrite_mode):
+    """
+    The sheets a run should build, in workbook order, logging why each of the
+    others was skipped.
+
+    Both filters live here rather than inline in creating_model_sequence(),
+    because that function needs a live GT-SUITE session to reach — which is
+    how the non-data keyword list managed to be broken for as long as it was.
+    """
+    for sheet_name in sheet_names:
+
+        if not is_data_sheet(sheet_name):
+            print(f"[SKIP] Ignoring non-data sheet: {sheet_name}")
+            continue
+
+        if not in_overwrite_scope(sheet_name, overwrite_mode):
+            print(f"[SKIP] Not a new PDM number: {sheet_name}")
+            continue
+
+        yield sheet_name
+
+
 def is_data_sheet(sheet_name):
     """
     True when a workbook sheet holds one component's data.
@@ -1979,16 +2038,16 @@ def creating_gtc_model(ExcelFile, sheet_name, component_type, short_name, variab
     SaveFileName = short_name + '_' + FileNamePDM + '.gtc'
     FilePath = os.path.join(path_02, SaveFileName)
 
-    if overwrite_yes_no == 'yes':
+    if overwrites_existing(overwrite_yes_no):
         doc_gtc.save_as(FilePath)
         print(f"File saved: {sheet_name}.gtc")
 
-    elif overwrite_yes_no == 'no':
-        if not os.path.exists(FilePath):
-            doc_gtc.save_as(FilePath)
-            print(f"File saved: {sheet_name}.gtc")
-        else:
-            print(f"{sheet_name}.gtc already exists → skipping")
+    elif not os.path.exists(FilePath):
+        doc_gtc.save_as(FilePath)
+        print(f"File saved: {sheet_name}.gtc")
+
+    else:
+        print(f"{sheet_name}.gtc already exists → skipping")
 
     # ========================
     # CLOSE
@@ -2036,22 +2095,22 @@ def process_gtm_model(gtc_file, sheet_name, path_01, ExcelFile,
     SaveFileName = short_name + '_' + ModelName + '.gtm'
     FilePath = os.path.join(path_01, SaveFileName)
 
-    if overwrite_yes_no == 'yes':
-            
+    if overwrites_existing(overwrite_yes_no):
+
         print(f"[DEBUG] FilePath='{FilePath}'")
         print(f"[DEBUG] Exists={os.path.exists(FilePath)}")
 
         doc_gtm_pre.save_as(FilePath)
         doc_gtm_pre.close()
 
-    elif overwrite_yes_no == 'no':
-        if not os.path.exists(FilePath):
-            doc_gtm_pre.save_as(FilePath)
-            doc_gtm_pre.close()
-        else:
-            doc_gtm_pre.close()
-            print(f"{sheet_name}.gtm already exists → skipping")
-            return
+    elif not os.path.exists(FilePath):
+        doc_gtm_pre.save_as(FilePath)
+        doc_gtm_pre.close()
+
+    else:
+        doc_gtm_pre.close()
+        print(f"{sheet_name}.gtm already exists → skipping")
+        return
 
     # ========================
     # OPEN GENERATED GTM
@@ -2924,13 +2983,9 @@ def creating_model_sequence(short_name, component_type, variable_mapping_path, p
         ExcelObj = pd.ExcelFile(ExcelFilePath)
         PDMs = input_supplier(ExcelObj)
 
-        for sheet_name in PDMs:
+        for sheet_name in sheets_to_build(PDMs, overwrite_yes_no):
 
             print(f"[PROCESS] Sheet: {sheet_name}")
-
-            if not is_data_sheet(sheet_name):
-                print(f"[SKIP] Ignoring non-data sheet: {sheet_name}")
-                continue
 
             if not do_generation:
                 print(f"[SKIP] Model generation disabled → skipping {sheet_name}")
@@ -2946,7 +3001,7 @@ def creating_model_sequence(short_name, component_type, variable_mapping_path, p
             FilePathGTC = os.path.join(path_02, SaveNameGTC)
 
             # skip existing
-            if overwrite_yes_no == "no" and os.path.exists(FilePathGTC):
+            if not overwrites_existing(overwrite_yes_no) and os.path.exists(FilePathGTC):
                 print(f"{SaveNameGTC} exists → SKIP COMPLETE COMPONENT")
                 continue
 

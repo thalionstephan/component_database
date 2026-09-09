@@ -280,6 +280,7 @@ The `TkLogHandler` routes each record through `widget.after(0, ...)` — safe fr
 **Inputs:**
 - Root folder — top-level directory of the component database
 - Variable mapping file — `VariableMapping.xlsx`
+- **General** — one exclusive choice of what to build (see below)
 - Component type checkboxes — select which categories to process
 - GT-ISE port (pre-filled from `settings.toml`, default 25333)
 
@@ -303,6 +304,22 @@ The function connects to a running GT-ISE instance, reads the mapping spreadshee
 ```
 
 Only suppliers under `1_MassFlowSensor` are generated into GT-SUITE components; the other four sensor-kind folders are skipped entirely (logged as `[SKIP] Sensor type not supported: ...`). Support for the other sensor kinds is not yet implemented.
+
+**The "General" radio group — what gets built (third option added 2026-09).** One exclusive choice, driving two independent questions:
+
+| Mode | Value | Which sheets | Existing files |
+|---|---|---|---|
+| Overwrite ALL | `"yes"` | every data sheet | replaced |
+| Only missing | `"no"` | every data sheet | kept, component skipped |
+| Only new PDM numbers | `"new"` | only PDM numbers **without** the dotted structure | replaced |
+
+The database carries two generations of PDM number — the dotted `003.020.0024` form and the plain `2297` form — so `"new"` is the switch for "build the current-generation components and leave the legacy ones alone". `is_new_pdm()` is exactly "no `.` in the sheet name", which also excludes names that merely embed a dotted number (`Archive-003.037.0002`, `Valve_block-006.000.0281`) and includes non-numeric ones that have no dot (`DN25Intermediate`, `TestRigExhFlap`, and also `List` — narrowing *that* is the sheet-exception list's job, not this switch's).
+
+The two questions are deliberately separate functions, because a mode can narrow the scope *and* overwrite: `in_overwrite_scope(sheet_name, mode)` decides whether a sheet is built at all (only `"new"` narrows it), and `overwrites_existing(mode)` decides whether an existing file is replaced (`"yes"` and `"new"` do). All three save/skip sites now ask `overwrites_existing()`; an unrecognised mode falls through to the "only missing" behaviour rather than silently writing nothing, which is what the old `if 'yes' / elif 'no'` pair did.
+
+The GUI's group is a `StringVar` over a class-level label/value table (`ComponentTab._OVERWRITE_MODES`), so the modes the tab offers can be checked against the modes the core understands without starting Tk — and the value reaches `run_model_generation()` verbatim, with no translation step. The default is unchanged: **Overwrite ALL**.
+
+`sheets_to_build(sheet_names, overwrite_mode)` applies both filters in workbook order and logs the reason for each skip. It exists as its own function for the same reason `is_data_sheet()` does: `creating_model_sequence()` needs a live GT-SUITE session to reach, so a filter inlined there cannot be tested — which is how the keyword bug below survived. A mutation that deletes either filter from the loop is now caught.
 
 **Workbook and sheet selection (fixed 2026-09):** inside each supplier folder, `creating_model_sequence()` opens only files named `<short_name>_*.xlsx` that sit **directly** in that folder — subfolders are skipped, as are entries whose name starts with `96_`/`97_`/`98_`/`99_`. So a workbook nested one level deeper (e.g. `4_CheckValve/WITT/003.020.0120/CV_003_020_0120_v01.xlsx`, or anything under a `00_Data`/`99_Data` folder) is never read.
 
@@ -935,7 +952,7 @@ One subtlety worth preserving if this is ever refactored: `close()` reads its at
 .venv\Scripts\python.exe -m pytest
 ```
 
-A hermetic pytest suite lives in `tests/` (added 2026-08, 413 tests) — no GT-SUITE, no SolidWorks, no license seat. GT-SUITE documents/parts, its object library and the `gtisoft` gateway are replaced by fakes in `tests/conftest.py`; workbooks are generated on the fly. It covers the valve equation matrix (all eight realization × NO/NC combinations), `NAMXYT` selection, the switch travel-rate conversion including the Limiter/Filter branch, DN/G port-size parsing, the hand-valve Cd/XYTable path and its direct-Kv comparison, the ball-valve angle sheet and its Cd-table label handling, the filter's two data shapes and the template/comparison routing between them, which workbook sheets count as component data, unit-independence of the Δp/flow fit in both columns, GT session teardown on success/failure/cancellation, the `OperationCancelled` contract, and the Excel cache (equivalence, invalidation, `header`/`engine` keying, mutation isolation).
+A hermetic pytest suite lives in `tests/` (added 2026-08, 475 tests) — no GT-SUITE, no SolidWorks, no license seat. GT-SUITE documents/parts, its object library and the `gtisoft` gateway are replaced by fakes in `tests/conftest.py`; workbooks are generated on the fly. It covers the valve equation matrix (all eight realization × NO/NC combinations), `NAMXYT` selection, the switch travel-rate conversion including the Limiter/Filter branch, DN/G port-size parsing, the hand-valve Cd/XYTable path and its direct-Kv comparison, the ball-valve angle sheet and its Cd-table label handling, the filter's two data shapes and the template/comparison routing between them, which workbook sheets count as component data, the three build modes, unit-independence of the Δp/flow fit in both columns, GT session teardown on success/failure/cancellation, the `OperationCancelled` contract, and the Excel cache (equivalence, invalidation, `header`/`engine` keying, mutation isolation).
 
 **A green run does not prove a generated `.gtc`/`.gtm` is valid in GT-SUITE** — attribute names and units are asserted as the strings we pass to the API, not as things GT-SUITE accepted. See `tests/README.md` for scope, what's deliberately not covered, and the mutation-checking convention (reintroduce the bug, confirm the test fails, revert — this is how the `NormallyOpenClose` misdiagnosis was caught).
 
@@ -1085,6 +1102,26 @@ for every component in the database — all of them are 90 — and formatted wit
 matching literal `90` was replaced in the same way, so the ball-valve travel
 rate is `angle / time` — the rate and the commanded angle have to describe the
 same valve. Seventeen tests added; seven mutations checked, all caught.
+
+**Component Creation — "Only new PDM numbers" build mode**
+
+The "General" radio group gained a third exclusive option. The database has
+two generations of PDM number, and this builds only the current one.
+
+| Change | Where | Effect |
+|---|---|---|
+| Third radio | `ComponentTab._OVERWRITE_MODES` (new class attribute) | `StringVar` over a label/value table instead of the old two-way `BooleanVar`; the value reaches `run_model_generation()` verbatim. Default unchanged (Overwrite ALL). |
+| Scope vs overwrite split | `in_overwrite_scope()`, `overwrites_existing()`, `is_new_pdm()` (new) | `"new"` narrows *which* sheets are built and still overwrites the ones it does — two questions, two functions, so they cannot be conflated. |
+| Save sites unified | `creating_gtc_model()`, `process_gtm_model()`, `creating_model_sequence()` | All three ask `overwrites_existing()`; an unknown mode now behaves like "only missing" instead of writing nothing. |
+| Sheet filtering extracted | `sheets_to_build()` (new) | Applies both filters in workbook order with a logged reason per skip. Extracted because a filter inlined in `creating_model_sequence()` cannot be tested without GT-SUITE — the gap that let the keyword bug survive. |
+
+Covered by `tests/test_overwrite_modes.py` (62 tests): the dot rule against
+real sheet names from both generations, which modes overwrite, scope and
+overwrite as independent questions, both filters together including workbook
+order and the skip reasons, and four tests that the tab's modes, labels and
+default agree with the core's. Ten mutations checked, all ten fail the suite —
+including the two that delete a filter from the loop, which the pre-extraction
+suite could not see.
 
 **Component Creation — supplier units in the pressure-loss fit**
 

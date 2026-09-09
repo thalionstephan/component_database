@@ -19,6 +19,17 @@ class ComponentTab(ttk.Frame):
     }
     _DEFAULT_SELECTED = {"1", "2", "3"}
 
+    # The "General" radio group: one exclusive choice of what to build.
+    #   yes : everything, overwriting whatever exists
+    #   no  : everything, but skip components that already exist
+    #   new : only NEW PDM numbers (no dotted structure), overwriting them
+    _OVERWRITE_MODES = (
+        ("Overwrite ALL", "yes"),
+        ("Only missing", "no"),
+        ("Only new PDM numbers", "new"),
+    )
+    _DEFAULT_OVERWRITE = "yes"
+
     def __init__(self, master, app):
         super().__init__(master)
         self._app = app
@@ -64,11 +75,10 @@ class ComponentTab(ttk.Frame):
 
         ow_frame = tk.Frame(right)
         ow_frame.grid(row=0, column=0, sticky="w")
-        self._var_overwrite = tk.BooleanVar(value=True)
-        tk.Radiobutton(ow_frame, text="Overwrite ALL",
-                       variable=self._var_overwrite, value=True).grid(row=0, column=0, padx=5)
-        tk.Radiobutton(ow_frame, text="Only missing",
-                       variable=self._var_overwrite, value=False).grid(row=0, column=1, padx=10)
+        self._var_overwrite = tk.StringVar(value=self._DEFAULT_OVERWRITE)
+        for column, (label, mode) in enumerate(self._OVERWRITE_MODES):
+            tk.Radiobutton(ow_frame, text=label, variable=self._var_overwrite,
+                           value=mode).grid(row=0, column=column, padx=(5, 10))
 
         opt_frame = tk.Frame(right)
         opt_frame.grid(row=1, column=0, sticky="w", pady=3)
@@ -132,7 +142,7 @@ class ComponentTab(ttk.Frame):
     def _run(self):
         reporter = self._app.make_reporter(self._progress, self._status)
         try:
-            overwrite_mode = "yes" if self._var_overwrite.get() else "no"
+            overwrite_mode = self._var_overwrite.get()
             selected = [k for k, v in self._comp_vars.items() if v.get()]
             if not selected:
                 messagebox.showwarning("Warning", "No components selected!")
