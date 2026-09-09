@@ -583,6 +583,23 @@ def get_attribute_value_and_unit(ctx, excel_variable, attribute_name):
 
 
     
+def mapping_sheet_for(short_name):
+    """
+    Which sheet of VariableMapping.xlsx describes a component type.
+
+    Shared by call_variable_mapping() (which reads the values) and
+    resolve_excel_dp_unit() (which reads one column's unit back), so the two
+    cannot end up looking at different sheets for the same component.
+    """
+    return {
+        "FT": "MappingFilter",
+        "F":  "MappingSensor",
+        "CV": "MappingCV",
+        "H":  "MappingH",
+        "WD": "MappingWD",
+    }.get(short_name, "MappingValve")
+
+
 def call_variable_mapping(ctx, attribute_names):
 
     import pandas as pd
@@ -595,18 +612,7 @@ def call_variable_mapping(ctx, attribute_names):
     # =========================
     # SELECT MAPPING SHEET
     # =========================
-    if ctx.short_name in ["FT"]:
-        sheet_name_map = "MappingFilter"
-    elif ctx.short_name in ["F"]:
-        sheet_name_map = "MappingSensor"
-    elif ctx.short_name in ["CV"]:
-        sheet_name_map = "MappingCV"
-    elif ctx.short_name in ["H"]:
-        sheet_name_map = "MappingH"
-    elif ctx.short_name in ["WD"]:
-        sheet_name_map = "MappingWD"
-    else:
-        sheet_name_map = "MappingValve"
+    sheet_name_map = mapping_sheet_for(ctx.short_name)
 
     # Memoised: this used to re-read VariableMapping.xlsx from disk on every
     # call (31 ms), and this function runs 12-13x per PV/SV/BV component.
@@ -2357,6 +2363,71 @@ def calculate_KVs_Value(case_rlts, PDM, ExcelFile,
 
     return relative_error
 
+# GT keys that hold the supplier Δp column, across MappingCV / MappingFilter /
+# MappingSensor. Used to find which Excel label that column has, without
+# assuming the order of the comma-separated mapping pairs.
+DP_GT_KEYS = ("DP", "DPRP")
+
+# What the Δp column is assumed to be when the sheet does not say. Every sheet
+# in the database does say (88x mbar, 2x Pa, 1x bar), so this is defensive.
+DEFAULT_DP_UNIT = "mbar"
+
+
+def resolve_excel_dp_unit(ExcelFile, sheet_name, mapping_path, short_name):
+    """
+    The unit the supplier sheet declares for its Δp column, e.g. "mbar".
+
+    `ploss_data` carries only values — call_variable_mapping() resolves the
+    unit into a GT unit object and the raw name is dropped — so the comparison
+    has to read it back from the sheet. The Excel label is taken from the same
+    mapping row the write used, paired by GT key rather than by position.
+
+    Returns `DEFAULT_DP_UNIT` when the sheet has no unit cell (with a warning),
+    and `None` when the mapping itself cannot be resolved.
+    """
+    try:
+        mapping = excel_cache.read_mapping(mapping_path,
+                                           mapping_sheet_for(short_name))
+    except Exception as e:
+        print(f"[WARNING] Could not read mapping for the Δp unit: {e}")
+        return None
+
+    dp_label = None
+
+    for excel_var, short_gt in mapping.values():
+        if excel_var is None or short_gt is None:
+            continue
+
+        pairs = zip(str(excel_var).split(","), str(short_gt).split(","))
+
+        for label, gt in pairs:
+            if gt.strip() in DP_GT_KEYS:
+                dp_label = label.strip()
+                break
+
+        if dp_label:
+            break
+
+    if dp_label is None:
+        print(f"[WARNING] No Δp column in {mapping_sheet_for(short_name)}")
+        return None
+
+    df_local = excel_cache.read_sheet(ExcelFile, sheet_name)
+    probe = ProcessingContext(df=df_local, mapping_path=None,
+                              short_name=None, units=None)
+
+    _, unit = get_excel_table(probe, dp_label)
+
+    if unit is None or pd.isna(unit) or not str(unit).strip():
+        print(f"[WARNING] No unit cell under {dp_label!r}"
+              f" -> assuming {DEFAULT_DP_UNIT}")
+        return DEFAULT_DP_UNIT
+
+    print(f"[DEBUG] Excel Δp unit for {dp_label!r}: {str(unit).strip()}")
+
+    return str(unit).strip()
+
+
 def calculate_KVs_from_pressure_loss(case_rlts, PDM, ExcelFile,
                                      variable_mapping_path,
                                      short_name,
@@ -2426,6 +2497,21 @@ def calculate_KVs_from_pressure_loss(case_rlts, PDM, ExcelFile,
     # ==========================================================
     # 3. CLEAN DATA
     # ==========================================================
+    # The Δp column used to be divided by 1000 with an "assume mbar" comment.
+    # 88 sheets are indeed mbar, but 2 are Pa and 1 is bar, and for those the
+    # whole Δp axis came out 100x / 1000x off. That mis-scaled `k` by sqrt of
+    # the same factor (10x low for Pa, 31.6x high for bar) AND pushed the
+    # simulated Δp outside the fitted range — which is why an exploding error
+    # always arrived together with the "extrapolation" warning. Fixed 2026-09
+    # by reading the unit the sheet declares and routing it through the same
+    # converter every other comparison uses.
+    dp_unit_excel = resolve_excel_dp_unit(ExcelFile, PDM,
+                                          variable_mapping_path, short_name)
+
+    if dp_unit_excel is None:
+        print(f"[WARNING] Falling back to {DEFAULT_DP_UNIT} for the Δp column")
+        dp_unit_excel = DEFAULT_DP_UNIT
+
     dp_vals = []
     q_vals = []
 
@@ -2439,7 +2525,15 @@ def calculate_KVs_from_pressure_loss(case_rlts, PDM, ExcelFile,
 
             dp_val = float(dp)
 
-            dp_bar = dp_val / 1000.0  # assume mbar
+            dp_bar = convert_pressure_to_bar(dp_val, dp_unit_excel)
+
+            if dp_bar is None:
+                # The sheet declares a unit the converter does not know.
+                # Guessing would reintroduce exactly the bug above, so the
+                # component is reported NOT VERIFIED instead.
+                print(f"[CRITICAL] Unsupported Δp unit {dp_unit_excel!r}"
+                      f" in {PDM} - cannot compare")
+                return None
 
         except:
             continue

@@ -385,6 +385,22 @@ A detail worth not being surprised by: an angle sheet usually writes `°` in the
 
 The free-exponent fit could match the handful of supplier points closely while landing on an exponent noticeably different from the physically correct 0.5, since 2-parameter regressions are sensitive to noise in sparse data. Because `Δp^n` diverges very differently for different `n`, a fitted exponent that was merely "close enough" within the supplier's data range produced increasingly poor extrapolation the further `dp_sim` fell outside that range. Fixing `n = 0.5` leaves only one parameter (`Kv`) to fit — far more robust with few points — and matches the actual underlying physics, so it extrapolates correctly by construction rather than by chance. `[WARNING] poor regression quality` (R² < 0.95) now indicates the supplier data itself deviates from the √Δp law (e.g. a mixed laminar/turbulent regime) rather than an exponent-fitting artifact.
 
+**Δp column units (fixed 2026-09):** the supplier Δp column was converted with a hardcoded `dp_val / 1000.0` and an `# assume mbar` comment. Of the 91 `F`/`FT`/`CV` sheets, **88 are mbar — but two are `Pa`** (FFT `006.002.0001`, MannHummel `006.002.0002`) **and one is `bar`** (CV Ruck `003.020.0124`). For those the whole Δp axis was 100× / 1000× off, and that one line produced two symptoms at once:
+
+- `k = Σ(q·√Δp)/ΣΔp` scales by **√s**, so `k` came out 10× low for a Pa sheet and 31.6× high for a bar sheet — and the reported error with it;
+- the simulated Δp then fell outside the mis-scaled fitted range, so `[WARNING] Δp outside Excel range → extrapolation` fired at the same moment.
+
+Which is why the reported symptom was *"the error explodes every time it extrapolates"*. **Extrapolation was never the cause.** With the exponent pinned at 0.5 the law is monotonic and extrapolates smoothly — an exploding error that coincides with that warning is the fingerprint of a **scale error on the Δp axis**, and it is worth reading it that way next time.
+
+The fix reads the unit the sheet declares (`resolve_excel_dp_unit()`) and routes each value through `convert_pressure_to_bar()` — the same central converter every other comparison uses, which already handles `mbar`/`bar`/`Pa`. Two details:
+
+- The Excel label for the Δp column comes from the same mapping row the write used, paired by **GT key** (`DP`/`DPRP`, per `DP_GT_KEYS`) rather than by the order of the comma-separated lists, so re-ordering a mapping row cannot make it read the flow column's unit as a pressure. `mapping_sheet_for()` was extracted from `call_variable_mapping()` so both sides resolve the same sheet by construction.
+- A unit the converter does not know reports **NOT VERIFIED** rather than a number computed on a guess — guessing is what caused this. A *missing* unit cell still falls back to mbar (with a warning), since that is the house convention and no sheet in the database lacks one.
+
+Measured on the real workbooks: `k` for the two Pa sheets went 2706.9 → 27069.4 and 2636.6 → 26365.9, the bar sheet 15791.96 → 499.39, and both mbar sheets were identical to four decimals. **Existing QA numbers for the three affected components will change on their next run** — CV Ruck `003.020.0124` currently reports 99.77 %, which is this bug, not the model.
+
+**Still open (flagged 2026-09):** this function takes `np.mean()` of the whole simulated flow and Δp traces, where `calculate_KVs_direct()` and `calculate_KVs_Value()` both take `values[0]`. For a nonlinear law `mean(Q)` is not the flow at `mean(Δp)`, and a trace that includes a settling period from zero drags `Q_sim` down — which drives the relative error toward 100 % from below, the shape of the 80–100 % cluster in the QA sheet (Schwer 94 %, MannHummel 94 %, Siemens 96 %, Wille 99 %). Whether that is a second bug or the models genuinely being off needs a `.glx` opened from a high-error component, which needs a free GT-POST session; it has not been checked.
+
 **Hand valves (`H`) — the Cd/XYTable path (documented 2026-09):** a hand valve has no actuator, so almost none of the valve machinery in this section applies to it — no NO/NC state, no `Gain` equation, no `SignalGenerator` signal, no opening/closing time, no ball-valve template routing. What it has instead is a **lift/Kv table** on the supplier sheet, and that table *is* the model. `H` is fully implemented and has been producing components for a while (`04_Valves/7_HandValves` currently holds Ari, Heco, HyLok, Landefeld, Nieruf, Pfister and Schwer); it is simply implemented along a different path from every other component type, which is what this entry documents.
 
 Two things make that path easy to miss. There is **no `process_hand_valve()` and no `"HandValve"` key in `process_functions`** — even though `component_type_path("7")` returns the triple `("7_HandValves", "H", "HandValve")`, that third element is only a label and nothing dispatches on it. And the H behaviour is not one function but a handful of `short_name`-conditional branches scattered across functions whose main job is something else — two in `call_variable_mapping()`, three in `process_pressure_loss_conn()`, plus one `prefix_comparison` entry. The GTC template's part list is short enough to give in full:
@@ -902,7 +918,7 @@ One subtlety worth preserving if this is ever refactored: `close()` reads its at
 .venv\Scripts\python.exe -m pytest
 ```
 
-A hermetic pytest suite lives in `tests/` (added 2026-08, 383 tests) — no GT-SUITE, no SolidWorks, no license seat. GT-SUITE documents/parts, its object library and the `gtisoft` gateway are replaced by fakes in `tests/conftest.py`; workbooks are generated on the fly. It covers the valve equation matrix (all eight realization × NO/NC combinations), `NAMXYT` selection, the switch travel-rate conversion including the Limiter/Filter branch, DN/G port-size parsing, the hand-valve Cd/XYTable path and its direct-Kv comparison, the ball-valve angle sheet and its Cd-table label handling, the filter's two data shapes and the template/comparison routing between them, which workbook sheets count as component data, GT session teardown on success/failure/cancellation, the `OperationCancelled` contract, and the Excel cache (equivalence, invalidation, `header`/`engine` keying, mutation isolation).
+A hermetic pytest suite lives in `tests/` (added 2026-08, 402 tests) — no GT-SUITE, no SolidWorks, no license seat. GT-SUITE documents/parts, its object library and the `gtisoft` gateway are replaced by fakes in `tests/conftest.py`; workbooks are generated on the fly. It covers the valve equation matrix (all eight realization × NO/NC combinations), `NAMXYT` selection, the switch travel-rate conversion including the Limiter/Filter branch, DN/G port-size parsing, the hand-valve Cd/XYTable path and its direct-Kv comparison, the ball-valve angle sheet and its Cd-table label handling, the filter's two data shapes and the template/comparison routing between them, which workbook sheets count as component data, unit-independence of the Δp/flow fit, GT session teardown on success/failure/cancellation, the `OperationCancelled` contract, and the Excel cache (equivalence, invalidation, `header`/`engine` keying, mutation isolation).
 
 **A green run does not prove a generated `.gtc`/`.gtm` is valid in GT-SUITE** — attribute names and units are asserted as the strings we pass to the API, not as things GT-SUITE accepted. See `tests/README.md` for scope, what's deliberately not covered, and the mutation-checking convention (reintroduce the bug, confirm the test fails, revert — this is how the `NormallyOpenClose` misdiagnosis was caught).
 
@@ -1052,6 +1068,35 @@ for every component in the database — all of them are 90 — and formatted wit
 matching literal `90` was replaced in the same way, so the ball-valve travel
 rate is `angle / time` — the rate and the commanded angle have to describe the
 same valve. Seventeen tests added; seven mutations checked, all caught.
+
+**Component Creation — Δp column units in the pressure-loss fit**
+
+The reported symptom was "the error explodes every time it extrapolates". The
+cause was one line in `calculate_KVs_from_pressure_loss()`: `dp_val / 1000.0`
+with an `# assume mbar` comment. 88 of the 91 `F`/`FT`/`CV` sheets are mbar,
+two are `Pa` and one is `bar`; for those the Δp axis was 100x / 1000x off,
+which mis-scaled `k` by √s **and** pushed the simulated Δp outside the fitted
+range — the exploding error and the extrapolation warning were two faces of
+the same mistake. Extrapolation itself is harmless with the exponent pinned
+at 0.5.
+
+| Change | Where | Effect |
+|---|---|---|
+| Δp unit read from the sheet | `resolve_excel_dp_unit()` (new) | The Excel label comes from the mapping row the write used, paired by GT key (`DP_GT_KEYS`), not by position. |
+| Conversion centralised | `convert_pressure_to_bar()` (existing) | Handles mbar/bar/Pa already. An unknown unit now reports NOT VERIFIED instead of a guessed number; a missing unit cell still falls back to mbar with a warning. |
+| Mapping-sheet selection extracted | `mapping_sheet_for()` (new) | Shared by the write and the unit read-back, so they cannot diverge. |
+
+Measured on the real workbooks: k 2706.9 → 27069.4 and 2636.6 → 26365.9 (Pa),
+15791.96 → 499.39 (bar), mbar unchanged to four decimals. The three affected
+components will report different — correct — errors on their next run.
+
+Covered by `tests/test_pressure_loss_fit.py` (19 tests), whose central
+property is unit-independence: one physical curve written in mbar, Pa or bar
+must produce the same fit and the same error. Plus the NOT VERIFIED path for
+an unknown unit, the mbar no-op guard, `CV`'s own GT keys, and two tests that
+extrapolating a correct component reports ~0 % error — the fact that makes an
+exploding error while extrapolating a reliable unit-scale symptom. Five
+mutations checked, all five fail the suite.
 
 **Component Creation — the non-data sheet list never fully worked**
 
