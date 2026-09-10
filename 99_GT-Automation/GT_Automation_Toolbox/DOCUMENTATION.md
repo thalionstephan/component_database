@@ -456,6 +456,23 @@ Two things make that path easy to miss. There is **no `process_hand_valve()` and
 
 The column pairing comes from `MappingH`, selected by `ctx.short_name` in `call_variable_mapping()`. It has three rows, and the interesting one is `ValveFlowRate`: a single python variable mapping onto **two** comma-separated Excel columns and two comma-separated GT keys (`"Valve lift in fraction, Kv"` → `USER1,USER2`). Both are read as tables (`ValveFlowRate` is in the `CalcData` list), which is what keeps them index-aligned as one curve rather than two independent lookups. Its third row, `PipeDia` → `D1`, is **dead**: nothing anywhere requests `"PipeDia"` — the pipe parts ask for `PipeInletDia`/`PipeOutletDia`, which `MappingH` does not define.
 
+**Each component's Cd table is renamed (added 2026-09-10).** Both Cd templates call their objects `Cd-Table` (a `FlowCoefficient`) and `Cd-Table_values` (an `XYTable`), so every generated component would otherwise carry identically named objects. `rename_cd_table_object()` renames the FlowCoefficient to **`Cd-Table_<PDM>`** as the last step of the Cd write — last, because the writes above resolve the objects by their template names.
+
+Only that one object is renamed. Renaming through `Object.object_name` makes GT re-point every reference to it, verified live and in the saved XML: the part's `PLOSSREF` follows to `Cd-Table_<PDM>`, and the FlowCoefficient's own `FLOWCOEF` keeps pointing at `Cd-Table_values`, which still holds that name. Dotted PDMs go in verbatim — `Cd-Table_003.020.0263` is a name GT accepts.
+
+`Cd-Table_values` is deliberately *not* renamed. External sub-assemblies keep their own object namespace, so two components' tables cannot collide: importing `H_2412.gtc` and `H_2429.gtc` into one GTM left the parent's object library at 10 entries, with the sub-assemblies appearing as templates `H_2412` / `H_2429` and none of their internals merged in. If a workflow ever *flattens* them into the parent instead, the `_values` names would meet — that path has not been tested.
+
+Verified end to end by running `process_pressure_loss_conn()` against real GT on a scratch copy of the template, for a hand valve and a KV filter:
+
+```
+H  003.020.0263   Cd objects: ['Cd-Table_003.020.0263', 'Cd-Table_values']
+                  PLOSSREF: Cd-Table_003.020.0263   FLOWCOEF: Cd-Table_values   VREFDIA: 32.0
+                  saved XML: USER1 = 0.0|1.0   USER2 = 0.0|12.9461084
+FT 1990           Cd objects: ['Cd-Table_1990', 'Cd-Table_values']   VREFDIA: 50.0
+```
+
+One readback trap worth knowing: `USER1`/`USER2` are **1 row × 2 columns**, so `get_value()` and `get_column(0)` both return just `0.0`. Use `get_row(0)` — or read the saved XML, which is what settled it here.
+
 **Units are stripped for `H`, deliberately.** `call_variable_mapping()` tags every `H` value `No Unit` before any other unit handling, because the XY table's ordinates are raw numbers in the unit the table is already declared in — letting GT-SUITE apply the sheet's `m^3/h` on top would rescale values that are already correct. The rule is blanket, so it strips the `mm` off `"Reference Diameter"` too; that is only harmless because `process_pressure_loss_conn()` re-applies `UNITS['mm']` explicitly at the `VREFDIA` write site rather than using the units dict it got back. Both halves of that arrangement are pinned by tests — removing either one alone breaks a hand valve quietly.
 
 **Verification — imposed flow, measured Δp (changed 2026-09).** The standalone used to impose 1 bar and compare the simulated flow against the sheet's Kv (`calculate_KVs_direct()`). That comparison silently measured something else. Substituting a valve's own law `Q = Kv·√Δp` into `|Q_sim − Kv| / Kv` cancels the Kv completely:
@@ -988,7 +1005,7 @@ One subtlety worth preserving if this is ever refactored: `close()` reads its at
 .venv\Scripts\python.exe -m pytest
 ```
 
-A hermetic pytest suite lives in `tests/` (added 2026-08, 620 tests) — no GT-SUITE, no SolidWorks, no license seat. GT-SUITE documents/parts, its object library and the `gtisoft` gateway are replaced by fakes in `tests/conftest.py`; workbooks are generated on the fly. It covers the valve equation matrix (all eight realization × NO/NC combinations), `NAMXYT` selection, the switch travel-rate conversion including the Limiter/Filter branch, DN/G port-size parsing, the hand-valve Cd/XYTable path and its imposed-flow Δp check, the ball-valve angle sheet and its Cd-table label handling, the filter's two data shapes and the template/comparison routing between them, which workbook sheets count as component data, the three build modes, unit-independence of the Δp/flow fit in both columns, GT session teardown on success/failure/cancellation, the `OperationCancelled` contract, and the Excel cache (equivalence, invalidation, `header`/`engine` keying, mutation isolation).
+A hermetic pytest suite lives in `tests/` (added 2026-08, 634 tests) — no GT-SUITE, no SolidWorks, no license seat. GT-SUITE documents/parts, its object library and the `gtisoft` gateway are replaced by fakes in `tests/conftest.py`; workbooks are generated on the fly. It covers the valve equation matrix (all eight realization × NO/NC combinations), `NAMXYT` selection, the switch travel-rate conversion including the Limiter/Filter branch, DN/G port-size parsing, the hand-valve Cd/XYTable path and its imposed-flow Δp check, the ball-valve angle sheet and its Cd-table label handling, the filter's two data shapes and the template/comparison routing between them, which workbook sheets count as component data, the three build modes, unit-independence of the Δp/flow fit in both columns, GT session teardown on success/failure/cancellation, the `OperationCancelled` contract, and the Excel cache (equivalence, invalidation, `header`/`engine` keying, mutation isolation).
 
 **A green run does not prove a generated `.gtc`/`.gtm` is valid in GT-SUITE** — attribute names and units are asserted as the strings we pass to the API, not as things GT-SUITE accepted. See `tests/README.md` for scope, what's deliberately not covered, and the mutation-checking convention (reintroduce the bug, confirm the test fails, revert — this is how the `NormallyOpenClose` misdiagnosis was caught).
 
@@ -1237,6 +1254,26 @@ order and the skip reasons, and four tests that the tab's modes, labels and
 default agree with the core's. Ten mutations checked, all ten fail the suite —
 including the two that delete a filter from the loop, which the pre-extraction
 suite could not see.
+
+**Component Creation — per-component Cd table names**
+
+Both Cd templates name their objects `Cd-Table` / `Cd-Table_values`, so every
+generated component carried the same names. `rename_cd_table_object()` (new)
+renames the FlowCoefficient to `Cd-Table_<PDM>` as the last step of the Cd
+write, for hand valves and KV filters alike.
+
+Only that object is renamed: GT re-points references itself, so `PLOSSREF`
+follows and `FLOWCOEF` keeps naming `Cd-Table_values`, which is unchanged.
+That is safe because external sub-assemblies keep their own object namespace -
+importing two hand valves into one GTM left the parent's object library
+untouched at 10 entries, with the sub-assemblies as templates `H_2412` /
+`H_2429`. Verified end to end against real GT for an H and an FT_KV component.
+
+Covered by `tests/test_cd_table_rename.py` (14 tests): the rename itself,
+lookups following the new name, the values table keeping its own, dotted PDMs
+verbatim, a missing or un-renameable object logged rather than raised, both
+component types through the write path, the values still landing (the ordering
+constraint), and the Δp/flow route left alone. Five mutations checked.
 
 **Component Creation — KV filters verified by imposed flow too**
 

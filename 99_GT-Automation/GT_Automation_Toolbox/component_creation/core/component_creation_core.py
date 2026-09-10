@@ -1349,6 +1349,40 @@ def uses_cd_table(ctx):
     return ctx.short_name == "FT" and sheet_has_kv_table(ctx.df)
 
 
+def rename_cd_table_object(sheet_name):
+    """
+    Give this component's Cd table a PDM-unique name: `Cd-Table_<PDM>`.
+
+    The template calls it `Cd-Table`, so every generated component would
+    otherwise carry an identically named object.
+
+    Only this one object needs renaming. GT re-points the references itself —
+    the part's `PLOSSREF` follows the rename, and so does this object's own
+    `FLOWCOEF` pointer to `Cd-Table_values` (verified in a live session and in
+    the saved XML), so the values table stays reachable under its own name.
+
+    Must be called AFTER the values are written, because those writes look the
+    objects up by their template names.
+    """
+    obj = doc_gtc.objects.get_object("FlowCoefficient", "Cd-Table")
+
+    if obj is None:
+        print("[WARNING] Cd-Table not found - already renamed?")
+        return False
+
+    new_name = f"Cd-Table_{sheet_name}"
+
+    try:
+        obj.object_name = new_name
+    except Exception as e:
+        print(f"[ERROR] Could not rename Cd-Table to {new_name}: {e}")
+        return False
+
+    print(f"[DEBUG] Cd-Table renamed to {new_name}")
+
+    return True
+
+
 def process_pressure_loss_conn(part_name, object_name, sheet_name, ctx):
 
     print("\n===================================")
@@ -1494,6 +1528,9 @@ def process_pressure_loss_conn(part_name, object_name, sheet_name, ctx):
             except Exception as e:
                 print(f"[ERROR] XYTable write failed: {e}")
                 return None
+
+            # Last, so the lookups above still find the template names.
+            rename_cd_table_object(sheet_name)
 
             return attributes  # ploss_data
 

@@ -77,8 +77,15 @@ class FakeObject:
 
     def __init__(self, object_type, name, attributes=None):
         self.object_type = object_type
-        self.name = name
+        # GT exposes this as a settable `object_name` property, and renaming
+        # through it is how a component's Cd table gets its PDM-unique name.
+        self.object_name = name
         self.attribute_values = FakeAttributeValues(attributes)
+
+    @property
+    def name(self):
+        """Back-compat alias for tests that predate the rename support."""
+        return self.object_name
 
 
 class FakeObjects:
@@ -91,17 +98,23 @@ class FakeObjects:
     """
 
     def __init__(self, objects):
-        self._objects = {(o.object_type, o.name): o for o in objects}
+        # A list, not a dict keyed by name: GT resolves an object by its
+        # CURRENT name, so a rename has to move it for lookups too.
+        self._objects = list(objects)
         self.lookups = []
 
     def get_object(self, object_type, name):
         self.lookups.append((object_type, name))
-        return self._objects.get((object_type, name))
+        for obj in self._objects:
+            if obj.object_type == object_type and obj.object_name == name:
+                return obj
+        return None
 
     def keys(self):
         # Mirrors the real API, which yields
         # {'template_name': ..., 'object_name': ...} dicts.
-        return [{"template_name": t, "object_name": n} for t, n in self._objects]
+        return [{"template_name": o.object_type, "object_name": o.object_name}
+                for o in self._objects]
 
 
 class FakePart:
