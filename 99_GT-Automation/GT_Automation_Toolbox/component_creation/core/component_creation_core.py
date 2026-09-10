@@ -1782,6 +1782,20 @@ def resolve_normally_open_close(ctx):
 
     return val
 
+def has_opening_time_tables(doc):
+    """
+    True when a standalone carries the NC/NO opening-time XY tables.
+
+    `NAMXYT` is "Constant or Dependency Reference Object": it holds either the
+    name of an object or a plain number. Both template styles report
+    `SGNLTYPE = 'constant_or_reference'`, so the tables' presence is what
+    distinguishes them — verified live: `2_SwitchValves/BV_StandAlone.gtm` has
+    none (the tables were deleted in favour of a constant), while
+    `1_ProportionalValves/BV_StandAlone.gtm` still has both.
+    """
+    return any("ValveOpeningTime" in key['object_name'] for key in doc.objects.keys())
+
+
 def process_signal_generator(part_name, object_name, sheet_name, ctx):
     if ctx.short_name not in ["SV", "BV", "PV"]:
         return
@@ -1790,11 +1804,21 @@ def process_signal_generator(part_name, object_name, sheet_name, ctx):
     if part is None:
         return
 
-    val = resolve_normally_open_close(ctx)
-    table_name = "ValveOpeningTime-NC" if val == "NC" else "ValveOpeningTime-NO"
+    # A standalone that still has the opening-time tables wants NAMXYT to name
+    # one of them; one without them drives the valve from a constant instead,
+    # and that constant is the valve's full-stroke angle.
+    if has_opening_time_tables(doc_gtm):
+        val = resolve_normally_open_close(ctx)
+        table_name = "ValveOpeningTime-NC" if val == "NC" else "ValveOpeningTime-NO"
 
-    part.attribute_values['NAMXYT'].set_value(table_name)
-    print(f"[DEBUG] SignalGenerator NAMXYT → {table_name} (valve={ctx.short_name}, state={val})")
+        part.attribute_values['NAMXYT'].set_value(table_name)
+        print(f"[DEBUG] SignalGenerator NAMXYT → {table_name} (valve={ctx.short_name}, state={val})")
+        return
+
+    angle = resolve_ball_valve_angle(ctx)
+
+    part.attribute_values['NAMXYT'].set_value([angle])
+    print(f"[DEBUG] SignalGenerator NAMXYT → {angle} (constant, valve={ctx.short_name})")
 
 def process_math_equation(part_name, object_name, sheet_name, ctx):
 

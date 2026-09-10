@@ -98,6 +98,11 @@ class FakeObjects:
         self.lookups.append((object_type, name))
         return self._objects.get((object_type, name))
 
+    def keys(self):
+        # Mirrors the real API, which yields
+        # {'template_name': ..., 'object_name': ...} dicts.
+        return [{"template_name": t, "object_name": n} for t, n in self._objects]
+
 
 class FakePart:
     def __init__(self, part_name, object_name, attributes=None):

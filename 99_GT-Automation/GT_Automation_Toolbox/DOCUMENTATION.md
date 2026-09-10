@@ -547,6 +547,17 @@ Anything else — `Kvs`, say — is deliberately *not* guessed: an unrecognised 
 
 **`SignalGenerator` / `NAMXYT` (fixed 2026-07):** every `PV_StandAlone.gtm` / `SV_StandAlone.gtm` / `1_ProportionalValves/BV_StandAlone.gtm` / `2_SwitchValves/BV_StandAlone.gtm` template contains a `SignalGenerator` part (named `SignalGenerator-1`) whose output feeds the `open` input of the wrapped `SubAssemblyExternal` — i.e. it drives the standalone simulation's valve-position test signal. Its `NAMXYT` attribute names which pre-built `XYTable` object to read that signal from; every template ships with both `ValveOpeningTime-NC` (0% → 100% at t=20s — starts closed) and `ValveOpeningTime-NO` (100% → 0% at t=20s — starts open) already defined, but `NAMXYT` was hardcoded to `"ValveOpeningTime-NC"` in every template and no code ever touched it — so every standalone simulation used the "starts closed" signal regardless of the component's actual NO/NC state, giving wrong results specifically for real NO valves. A new `process_signal_generator()` sets `NAMXYT` to `"ValveOpeningTime-NC"` or `"ValveOpeningTime-NO"` per `resolve_normally_open_close(ctx)`, registered under `"SignalGenerator"` in `process_functions`. It operates on `doc_gtm` (not `doc_gtc`) since the part only exists in the standalone GTM template — same reasoning as `process_sub_assembly_external()` above. The dedicated `10_BallValve/BV_StandAlone.gtm` (genuine standalone `BV`) uses a differently-named/typed object (`ValveAnglePercentage`, driven from a fixed case-setup parameter) instead, so it's unaffected by this dispatch.
 
+**`SignalGenerator` — table name or constant angle (changed 2026-09).** `NAMXYT`'s long name is **"Constant or Dependency Reference Object"**: it holds *either* the name of an object *or* a plain number. `2_SwitchValves/BV_StandAlone.gtm` had its `ValveOpeningTime-NC`/`-NO` tables deleted and now drives the valve from a constant, so `process_signal_generator()` branches:
+
+| Standalone | `NAMXYT` gets |
+|---|---|
+| carries the opening-time tables — lift-based `PV`/`SV`, `1_ProportionalValves/BV_StandAlone.gtm` | `"ValveOpeningTime-NC"` / `"-NO"` per `resolve_normally_open_close()`, as before |
+| no tables — `2_SwitchValves/BV_StandAlone.gtm` | the valve's full-stroke angle from `resolve_ball_valve_angle()`, written as a number |
+
+The discriminator is `has_opening_time_tables(doc_gtm)` — the presence of the tables, **not** `SGNLTYPE`, which reads `constant_or_reference` in *both* styles (verified live on both templates). Keying on the model rather than on which template was converted means the PV standalone keeps working untouched and converts by itself when its tables go too. `set_value([90.0])`, `[90]` and `["90"]` all read back as `90.0`, so the numeric write is confirmed; it goes in as a list because `set_value()` treats every attribute as a vector. The genuine `10_BallValve` standalone is unaffected: its signal object is named `ValveAnglePercentage`, so the object-name dispatcher never reaches it.
+
+Worth knowing when reading the model: the GTC's `Gain` still scales the incoming signal (`=open*<angle>` for a ball-valve `SV`), and only the `.gtm` template was changed here — the GTC is untouched by design. The commanded angle is therefore the signal times the angle, and a value beyond the Cd table's last `THETA` breakpoint reads that last point.
+
 **Switch opening/closing travel rate — `Switch_Open-Close` (changed 2026-08):** `process_switch()` handles the `Switch` part in the `PV`/`SV`/`BV` GTC templates, renaming it to `Switch_Open-Close` and setting `INPUT1` (from the supplier's `"Opening Time"`) and `INPUT2` (from `"Closing Time"`). It previously scaled both by a fixed magic constant (`*= 0.993 / 5`). It now converts each time into a **travel rate** — full stroke divided by time:
 
 | Realization | Travel used | `INPUT1` | `INPUT2` |
@@ -975,7 +986,7 @@ One subtlety worth preserving if this is ever refactored: `close()` reads its at
 .venv\Scripts\python.exe -m pytest
 ```
 
-A hermetic pytest suite lives in `tests/` (added 2026-08, 608 tests) — no GT-SUITE, no SolidWorks, no license seat. GT-SUITE documents/parts, its object library and the `gtisoft` gateway are replaced by fakes in `tests/conftest.py`; workbooks are generated on the fly. It covers the valve equation matrix (all eight realization × NO/NC combinations), `NAMXYT` selection, the switch travel-rate conversion including the Limiter/Filter branch, DN/G port-size parsing, the hand-valve Cd/XYTable path and its imposed-flow Δp check, the ball-valve angle sheet and its Cd-table label handling, the filter's two data shapes and the template/comparison routing between them, which workbook sheets count as component data, the three build modes, unit-independence of the Δp/flow fit in both columns, GT session teardown on success/failure/cancellation, the `OperationCancelled` contract, and the Excel cache (equivalence, invalidation, `header`/`engine` keying, mutation isolation).
+A hermetic pytest suite lives in `tests/` (added 2026-08, 617 tests) — no GT-SUITE, no SolidWorks, no license seat. GT-SUITE documents/parts, its object library and the `gtisoft` gateway are replaced by fakes in `tests/conftest.py`; workbooks are generated on the fly. It covers the valve equation matrix (all eight realization × NO/NC combinations), `NAMXYT` selection, the switch travel-rate conversion including the Limiter/Filter branch, DN/G port-size parsing, the hand-valve Cd/XYTable path and its imposed-flow Δp check, the ball-valve angle sheet and its Cd-table label handling, the filter's two data shapes and the template/comparison routing between them, which workbook sheets count as component data, the three build modes, unit-independence of the Δp/flow fit in both columns, GT session teardown on success/failure/cancellation, the `OperationCancelled` contract, and the Excel cache (equivalence, invalidation, `header`/`engine` keying, mutation isolation).
 
 **A green run does not prove a generated `.gtc`/`.gtm` is valid in GT-SUITE** — attribute names and units are asserted as the strings we pass to the API, not as things GT-SUITE accepted. See `tests/README.md` for scope, what's deliberately not covered, and the mutation-checking convention (reintroduce the bug, confirm the test fails, revert — this is how the `NormallyOpenClose` misdiagnosis was caught).
 
@@ -1224,6 +1235,24 @@ order and the skip reasons, and four tests that the tab's modes, labels and
 default agree with the core's. Ten mutations checked, all ten fail the suite —
 including the two that delete a filter from the loop, which the pre-extraction
 suite could not see.
+
+**Component Creation — SV ball-valve signal driven by a constant angle**
+
+`2_SwitchValves/BV_StandAlone.gtm` had its opening-time tables deleted and now
+drives the valve from a constant written into the SignalGenerator's `NAMXYT`,
+which is a "Constant or Dependency Reference Object" and accepts either an
+object name or a number.
+
+| Change | Where | Effect |
+|---|---|---|
+| Branch on the model | `has_opening_time_tables()` (new) | Tables present -> the NC/NO table name as before; absent -> the full-stroke angle as a number. `SGNLTYPE` is *not* the discriminator: both styles report `constant_or_reference`. |
+| Constant angle | `process_signal_generator()` | Writes `resolve_ball_valve_angle(ctx)` - the sheet's "Max. valve angle", falling back to 90. |
+
+Only the `.gtm` template changed; the GTC and `process_math_equation()` are
+untouched. Covered by `TestSignalGeneratorConstant` in
+`tests/test_valve_logic.py` plus the updated table-driven class, including a
+regression guard that a template which still has its tables keeps using them.
+Five mutations checked, all five fail the suite.
 
 **Component Creation — hand valves verified by imposed flow**
 

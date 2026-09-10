@@ -10,7 +10,7 @@ Every test here corresponds to a bug that actually shipped:
 """
 import pytest
 
-from conftest import FakeDoc, FakePart
+from conftest import FakeDoc, FakeObject, FakePart
 
 
 # ======================================================================
@@ -173,15 +173,28 @@ class TestBallValveDetection:
 # process_signal_generator() — NAMXYT
 # ======================================================================
 
+OPENING_TIME_TABLES = [
+    FakeObject("XYTable", "ValveOpeningTime-NC"),
+    FakeObject("XYTable", "ValveOpeningTime-NO"),
+]
+
+
 class TestSignalGeneratorNamxyt:
     """
-    Every GTM template hardcodes NAMXYT to 'ValveOpeningTime-NC' and no code
-    ever touched it, so NO valves simulated with the "starts closed" signal.
+    The table-driven standalones. Every GTM template hardcoded NAMXYT to
+    'ValveOpeningTime-NC' and no code ever touched it, so NO valves simulated
+    with the "starts closed" signal.
+
+    These templates are the ones that still carry the opening-time tables -
+    `1_ProportionalValves/BV_StandAlone.gtm` and the lift-based PV/SV pair.
+    The switch-valve ball-valve standalone had its tables deleted in favour of
+    a constant (2026-09); that branch is covered in
+    TestSignalGeneratorConstant below.
     """
 
     def _run(self, ccc, ctx):
         part = FakePart("SignalGenerator-1", "SignalGenerator")
-        ccc.doc_gtm = FakeDoc([part])
+        ccc.doc_gtm = FakeDoc([part], list(OPENING_TIME_TABLES))
         ccc.process_signal_generator(
             "SignalGenerator-1", "SignalGenerator", "007.001.0001", ctx
         )
@@ -286,3 +299,89 @@ class TestSwitchTravelRate:
         ctx = make_ctx("SV", self.TIMES)      # no lift, no angle
         switch = self._run(ccc, ctx, [FakePart("Limiter-1", "Limiter")])
         assert switch.attribute_values.copy_calls == []
+
+
+class TestSignalGeneratorConstant:
+    """
+    The switch-valve ball-valve standalone (`2_SwitchValves/BV_StandAlone.gtm`)
+    no longer has the opening-time tables: the valve is driven from a constant
+    written straight into `NAMXYT`, which is a "Constant or Dependency
+    Reference Object" and takes either an object name or a number. The
+    constant is the valve's full-stroke angle.
+
+    Both template styles report `SGNLTYPE = 'constant_or_reference'`, so the
+    tables' presence is the discriminator - not that attribute.
+    """
+
+    def _run(self, ccc, ctx, objects=()):
+        part = FakePart("SignalGenerator", "SignalGenerator")
+        ccc.doc_gtm = FakeDoc([part], list(objects))
+        ccc.process_signal_generator(
+            "SignalGenerator", "SignalGenerator", "2297", ctx
+        )
+        return part.attribute_values.written
+
+    def test_the_angle_is_written_as_a_constant(self, ccc, make_ctx):
+        ctx = make_ctx("SV", [("Max. valve angle", 90.0, None),
+                              ("Normally Open/Close", "NC", None)])
+        assert self._run(ccc, ctx)["NAMXYT"][0] == [pytest.approx(90.0)]
+
+    def test_a_non_ninety_stroke_is_carried_through(self, ccc, make_ctx):
+        """
+        The point of reading the sheet rather than hardcoding: a valve whose
+        full stroke is not 90 degrees gets its own angle.
+        """
+        ctx = make_ctx("SV", [("Max. valve angle", 60.0, None),
+                              ("Normally Open/Close", "NC", None)])
+        assert self._run(ccc, ctx)["NAMXYT"][0] == [pytest.approx(60.0)]
+
+    def test_a_sheet_without_an_angle_falls_back_to_ninety(self, ccc, make_ctx):
+        """
+        Same fallback `resolve_ball_valve_angle()` uses everywhere else - a
+        genuine standalone BV records its stroke as "Max. valve lift".
+        """
+        ctx = make_ctx("BV", [("Max. valve lift", 90.0, "deg"),
+                              ("Normally Open/Close", "NC", None)])
+        assert self._run(ccc, ctx)["NAMXYT"][0] == [pytest.approx(90.0)]
+
+    def test_it_is_written_as_a_list(self, ccc, make_ctx):
+        """`set_value()` treats every attribute as a vector."""
+        ctx = make_ctx("SV", [("Max. valve angle", 90.0, None),
+                              ("Normally Open/Close", "NC", None)])
+        assert isinstance(self._run(ccc, ctx)["NAMXYT"][0], list)
+
+    def test_no_table_name_is_written(self, ccc, make_ctx):
+        """
+        The tables are gone from that template, so naming one would point the
+        signal at an object that does not exist.
+        """
+        ctx = make_ctx("SV", [("Max. valve angle", 90.0, None),
+                              ("Normally Open/Close", "NC", None)])
+        written = self._run(ccc, ctx)["NAMXYT"][0]
+        assert "ValveOpeningTime" not in str(written)
+
+    def test_a_template_that_still_has_tables_keeps_using_them(self, ccc, make_ctx):
+        """
+        Regression guard for the PV ball-valve and lift-based standalones: the
+        same component type must still get the table name when the tables are
+        there, so converting one template cannot break the others.
+        """
+        ctx = make_ctx("SV", [("Max. valve angle", 90.0, None),
+                              ("Normally Open/Close", "NC", None)])
+        written = self._run(ccc, ctx, objects=OPENING_TIME_TABLES)
+        assert written["NAMXYT"][0] == "ValveOpeningTime-NC"
+
+    def test_the_discriminator_sees_either_table(self, ccc):
+        """Only one of the pair needs to be present for the table style."""
+        for table in ("ValveOpeningTime-NC", "ValveOpeningTime-NO"):
+            doc = FakeDoc([], [FakeObject("XYTable", table)])
+            assert ccc.has_opening_time_tables(doc) is True
+
+    def test_the_discriminator_ignores_other_objects(self, ccc):
+        doc = FakeDoc([], [FakeObject("XYTable", "Cd-Table_values"),
+                           FakeObject("FlowCoefficient", "Cd-Table")])
+        assert ccc.has_opening_time_tables(doc) is False
+
+    def test_non_valve_components_are_still_ignored(self, ccc, make_ctx):
+        ctx = make_ctx("WD", [("Max. valve angle", 90.0, None)])
+        assert self._run(ccc, ctx) == {}
