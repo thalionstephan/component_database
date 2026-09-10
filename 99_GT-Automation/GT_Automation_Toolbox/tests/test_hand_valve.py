@@ -236,11 +236,13 @@ class TestHandValveRouting:
 
     def test_comparison_uses_the_direct_kv_route(self, ccc):
         """
-        Not the √Δp regression (`calculate_KVs_Value` /
-        `calculate_KVs_from_pressure_loss`): a hand-valve sheet has a single
-        Kv per lift, not a Δp/flow curve to fit.
+        Changed 2026-09. The standalone now imposes the Kv as the inlet flow
+        and the check is the pressure drop it produces, so `H` no longer uses
+        the flow-at-1-bar comparison — nor either Δp/flow regression, since a
+        hand-valve sheet has a single Kv per lift and no curve to fit.
         """
-        assert ccc.prefix_comparison["H"] is ccc.calculate_KVs_direct
+        assert ccc.prefix_comparison["H"] is ccc.calculate_dp_deviation
+        assert ccc.prefix_comparison["H"] is not ccc.calculate_KVs_direct
 
     def test_hand_valve_never_switches_to_the_ball_valve_template(
             self, ccc, tmp_path):
@@ -493,9 +495,14 @@ class TestXYTableWrite:
 
 class TestKvsDirectComparison:
     """
-    Kv is by definition the flow at Δp = 1 bar, so the simulated flow IS the
-    simulated Kv and no curve fit is needed — the whole comparison is
-    |Q_sim − Kv| / Kv.
+    NOTE (2026-09): no longer the hand-valve check - see
+    test_hand_valve_dp.py. Still live for `FT_KV` filters, whose standalone
+    imposes pressure rather than flow, so it is still covered here.
+
+    Kv is by definition the volumetric flow at 1 bar, so the simulated flow IS
+    the simulated Kv and no curve fit is needed - the whole comparison is
+    |Q_sim - Kv| / Kv. Note what that assumes, and what caught out the hand
+    valves: that the component really does see 1 bar.
     """
 
     def _run(self, ccc, results, ploss_data=None):

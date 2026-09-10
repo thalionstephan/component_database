@@ -343,8 +343,15 @@ class TestComparisonDispatch:
     """
 
     def test_kv_filter_compares_directly(self, ccc):
+        """
+        `FT_KV` keeps the flow-at-1-bar comparison even though hand valves
+        left it (2026-09): their standalone imposes the Kv as a flow and
+        measures the drop, while the filter standalone still imposes pressure.
+        Converting the filters needs FT_KV_StandAlone.gtm changed first.
+        """
         chosen = ccc.resolve_comparison("FT", {"USER1": [0.0, 1.0], "USER2": [0.0, 49.5]})
         assert chosen is ccc.calculate_KVs_direct
+        assert chosen is not ccc.calculate_dp_deviation
 
     def test_delta_p_filter_is_fitted(self, ccc):
         chosen = ccc.resolve_comparison("FT", {"FLOWF_VFR": [1.0], "DPRP": [10.0]})
@@ -359,7 +366,8 @@ class TestComparisonDispatch:
         assert ccc.resolve_comparison("FT", ploss) is ccc.calculate_KVs_from_pressure_loss
 
     @pytest.mark.parametrize("short_name, expected", [
-        ("H", "calculate_KVs_direct"),
+        ("H", "calculate_dp_deviation"),      # hand valves moved to the Δp check 2026-09
+        ("BV", "calculate_KVs_Value"),
         ("PV", "calculate_KVs_Value"),
         ("SV", "calculate_KVs_Value"),
         ("CV", "calculate_KVs_from_pressure_loss"),

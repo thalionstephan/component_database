@@ -458,12 +458,35 @@ The column pairing comes from `MappingH`, selected by `ctx.short_name` in `call_
 
 **Units are stripped for `H`, deliberately.** `call_variable_mapping()` tags every `H` value `No Unit` before any other unit handling, because the XY table's ordinates are raw numbers in the unit the table is already declared in — letting GT-SUITE apply the sheet's `m^3/h` on top would rescale values that are already correct. The rule is blanket, so it strips the `mm` off `"Reference Diameter"` too; that is only harmless because `process_pressure_loss_conn()` re-applies `UNITS['mm']` explicitly at the `VREFDIA` write site rather than using the units dict it got back. Both halves of that arrangement are pinned by tests — removing either one alone breaks a hand valve quietly.
 
-**Verification — `calculate_KVs_direct()` (`prefix_comparison["H"]`).** Kv *is* by definition the volumetric flow at Δp = 1 bar, so for a hand valve there is nothing to fit: the simulated flow at 1 bar is the simulated Kv, and the comparison is just `|Q_sim − Kv| / Kv`. This is why `H` does not use `calculate_KVs_Value()` or the `Q = Kv·√Δp` regression described above — with one Kv per lift point there is no Δp/flow curve to regress. Details worth knowing:
+**Verification — imposed flow, measured Δp (changed 2026-09).** The standalone used to impose 1 bar and compare the simulated flow against the sheet's Kv (`calculate_KVs_direct()`). That comparison silently measured something else. Substituting a valve's own law `Q = Kv·√Δp` into `|Q_sim − Kv| / Kv` cancels the Kv completely:
 
-- **The reference Kv is the *last* row of `USER2`**, i.e. fully open. The first row is the shut valve (`Kv = 0`), which would make every hand valve unverifiable — the function returns `None` on `Kv == 0`.
-- **It addresses the simulated part as `f"{PDM}!{PDM}"`.** That is why `process_pressure_loss_conn()` renames the part to the PDM at the top; a part left named `Template` yields no flow dataset and the component silently reports `NOT VERIFIED`.
-- **Δp is checked, not assumed.** If the simulated Δp is more than 0.2 bar away from 1 bar the result is still returned but a `physically inconsistent` warning is logged — the number is then not a Kv. (The `dp` row on the supplier sheets — 2 bar in the Heco data — is *not* read by the toolbox; `MappingH` does not map it. The 1 bar comes from the GTM case setup.)
-- Every guard path returns `None`, which `create_excel()` renders as the grey **NOT VERIFIED** state rather than a `0.00 %` pass — see the "NOT VERIFIED" entry below.
+```
+error = |Kv·√Δp − Kv| / Kv = |1 − √Δp|
+```
+
+So the number reported nothing about the Kv — only how far the **valve's own** Δp landed from 1 bar. The standalone imposes its 1 bar across the whole assembly (two 50 mm pipes plus the valve), and the valve only gets the share its resistance commands, so the shortfall grows with the Kv relative to the line size. Inverting the errors from the 2026-09 run shows exactly that: 003.020.0263 at 4.7 % saw 0.909 bar, 2212 at 5.7 % saw 0.889 bar, while 2429 at 83.1 % saw **0.029 bar** and 2243 at 87.2 % saw **0.016 bar**. Three "good" components were simply the ones that happened to sit near 1 bar.
+
+It now runs the other way round, which removes the pipes from the question:
+
+| Step | What happens |
+|---|---|
+| Impose | `process_boundary_flow()` writes the valve's Kv into the standalone `Inlet`'s **`FLOW`** attribute, in `m^3/h` |
+| Measure | `calculate_dp_deviation()` reads `Average Pressure Drop Between Adjacent Volumes` from the valve's own result part |
+| Compare | `((Δp − 1 bar) / 1 bar) × 100`, **signed** — positive means the model is more restrictive than the sheet's Kv |
+
+Because the drop is read *across the valve*, whatever the pipes do no longer enters the number. The reference Kv is still the **last** row of `USER2` (fully open), which is the point the 1 bar definition refers to.
+
+**GT specifics, all verified against the live session rather than assumed:**
+
+- The `Inlet` part's GT template is **`BoundaryFlow`**, object name `Inlet`. Its attributes are `FLOW, DOWNST, INPRES, INDENS, MASS, VELO, MFLX, TEMP, COMP, INIT, ...`. **`FLOW` is "Volumetric Flow Rate" in `m^3/h`** and is the active radio (`is_radio_on` → `True`). **`COMP` is the fluid *Composition*** and holds `'Water'` — writing a Kv there would clobber the fluid, not set a flow.
+- `'m^3/h' in app.gtt.units` is `True`, so the write is `part.attribute_values['FLOW'].set_value([kv], UNITS['m^3/h'])`. `set_value()` always takes a **list**.
+- The result part is **not** `f"{PDM}!{PDM}"`. On a real GLX (`Ari/2412/01_Standalone/H_2412.glx`) the part is named plainly `2412`, and `get_all_parts('2412!2412')` matches nothing. `find_result_part()` therefore tries `PDM`, then `PDM!PDM`, then `*!PDM`, and logs which form hit — GT-POST's tree shape depends on how the standalone template wraps the GTC, so neither form can be assumed.
+- `get_all_parts()` supports wildcards and returns an `EntityList` that is itself a selector, so `get_all_parts(...).get_all_plots(...).get_dataset()` chains. `dataset.data.Y` holds the values and `dataset.y_unit.unit_name` the unit — routed through `convert_pressure_to_bar()` so mbar or Pa cannot read as a 1000× deviation.
+- Every guard returns `None`, which `create_excel()` renders as the grey **NOT VERIFIED** state rather than a `0.00 %` pass.
+
+**Signed results changed the colouring.** This is the first comparison that can return a negative, and `create_excel()` compared `relative_error > 5` bare — so −22 % fell through to the "≤ 2 %" bucket and rendered as a clean pass. Both of its near-duplicate branches now colour on `abs(relative_error)`. Nothing else moves: every other comparison already returns a magnitude.
+
+**`FT_KV` filters keep `calculate_KVs_direct()`.** They share the hand valve's Cd/XYTable write, but their standalone still imposes pressure rather than flow, so the flow-at-1-bar comparison is still the right one for them — and still carries the assumption the hand valves were caught by, that the component really does see 1 bar. Converting them needs `FT_KV_StandAlone.gtm` changed to a `BoundaryFlow` inlet first.
 
 **Known issue, not yet fixed (flagged 2026-09, affects every component type): `process_pipe_outlet()` reads the wrong document during the GTC pass.** `process_pipe_inlet()` looks its part up in `doc_gtc` (falling back to `doc_gtm`), but `process_pipe_outlet()` reads `doc_gtm` *only*. Both are dispatched from `creating_gtc_model()`'s loop over the **GTC** parts, where `doc_gtm` is still `None` on the first component of a run and points at the *previous* component's standalone model after that — so the GTC's own `Outlet_Pipe` is not the part being written. The resulting `AttributeError` is swallowed by the `make_safe_process()` wrapper, so it surfaces only as one `ERROR in process_pipe_outlet` line in the log. `process_gtm_model()` dispatches the same two functions over the GTM parts afterwards, where `Outlet_Pipe` *is* found correctly, so the standalone model does get its outlet diameter; what the GTC keeps is the template default. Every template carries `Inlet_Pipe` and `Outlet_Pipe` (`PV`, `SV`, `CV`, `H`, …), so this is not `H`-specific — it is called out here because for a hand valve those two parts are the only geometry there is. The mirror-image case (`process_pipe_inlet()` finding a *closed* `doc_gtc` during the GTM pass) has not been verified against a live GT-SUITE session and may behave differently; both directions should be checked before this is changed.
 
@@ -952,7 +975,7 @@ One subtlety worth preserving if this is ever refactored: `close()` reads its at
 .venv\Scripts\python.exe -m pytest
 ```
 
-A hermetic pytest suite lives in `tests/` (added 2026-08, 475 tests) — no GT-SUITE, no SolidWorks, no license seat. GT-SUITE documents/parts, its object library and the `gtisoft` gateway are replaced by fakes in `tests/conftest.py`; workbooks are generated on the fly. It covers the valve equation matrix (all eight realization × NO/NC combinations), `NAMXYT` selection, the switch travel-rate conversion including the Limiter/Filter branch, DN/G port-size parsing, the hand-valve Cd/XYTable path and its direct-Kv comparison, the ball-valve angle sheet and its Cd-table label handling, the filter's two data shapes and the template/comparison routing between them, which workbook sheets count as component data, the three build modes, unit-independence of the Δp/flow fit in both columns, GT session teardown on success/failure/cancellation, the `OperationCancelled` contract, and the Excel cache (equivalence, invalidation, `header`/`engine` keying, mutation isolation).
+A hermetic pytest suite lives in `tests/` (added 2026-08, 608 tests) — no GT-SUITE, no SolidWorks, no license seat. GT-SUITE documents/parts, its object library and the `gtisoft` gateway are replaced by fakes in `tests/conftest.py`; workbooks are generated on the fly. It covers the valve equation matrix (all eight realization × NO/NC combinations), `NAMXYT` selection, the switch travel-rate conversion including the Limiter/Filter branch, DN/G port-size parsing, the hand-valve Cd/XYTable path and its imposed-flow Δp check, the ball-valve angle sheet and its Cd-table label handling, the filter's two data shapes and the template/comparison routing between them, which workbook sheets count as component data, the three build modes, unit-independence of the Δp/flow fit in both columns, GT session teardown on success/failure/cancellation, the `OperationCancelled` contract, and the Excel cache (equivalence, invalidation, `header`/`engine` keying, mutation isolation).
 
 **A green run does not prove a generated `.gtc`/`.gtm` is valid in GT-SUITE** — attribute names and units are asserted as the strings we pass to the API, not as things GT-SUITE accepted. See `tests/README.md` for scope, what's deliberately not covered, and the mutation-checking convention (reintroduce the bug, confirm the test fails, revert — this is how the `NormallyOpenClose` misdiagnosis was caught).
 
@@ -1071,6 +1094,85 @@ as a regression guard, and `is_size_designation()`. Five mutations were checked
 suite.
 
 
+**Component Creation — port sizes given as OD tube sizes**
+
+The threaded half of the port-size definition names the **tube's outer
+diameter**, not a nominal size: `OD6` is "Tube 6 x 1.5, EN 10216-5 /
+EN ISO 1127 D4-T4". `convert_dn_to_mm()` understood only `DN` and `G`, so
+these cells returned `None` with a warning and the pipe diameter was never
+set. `OD_TO_MM` adds them, resolving each to the **bore**:
+
+| OD size | Tube | Bore (mm) |
+|---|---|---|
+| `OD6` | 6 x 1.5 | 3.0 |
+| `OD8` | 8 x 1.5 | 5.0 |
+| `OD10` | 10 x 2 | 6.0 |
+| `OD12` | 12 x 2 | 8.0 |
+| `OD15` | 15 x 2 | 11.0 |
+| `OD18` | 18 x 2 | 14.0 |
+| `OD22` | 22 x 2 | 18.0 |
+| `OD28` | 28 x 2.5 | 23.0 |
+| ~~`OD32`~~ | 32 x 2 | 28.0 |
+| ~~`OD42`~~ | 42 x 2 | 38.0 |
+
+Resolving to the bore rather than the designation's own number is the whole
+point: `OD6` as 6.0 mm would overstate the flow area **4x**. The bores are
+transcribed from the definition, not computed — the wall thickness does not
+follow from the nominal size (1.5 mm up to `OD8`, 2 mm to `OD22`, 2.5 mm at
+`OD28`).
+
+The definition's flanged half was checked against `DN_TO_MM` and agrees on
+every size it names (`DN20`…`DN300`, each the same `OD - 2 x wall` rule —
+`DN20` = 26.9 x 2.30 = 22.3 mm). `DN2`/`DN6`/`DN10`/`DN15`/`DN175` are **not**
+in the definition; they stay because supplier sheets use them and because
+`G 1/8"`/`G 3/8"`/`G 1/2"` map onto them.
+
+| Change | Where | Effect |
+|---|---|---|
+| OD sizes accepted | `OD_TO_MM`, the `OD` branch of `_designation_to_mm()`, an `OD` alternative in `_DESIGNATION_RE` | `OD6`, `OD 12`, `OD-22`, `OD12.0`, `OD12,0`, lower case, and two-value cells on the existing "resolve only when they agree" rule |
+| **No** numeric fallback for an unlisted OD | `_designation_to_mm()` | `DN8` falls back to reading the nominal as mm; `OD35` must not — that fallback would pass an outer diameter off as a bore, the one mistake this table exists to prevent. Unlisted sizes return `None` and warn `No bore listed for tube size`. |
+| Withdrawn sizes still resolve, loudly | `OD_WITHDRAWN` | `OD32`/`OD42` are struck from the definition. They resolve to their bore and print `struck from the port-size definition`: a withdrawn size in a sheet is a data problem, and `None` would leave the model with no diameter at all. Flip them to a hard reject by moving them out of `OD_TO_MM`. |
+| Word boundary on the OD pattern | `_DESIGNATION_RE` | `\bOD` — without it, `re.IGNORECASE` + `findall` reads the `od 12` inside `"Rod 12"` as `OD12` → 8.0 mm. `DN`/`G` are left unbounded, exactly as before. |
+| Unit handling covers OD | `is_size_designation()` | An OD cell carries no unit either, so it must be tagged `No Unit` rather than have a unit read next to it. |
+
+**Sheets this changes.** `04_Valves/4_CheckValve/Hylok/CV_Hylok.xlsx` is the
+only workbook using the spelling today, in the `Nennweite` row that
+`PipeInletDia`/`PipeOutletDia` fall back to: sheets `2248` and `2093` hold
+`OD6` (now 3.0 mm), `2247` and `2249` hold `OD12` (now 8.0 mm). Previously
+both got no diameter at all.
+
+⚠ **Open — the `Reference Diameter` row on these sheets holds the tube OD.**
+`VREFDIA` is the Cd reference diameter (`A_eff = Cd · π/4 · VREFDIA²`), i.e. the
+valve seat, so it is *expected* to sit **below** the port bore — an audit of all
+259 sheets carrying both rows found 229 like that, which is normal. What is not
+normal is a reference diameter **wider** than the bore, and all four `CV_Hylok`
+OD sheets are exactly that, because the row repeats the tube's outer diameter:
+
+| Sheet | `Nennweite` | Bore | `Reference Diameter` | Its own flow-area row implies |
+|---|---|---|---|---|
+| `2248` | `OD6` | 3.0 mm | 6 mm | 6.00 mm |
+| `2093` | `OD6` | 3.0 mm | 10 mm | 10.00 mm |
+| `2247`, `2249` | `OD12` | 8.0 mm | 12 mm | 12.00 mm |
+
+Each sheet is internally consistent with its own reference diameter — the
+`Strömungsquerschnitt` row is π/4·ref² — so the OD designation and everything
+derived from it disagree as a block. `2093` additionally contradicts *itself*:
+`OD6` against a 10 mm reference diameter, where `OD10` would give a 6.0 mm bore
+and a 10 mm tube OD. It reads as an `OD10` valve labelled `OD6`. The code now
+follows the definition; which of the two rows is wrong is a supplier-data
+decision. See the database-wide list in **Open items**.
+
+Covered by `tests/test_diameter_parsing.py` (194 tests): the definition
+transcribed as `designation, tube OD, wall, bore` and each row checked twice
+(that `bore = OD - 2 x wall`, and that the parser returns that bore), that an
+OD never resolves to its own outer diameter, `OD12` vs a bare `DN12` staying
+distinct, the missing numeric fallback, both withdrawn sizes warning while
+current ones stay silent, the `"Rod 12"` false positive, and the OD spellings
+in `CV_Hylok`. Five mutations were checked (OD falling back to the nominal,
+the word boundary dropped, withdrawn sizes silent, a bore mistyped as its OD,
+the OD alternative removed) — each fails the suite.
+
+
 **Component Creation — ball-valve sheets label the Cd table by angle**
 
 A PV/SV realized as a ball valve replaces `Max. valve lift` with
@@ -1122,6 +1224,46 @@ order and the skip reasons, and four tests that the tab's modes, labels and
 default agree with the core's. Ten mutations checked, all ten fail the suite —
 including the two that delete a filter from the loop, which the pre-extraction
 suite could not see.
+
+**Component Creation — hand valves verified by imposed flow**
+
+The hand-valve check compared the simulated flow at 1 bar against the sheet's
+Kv. Substituting a valve's own law `Q = Kv*sqrt(dp)` into that comparison
+cancels the Kv entirely and leaves `|1 - sqrt(dp)|` — so the number measured
+only how far the valve's own pressure drop landed from 1 bar, not whether the
+Kv was right. The standalone imposes 1 bar across the whole assembly and the
+valve gets only the share its resistance commands, so the error grew with Kv
+relative to line size: inverting the 2026-09 run gives 0.909 bar behind the
+"good" 4.7 % and 0.016 bar behind the "bad" 87.2 %.
+
+The standalone template now has a `BoundaryFlow` inlet, so it runs the other
+way round: impose the Kv as a flow, measure the drop it produces across the
+valve, and that must be 1 bar.
+
+| Change | Where | Effect |
+|---|---|---|
+| Impose the Kv | `process_boundary_flow()` (new), dispatched on object name `Inlet` | Writes the fully-open Kv to the inlet's `FLOW` attribute in `m^3/h`. `COMP` is the fluid Composition, not a flow rate. |
+| Kv reaches the GTM stage | `ctx.ploss_data` in `process_gtm_model()` | Same pattern as the existing `ctx.gtc_file`; falls back to re-reading the sheet. |
+| New comparison | `calculate_dp_deviation()` (new), `prefix_comparison["H"]` | `((dp - 1 bar) / 1 bar) * 100`, signed. Reads `Average Pressure Drop Between Adjacent Volumes` across the valve part, so the pipes no longer enter the number. |
+| Result-part lookup | `find_result_part()` (new) | Tries `PDM`, `PDM!PDM`, `*!PDM`. On a real GLX the part is flat `2412` and `2412!2412` matches nothing — the form every other comparison assumes. |
+| Signed errors coloured by magnitude | `create_excel()` | First comparison that can return a negative; a bare `> 5` rendered -22 % as a clean pass. |
+
+Every GT detail was read from the live session before it was written: the
+`Inlet` part's template is `BoundaryFlow`, `FLOW` is "Volumetric Flow Rate" in
+`m^3/h` and is the active radio, `COMP` holds `'Water'`, `'m^3/h'` is a valid
+unit name, and the GLX part naming and plot name came off
+`Ari/2412/01_Standalone/H_2412.glx` — whose 1.0729 bar is the +7.29 % case
+pinned in the tests.
+
+`FT_KV` filters keep `calculate_KVs_direct()`: they share the Cd/XYTable write
+but their standalone still imposes pressure. Converting them needs
+`FT_KV_StandAlone.gtm` changed to a `BoundaryFlow` inlet first.
+
+Covered by `tests/test_hand_valve_dp.py` (37 tests): the `FLOW` write with its
+unit and list form, `COMP` left alone, the fully-open Kv, the ploss_data ->
+sheet fallback, the `short_name` guard, the part-name fallback chain and its
+order, the signed deviation including negatives and unit conversion, every
+NOT VERIFIED path, and that the colouring uses magnitude.
 
 **Component Creation — supplier units in the pressure-loss fit**
 
@@ -1318,6 +1460,8 @@ Documented inline: GT-ISE/GT-POST session lifecycle (Component Creation, Write R
 
 | Item | Where | Note |
 |---|---|---|
+| `Reference Diameter` wider than the port bore (13 sheets) | supplier workbooks | `VREFDIA` is the Cd seat reference, so `ref < bore` is normal (229 of 259 sheets). These 13 have `ref > bore`, which no valve geometry explains: `SV_Gemue` `2297` (`DN10` vs 45 mm), `CV_WITT` `007.001.0122` (`DN32` vs 65 mm), `CV_Hylok` `2093`/`2247`/`2248`/`2249` (OD row repeats the tube OD), `PV_Nogren` `007.001.0156` (`DN16` vs 22 mm), `H_Nieruf` `003.020.0182` in both `H_Nieruf.xlsx` and `HS-Nieruf.xlsx` (10 vs 12 mm), `PCV_SG` `003.020.0197`/`0199`/`0202` (`DN10` vs 14 mm — the DIN bore is 13.6), and `SV_Buerkert` `007.001.0049`, which is the truncation bug below rather than a data error. Every one is internally consistent with its own reference diameter, so the port-size row is the likelier culprit. A separate case: `BV_SchubertUndSalzer` `[TestRigExhFlap]` has `ref = 125 mm` but its own `Strömungsquerschnitt` of 710 mm² implies 30.07 mm — the only sheet that contradicts its own area row. |
+| A fractional `DN` truncates to a table key | `_designation_to_mm()` | `key = "DN" + str(int(float(digits)))` drops the fraction, so `DN2.4` becomes `DN2` → **2.0 mm** instead of 2.4, and `DN6.5` becomes `DN6` → **6.0 mm**. It only bites when the truncated integer is itself a table key: `DN0.8` and `DN1.5` land on no entry and fall through to the correct numeric fallback. Live in two sheets — `SV_Buerkert` `007.001.0049` (`DN2.4`, whose own `Reference Diameter` of 2.4 mm and 4.52 mm² flow area both say 2.4 is right) and the Bosch jet ejector `HGI-007-000-0009_v05` (`DN6.5 mm`). Fix: reject a non-integral nominal from the table lookup and let it fall through to the numeric reading. |
 | `RV` **and** `WD` post-processing crash | `prefix_comparison` / `process_glx_file()` | Neither has an entry, so the `else` branch never assigns `relative_error` → `UnboundLocalError` on **every** such component, swallowed by `extracting_data()`. The component then appears in *neither* the QA sheet nor the GUI popup (`save_result()` sits after the crash point). `3WV`/`TV` escape only because they have no template, so generation bails before extraction — add a template and they crash too. Needs a decision on comparison reference data (`RV` has an obvious candidate: the never-written `calculate_ActPress_MassFlow` in the commented-out dict line), or a clean "no comparison defined" row. |
 | `process_pipe_outlet()` reads `doc_gtm` in the GTC pass | `process_pipe_outlet()` / `creating_gtc_model()` | The GTC's own `Outlet_Pipe` is never the part written (`doc_gtm` is `None` on the first component, the previous component's model after that); the error is swallowed by `make_safe_process()`. The GTM pass writes it correctly, so only the GTC keeps the template default. Affects every template. |
 | `PipeDia` → `D1` row in `MappingH` is dead | `MappingH` sheet | Nothing requests `"PipeDia"`; the pipe parts ask for `PipeInletDia`/`PipeOutletDia` and fall back to `"Nennweite"`. Harmless, but misleading when reading the sheet. |

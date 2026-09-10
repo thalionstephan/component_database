@@ -81,6 +81,36 @@ DN_TO_MM = {
 # inventing a DIN 2448 inner diameter here would silently change those cells.
 
 # ----------------------------------------------------------------------
+# OD tube sizes (EN 10216-5 / EN ISO 1127 D4-T4) support
+# ----------------------------------------------------------------------
+# The threaded connections of the port-size definition are named by the tube's
+# OUTER diameter ("OD6" = tube 6 x 1.5), but a flow model needs the bore. Each
+# entry is therefore OD - 2 x wall, taken from the definition rather than
+# computed: the wall thickness does not follow from the nominal size (1.5 mm up
+# to OD8, 2 mm to OD22, 2.5 mm at OD28), so it cannot be derived.
+#
+# Unlike DN there is no numeric fallback for an unlisted OD - reading "OD35" as
+# 35 mm would hand the model an outer diameter as a bore, which is the one
+# mistake this table exists to prevent.
+OD_TO_MM = {
+    "OD6":   3.0,    # tube  6 x 1.5
+    "OD8":   5.0,    # tube  8 x 1.5
+    "OD10":  6.0,    # tube 10 x 2
+    "OD12":  8.0,    # tube 12 x 2
+    "OD15": 11.0,    # tube 15 x 2
+    "OD18": 14.0,    # tube 18 x 2
+    "OD22": 18.0,    # tube 22 x 2
+    "OD28": 23.0,    # tube 28 x 2.5
+    "OD32": 28.0,    # tube 32 x 2    - withdrawn, see OD_WITHDRAWN
+    "OD42": 38.0,    # tube 42 x 2    - withdrawn, see OD_WITHDRAWN
+}
+
+# Struck from the port-size definition. They stay resolvable on purpose: a
+# withdrawn size in a supplier sheet is a data problem, and returning None
+# would hand the model no diameter at all. Resolving one warns instead.
+OD_WITHDRAWN = frozenset({"OD32", "OD42"})
+
+# ----------------------------------------------------------------------
 # G-thread (Whitworth pipe thread, ISO 228) support
 # ----------------------------------------------------------------------
 # Supplier sheets increasingly give the port size as a G thread instead of a
@@ -117,6 +147,7 @@ _VULGAR_FRACTIONS = {
 # fraction bar and a value separator, so splitting on it cannot work.
 _DESIGNATION_RE = re.compile(
     r"DN[\s-]*\d+(?:\.\d+)?"                      # DN15, DN 20, DN-15, DN20.0
+    r"|\bOD[\s-]*\d+(?:\.\d+)?"                   # OD6, OD 12, OD-22, OD12.0
     r"|G[\s-]*\d+(?:\s*[-\s]\s*\d+\s*/\s*\d+"      # G1 1/2, G1-1/2
     r"|\s*/\s*\d+)?",                             # G1/2, G3/8
     re.IGNORECASE,
@@ -180,7 +211,7 @@ def _g_thread_inches(size_text):
 
 
 def _designation_to_mm(token):
-    """Resolve a single DN or G designation to millimetres, or None."""
+    """Resolve a single DN, OD or G designation to millimetres, or None."""
     text = token.strip().upper()
 
     # ---- DN size -----------------------------------------------------
@@ -200,6 +231,25 @@ def _designation_to_mm(token):
             return float(digits)
         except ValueError:
             return None
+
+    # ---- OD tube size ------------------------------------------------
+    if text.startswith("OD"):
+        digits = text[2:].strip(" -")
+
+        try:
+            key = "OD" + str(int(float(digits)))
+        except ValueError:
+            return None
+
+        if key not in OD_TO_MM:
+            print(f"[WARNING] No bore listed for tube size {token.strip()!r}")
+            return None
+
+        if key in OD_WITHDRAWN:
+            print(f"[WARNING] {key} is struck from the port-size definition; "
+                  f"resolving it to its bore {OD_TO_MM[key]} mm anyway")
+
+        return OD_TO_MM[key]
 
     # ---- G thread ----------------------------------------------------
     if text.startswith("G"):
@@ -221,7 +271,8 @@ def _designation_to_mm(token):
 
 def is_size_designation(value):
     """
-    True when a raw cell names a port size (DN15, G 1/2) rather than a number.
+    True when a raw cell names a port size (DN15, OD6, G 1/2) rather than a
+    number.
 
     Such a cell carries no unit of its own, which is why the unit handling in
     call_variable_mapping() has to recognise it.
@@ -241,10 +292,16 @@ def convert_dn_to_mm(value):
     """
     Resolve a port-size cell to a diameter in millimetres.
 
-    Accepts DN sizes ("DN15", "DN 20", "DN-15", "DN20.0") and, since suppliers
-    started quoting threads, G sizes ("G1/2", "G 3/4", "G 1 1/2", "G2"). A G
-    size is mapped to its DN equivalent per ISO 228 and then resolved through
-    DN_TO_MM, so the two spellings of one port always give the same diameter.
+    Accepts the three forms of the port-size definition:
+
+      * DN sizes  - "DN15", "DN 20", "DN-15", "DN20.0" -> DIN 2448 bore.
+      * OD sizes  - "OD6", "OD 12", "OD-22" -> the tube bore from OD_TO_MM,
+        NOT the outer diameter the designation names.
+      * G threads - "G1/2", "G 3/4", "G 1 1/2", "G2" -> mapped to the DN
+        equivalent per ISO 228 and then resolved through DN_TO_MM, so the two
+        spellings of one port always give the same diameter.
+
+    A bare number is already a diameter in millimetres and passes through.
 
     A cell holding two designations resolves only when both mean the same size
     ("G 3/4 G3/4"). Genuinely different pairs ("G3/8 G1/2", "DN20/DN25") stay
@@ -1594,6 +1651,81 @@ def process_switch(part_name, object_name, sheet_name, ctx):
 
     part.attribute_values.copy_values(attributes, units)
     
+# The standalone's inlet is a BoundaryFlow whose FLOW attribute ("Volumetric
+# Flow Rate", m^3/h) imposes the valve's own Kv. Verified against the live
+# template: object name "Inlet", GT template "BoundaryFlow", FLOW's radio is
+# the active one. COMP is the fluid Composition ("Water") - not a flow rate.
+INLET_FLOW_ATTRIBUTE = "FLOW"
+INLET_FLOW_UNIT = "m^3/h"
+
+
+def resolve_hand_valve_kv(ctx):
+    """
+    The Kv to impose on the standalone's inlet, in m³/h.
+
+    The LAST entry of the lift/Kv table — the fully open valve — which is the
+    same value `calculate_dp_deviation()` expects the model to reproduce as a
+    1 bar drop. Prefers the table the GTC stage already wrote (`ctx.ploss_data`)
+    and falls back to re-reading the sheet.
+    """
+    values = None
+    ploss = getattr(ctx, "ploss_data", None)
+
+    if ploss:
+        values = ploss.get("USER2")
+
+    if not values:
+        attributes, _ = call_variable_mapping(ctx, ["ValveFlowRate"])
+        values = attributes.get("USER2") if attributes else None
+
+    if not values:
+        print("[ERROR] No Kv table - cannot impose the inlet flow")
+        return None
+
+    try:
+        kv = float(values[-1])
+    except (TypeError, ValueError):
+        print(f"[ERROR] Unusable Kv {values[-1]!r}")
+        return None
+
+    if kv <= 0:
+        print(f"[ERROR] Kv must be positive, got {kv}")
+        return None
+
+    return kv
+
+
+def process_boundary_flow(part_name, object_name, sheet_name, ctx):
+    """
+    Impose the valve's Kv as the standalone's inlet volumetric flow rate.
+
+    A hand valve is verified the other way round from every other component:
+    instead of imposing 1 bar and measuring the flow, the flow is fixed at the
+    Kv and the pressure drop it produces is measured — which must be 1 bar by
+    the definition of Kv. That removes the pipes from the comparison, since
+    the drop is read across the valve part itself.
+    """
+    if ctx.short_name != "H":
+        return
+
+    part = doc_gtm.parts.get_part(part_name)
+
+    if part is None:
+        print(f"[ERROR] BoundaryFlow part not found: {part_name}")
+        return
+
+    kv = resolve_hand_valve_kv(ctx)
+
+    if kv is None:
+        return
+
+    part.attribute_values[INLET_FLOW_ATTRIBUTE].set_value(
+        [kv], UNITS[INLET_FLOW_UNIT])
+
+    print(f"[DEBUG] Imposed {kv} {INLET_FLOW_UNIT} on {part_name}"
+          f" ({INLET_FLOW_ATTRIBUTE})")
+
+
 def process_sub_assembly_external(part_name, object_name, sheet_name, ctx):
 
     part = doc_gtm.parts.get_part(part_name)
@@ -1807,6 +1939,7 @@ process_functions = { # "Prefix/Object_name": functions
     "SubAssemblyExternal": process_sub_assembly_external,
     "MathEquation" : process_math_equation,
     "SignalGenerator": process_signal_generator,
+    "Inlet": process_boundary_flow,
     "BallValve": process_ball_valve,
     "PercentagetoValveAngle": process_percentage_to_valveangle,
     "Inlet_Pipe": process_pipe_inlet,
@@ -2132,6 +2265,10 @@ def process_gtm_model(gtc_file, sheet_name, path_01, ExcelFile,
         short_name=short_name,
         units=UNITS)
     ctx.gtc_file = gtc_file
+    # The GTM part loop passes only (part_name, object_name, sheet_name, ctx),
+    # so the Kv table the GTC stage produced rides along on the context - same
+    # pattern as gtc_file above.
+    ctx.ploss_data = ploss_data
 
     # ========================
     # PROCESS PARTS
@@ -2274,6 +2411,82 @@ def running_simulation(FilePath, path_01, short_name):
 ################################################################################################################################################################
 #%%   Functions for ExtractData and Comparing Simulation Results
 ################################################################################################################################################################
+PLOT_DP_ADJACENT = "Average Pressure Drop Between Adjacent Volumes"
+
+# Kv is defined at a 1 bar drop, so a model fed its own Kv must produce exactly
+# that.
+TARGET_DP_BAR = 1.0
+
+
+def find_result_part(case_rlts, PDM):
+    """
+    The result entity for a component's own part, whatever the standalone
+    happened to call it.
+
+    GT-POST presents the part either flat under the PDM or prefixed by the
+    sub-assembly it sits in, depending on how the standalone template wraps
+    the GTC. Verified against a real GLX: the current H template yields a flat
+    `2412`, while `2412!2412` matches nothing — so both forms are tried, and
+    the one that hit is logged.
+    """
+    for candidate in (PDM, f"{PDM}!{PDM}", f"*!{PDM}"):
+        parts = case_rlts.get_all_parts(candidate)
+
+        if len(parts):
+            print(f"[DEBUG] results part matched as {candidate!r}")
+            return parts
+
+    print(f"[ERROR] No result part for {PDM}")
+    return None
+
+
+def calculate_dp_deviation(case_rlts, PDM, ExcelFile,
+                           variable_mapping_path=None,
+                           short_name=None,
+                           ploss_data=None):
+    """
+    How far the valve's own pressure drop lands from 1 bar, in per cent.
+
+    The hand-valve standalone imposes the Kv as the inlet volumetric flow
+    (see process_boundary_flow), so the drop across the valve must come out at
+    1 bar — that is what Kv means. The result is SIGNED: positive means the
+    model is more restrictive than the sheet's Kv, negative less.
+
+    This replaced comparing the simulated flow against the Kv, which silently
+    measured something else: with Q = Kv·√Δp, that error reduces to
+    |1 − √Δp| — the valve's share of the imposed drop, which the inlet and
+    outlet pipes take most of when the Kv is large relative to the line size.
+    """
+    parts = find_result_part(case_rlts, PDM)
+
+    if parts is None:
+        return None
+
+    dataset = parts.get_all_plots(PLOT_DP_ADJACENT).get_dataset()
+
+    if dataset is None:
+        print(f"[ERROR] '{PLOT_DP_ADJACENT}' not found for {PDM}")
+        return None
+
+    values = dataset.data.Y
+
+    if values is None or len(values) == 0:
+        print(f"[ERROR] Empty pressure-drop dataset for {PDM}")
+        return None
+
+    dp_bar = convert_pressure_to_bar(values[0], dataset.y_unit.unit_name)
+
+    if dp_bar is None:
+        return None
+
+    deviation = (dp_bar - TARGET_DP_BAR) / TARGET_DP_BAR * 100
+
+    print(f"[SIM] Δp = {dp_bar} bar (target {TARGET_DP_BAR})")
+    print(f"[RESULT] DEVIATION = {deviation:.2f}%")
+
+    return deviation
+
+
 def calculate_KVs_direct(case_rlts, PDM, ExcelFile,
                          variable_mapping_path=None,
                          short_name=None,
@@ -2720,7 +2933,7 @@ prefix_comparison = {
     "F": calculate_KVs_from_pressure_loss,
     "FT": calculate_KVs_from_pressure_loss,
     "CV": calculate_KVs_from_pressure_loss,
-    "H": calculate_KVs_direct
+    "H": calculate_dp_deviation
 #    "RV": calculate_ActPress_MassFlow,
     
     }
@@ -2844,9 +3057,14 @@ def create_excel(sheet, PDM, book, relative_error = None, is_warning=False):
                     _fill_cells(sheet, row, _FILL_NOT_VERIFIED)
                 else:
                     sheet.cell(row=row, column=3, value=relative_error)
-                    if relative_error > 5: # entire row red
+                    # Colour by MAGNITUDE: calculate_dp_deviation() returns a
+                    # SIGNED deviation from 1 bar (2026-09), and a bare
+                    # `> 5` painted -22 % as a clean pass. Every other
+                    # comparison returns an absolute value, so this changes
+                    # nothing for them.
+                    if abs(relative_error) > 5: # entire row red
                         _fill_cells(sheet, row, _FILL_FAIL)
-                    elif 2 < relative_error <= 5: # entire row orange
+                    elif 2 < abs(relative_error) <= 5: # entire row orange
                         _fill_cells(sheet, row, _FILL_MARGINAL)
                     else: # <= 2 % -> white result cell
                         _fill_cells(sheet, row, _FILL_PASS, (3,))
@@ -2868,9 +3086,9 @@ def create_excel(sheet, PDM, book, relative_error = None, is_warning=False):
         else:
             new_row.append(relative_error)
             sheet.append(new_row)
-            if relative_error > 5:
+            if abs(relative_error) > 5:
                 _fill_cells(sheet, new_row_index, _FILL_FAIL)
-            elif 2 < relative_error <= 5:
+            elif 2 < abs(relative_error) <= 5:
                 _fill_cells(sheet, new_row_index, _FILL_MARGINAL)
             else:
                 _fill_cells(sheet, new_row_index, _FILL_PASS, (3,))
