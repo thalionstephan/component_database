@@ -495,9 +495,12 @@ class TestXYTableWrite:
 
 class TestKvsDirectComparison:
     """
-    NOTE (2026-09): no longer the hand-valve check - see
-    test_hand_valve_dp.py. Still live for `FT_KV` filters, whose standalone
-    imposes pressure rather than flow, so it is still covered here.
+    NOTE (2026-09): nothing routes here any more. Hand valves moved to the
+    imposed-flow check (test_hand_valve_dp.py) on the 9th, and `FT_KV` filters
+    followed on the 10th once their standalone also gained a BoundaryFlow
+    inlet. The function is kept, and kept covered, because a standalone that
+    goes back to imposing pressure would need it again - it is the correct
+    comparison for that case, provided the component really sees 1 bar.
 
     Kv is by definition the volumetric flow at 1 bar, so the simulated flow IS
     the simulated Kv and no curve fit is needed - the whole comparison is

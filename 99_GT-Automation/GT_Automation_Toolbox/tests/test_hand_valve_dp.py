@@ -29,8 +29,11 @@ before it was written:
     `find_result_part()`. Its `Average Pressure Drop Between Adjacent Volumes`
     reads `[1.0728724] bar`, which is the +7.29 % case pinned below.
 
-`calculate_KVs_direct()` is NOT dead: `FT_KV` filters still use it, because
-their standalone still imposes pressure. It is covered in test_hand_valve.py.
+`FT_KV` filters were converted the same way on 2026-09-10, once their
+standalone gained a `BoundaryFlow` inlet too — `uses_cd_table()` is the shared
+predicate for "this component is Kv-driven". Nothing routes to
+`calculate_KVs_direct()` any more; it is kept, and kept covered in
+test_hand_valve.py, in case a standalone goes back to imposing pressure.
 """
 from types import SimpleNamespace
 
@@ -187,15 +190,37 @@ class TestImposedInletFlow:
         ctx = make_h_ctx()
         assert impose(ccc, ctx).attribute_values.written["FLOW"][0] == [pytest.approx(KVS)]
 
-    @pytest.mark.parametrize("short_name", ["FT", "CV", "PV", "SV"])
+    @pytest.mark.parametrize("short_name", ["CV", "PV", "SV"])
     def test_other_components_are_untouched(self, ccc, make_h_ctx, short_name):
         """
-        Dispatch keys on the object name `Inlet`, which only the hand-valve
-        template uses today — the guard keeps that safe if another template
-        ever names an object the same.
+        Dispatch keys on the object name `Inlet`, which only the two
+        BoundaryFlow standalones use — the guard keeps that safe if another
+        template ever names an object the same.
         """
         ctx = make_h_ctx(short_name=short_name)
         ctx.ploss_data = {"USER2": [0.0, KVS]}
+        assert impose(ccc, ctx).attribute_values.written == {}
+
+    def test_kv_filters_get_the_same_treatment(self, ccc, make_h_ctx):
+        """
+        `FT_KV_StandAlone.gtm` gained a `BoundaryFlow` inlet too (2026-09), so
+        a filter with a lift/Kv sheet has its Kv imposed exactly as a hand
+        valve does. `uses_cd_table()` is the shared predicate.
+        """
+        ctx = make_h_ctx(short_name="FT")
+        ctx.ploss_data = {"USER2": [0.0, KVS]}
+        value, unit = impose(ccc, ctx).attribute_values.written["FLOW"]
+
+        assert value == [pytest.approx(KVS)]
+        assert unit == UNITS["m^3/h"]
+
+    def test_a_classic_filter_is_left_alone(self, ccc, make_h_ctx):
+        """
+        A Δp/flow filter keeps its `BoundaryPressure` inlet, whose object is
+        not named `Inlet` — but the guard must hold regardless, since there is
+        no Kv to impose.
+        """
+        ctx = make_h_ctx(short_name="FT", kv_header="Kvs")   # no lift/Kv table
         assert impose(ccc, ctx).attribute_values.written == {}
 
     @pytest.mark.parametrize("user2", [None, [], [0.0, 0.0], [0.0, "n/a"]])
@@ -301,14 +326,17 @@ class TestDpDeviation:
     def test_hand_valves_are_routed_here(self, ccc):
         assert ccc.prefix_comparison["H"] is ccc.calculate_dp_deviation
 
-    def test_kv_filters_keep_the_flow_comparison(self, ccc):
+    def test_kv_filters_are_routed_here_too(self, ccc):
         """
-        `FT_KV` shares the hand valve's Cd/XYTable write but not its
-        verification: its standalone still imposes pressure, so converting it
-        needs FT_KV_StandAlone.gtm changed first.
+        `FT_KV` shares the hand valve's Cd/XYTable write AND, since its
+        standalone gained a BoundaryFlow inlet (2026-09), its verification.
         """
         chosen = ccc.resolve_comparison("FT", {"USER2": [0.0, 49.5]})
-        assert chosen is ccc.calculate_KVs_direct
+        assert chosen is ccc.calculate_dp_deviation
+
+    def test_a_classic_filter_is_still_fitted(self, ccc):
+        chosen = ccc.resolve_comparison("FT", {"FLOWF_VFR": [1.0], "DPRP": [10.0]})
+        assert chosen is ccc.calculate_KVs_from_pressure_loss
 
 
 # ======================================================================

@@ -1699,13 +1699,19 @@ def process_boundary_flow(part_name, object_name, sheet_name, ctx):
     """
     Impose the valve's Kv as the standalone's inlet volumetric flow rate.
 
-    A hand valve is verified the other way round from every other component:
+    Kv-driven components are verified the other way round from the rest:
     instead of imposing 1 bar and measuring the flow, the flow is fixed at the
     Kv and the pressure drop it produces is measured — which must be 1 bar by
     the definition of Kv. That removes the pipes from the comparison, since
-    the drop is read across the valve part itself.
+    the drop is read across the component's own part.
+
+    `uses_cd_table()` is exactly the right set: hand valves always, and the
+    filters whose sheet carries a lift/Kv table (`FT_KV`). Both standalones
+    now have a `BoundaryFlow` inlet — a classic `FT` keeps its
+    `BoundaryPressure` one, whose object is not named `Inlet`, so the
+    dispatcher never reaches this function for it.
     """
-    if ctx.short_name != "H":
+    if not uses_cd_table(ctx):
         return
 
     part = doc_gtm.parts.get_part(part_name)
@@ -2968,12 +2974,13 @@ def resolve_comparison(short_name, ploss_data=None):
 
     `prefix_comparison` keys on `short_name` alone, but a filter has two
     shapes: the Δp/flow sheet is fitted (`calculate_KVs_from_pressure_loss`),
-    while the lift/Kv sheet is compared straight against its Kv exactly as a
-    hand valve is. `USER2` in `ploss_data` is the signal — it is written only
-    by the Cd XYTable path, i.e. only for the FT_KV variant.
+    while the lift/Kv sheet is verified the hand-valve way — its Kv imposed as
+    the inlet flow, and the drop it produces measured against 1 bar
+    (`calculate_dp_deviation`). `USER2` in `ploss_data` is the signal: it is
+    written only by the Cd XYTable path, i.e. only for the FT_KV variant.
     """
     if short_name == "FT" and ploss_data and "USER2" in ploss_data:
-        return calculate_KVs_direct
+        return calculate_dp_deviation
 
     return prefix_comparison.get(short_name)
 

@@ -486,7 +486,9 @@ Because the drop is read *across the valve*, whatever the pipes do no longer ent
 
 **Signed results changed the colouring.** This is the first comparison that can return a negative, and `create_excel()` compared `relative_error > 5` bare — so −22 % fell through to the "≤ 2 %" bucket and rendered as a clean pass. Both of its near-duplicate branches now colour on `abs(relative_error)`. Nothing else moves: every other comparison already returns a magnitude.
 
-**`FT_KV` filters keep `calculate_KVs_direct()`.** They share the hand valve's Cd/XYTable write, but their standalone still imposes pressure rather than flow, so the flow-at-1-bar comparison is still the right one for them — and still carries the assumption the hand valves were caught by, that the component really does see 1 bar. Converting them needs `FT_KV_StandAlone.gtm` changed to a `BoundaryFlow` inlet first.
+**`FT_KV` filters were converted the same way (2026-09-10).** `FT_KV_StandAlone.gtm` gained a `BoundaryFlow` inlet — part `Inlet`, object `Inlet`, `FLOW` the active radio in `m^3/h`, exactly the hand-valve shape — so a filter with a lift/Kv sheet now has its Kv imposed and its drop measured too. The shared predicate is `uses_cd_table()`: true for `H` always and for an `FT` whose sheet carries the lift/Kv table, which is precisely the set of Kv-driven components. A classic `FT` keeps its `BoundaryPressure` inlet, whose object is not named `Inlet`, so the dispatcher never reaches `process_boundary_flow()` for it — and `resolve_comparison()` still sends it to the `Q = Kv·√Δp` fit, since it has no Kv to impose.
+
+**Nothing routes to `calculate_KVs_direct()` any more.** Both of its former users moved to `calculate_dp_deviation()`. It is kept, and kept covered by tests, because it is the correct comparison for a standalone that imposes pressure — with the caveat the hand valves demonstrated, that the reading only means anything if the component really sees 1 bar. Worth deleting if no template goes back to that scheme.
 
 **Known issue, not yet fixed (flagged 2026-09, affects every component type): `process_pipe_outlet()` reads the wrong document during the GTC pass.** `process_pipe_inlet()` looks its part up in `doc_gtc` (falling back to `doc_gtm`), but `process_pipe_outlet()` reads `doc_gtm` *only*. Both are dispatched from `creating_gtc_model()`'s loop over the **GTC** parts, where `doc_gtm` is still `None` on the first component of a run and points at the *previous* component's standalone model after that — so the GTC's own `Outlet_Pipe` is not the part being written. The resulting `AttributeError` is swallowed by the `make_safe_process()` wrapper, so it surfaces only as one `ERROR in process_pipe_outlet` line in the log. `process_gtm_model()` dispatches the same two functions over the GTM parts afterwards, where `Outlet_Pipe` *is* found correctly, so the standalone model does get its outlet diameter; what the GTC keeps is the template default. Every template carries `Inlet_Pipe` and `Outlet_Pipe` (`PV`, `SV`, `CV`, `H`, …), so this is not `H`-specific — it is called out here because for a hand valve those two parts are the only geometry there is. The mirror-image case (`process_pipe_inlet()` finding a *closed* `doc_gtc` during the GTM pass) has not been verified against a live GT-SUITE session and may behave differently; both directions should be checked before this is changed.
 
@@ -986,7 +988,7 @@ One subtlety worth preserving if this is ever refactored: `close()` reads its at
 .venv\Scripts\python.exe -m pytest
 ```
 
-A hermetic pytest suite lives in `tests/` (added 2026-08, 617 tests) — no GT-SUITE, no SolidWorks, no license seat. GT-SUITE documents/parts, its object library and the `gtisoft` gateway are replaced by fakes in `tests/conftest.py`; workbooks are generated on the fly. It covers the valve equation matrix (all eight realization × NO/NC combinations), `NAMXYT` selection, the switch travel-rate conversion including the Limiter/Filter branch, DN/G port-size parsing, the hand-valve Cd/XYTable path and its imposed-flow Δp check, the ball-valve angle sheet and its Cd-table label handling, the filter's two data shapes and the template/comparison routing between them, which workbook sheets count as component data, the three build modes, unit-independence of the Δp/flow fit in both columns, GT session teardown on success/failure/cancellation, the `OperationCancelled` contract, and the Excel cache (equivalence, invalidation, `header`/`engine` keying, mutation isolation).
+A hermetic pytest suite lives in `tests/` (added 2026-08, 620 tests) — no GT-SUITE, no SolidWorks, no license seat. GT-SUITE documents/parts, its object library and the `gtisoft` gateway are replaced by fakes in `tests/conftest.py`; workbooks are generated on the fly. It covers the valve equation matrix (all eight realization × NO/NC combinations), `NAMXYT` selection, the switch travel-rate conversion including the Limiter/Filter branch, DN/G port-size parsing, the hand-valve Cd/XYTable path and its imposed-flow Δp check, the ball-valve angle sheet and its Cd-table label handling, the filter's two data shapes and the template/comparison routing between them, which workbook sheets count as component data, the three build modes, unit-independence of the Δp/flow fit in both columns, GT session teardown on success/failure/cancellation, the `OperationCancelled` contract, and the Excel cache (equivalence, invalidation, `header`/`engine` keying, mutation isolation).
 
 **A green run does not prove a generated `.gtc`/`.gtm` is valid in GT-SUITE** — attribute names and units are asserted as the strings we pass to the API, not as things GT-SUITE accepted. See `tests/README.md` for scope, what's deliberately not covered, and the mutation-checking convention (reintroduce the bug, confirm the test fails, revert — this is how the `NormallyOpenClose` misdiagnosis was caught).
 
@@ -1235,6 +1237,25 @@ order and the skip reasons, and four tests that the tab's modes, labels and
 default agree with the core's. Ten mutations checked, all ten fail the suite —
 including the two that delete a filter from the loop, which the pre-extraction
 suite could not see.
+
+**Component Creation — KV filters verified by imposed flow too**
+
+`FT_KV_StandAlone.gtm` gained a `BoundaryFlow` inlet (same shape as the hand
+valve's: part `Inlet`, object `Inlet`, `FLOW` active in `m^3/h`), so filters
+with a lift/Kv sheet are now verified the same way hand valves are.
+
+| Change | Where | Effect |
+|---|---|---|
+| One predicate for "Kv-driven" | `process_boundary_flow()` guard | `if not uses_cd_table(ctx)` replaces `if ctx.short_name != "H"` - true for H always and for an FT with a lift/Kv sheet. |
+| Comparison follows | `resolve_comparison()` | FT + `USER2` -> `calculate_dp_deviation` instead of `calculate_KVs_direct`. |
+
+A classic `FT` is untouched twice over: its `BoundaryPressure` inlet's object
+is not named `Inlet`, so the dispatcher never reaches the flow write, and with
+no `USER2` in ploss_data it still routes to the Δp/flow fit. Code only - the
+template was adopted separately.
+
+Nothing routes to `calculate_KVs_direct()` after this. It is kept and kept
+covered, since it is the right comparison for a pressure-imposing standalone.
 
 **Component Creation — SV ball-valve signal driven by a constant angle**
 

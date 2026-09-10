@@ -342,16 +342,19 @@ class TestComparisonDispatch:
     without threading the resolved template name through three signatures.
     """
 
-    def test_kv_filter_compares_directly(self, ccc):
+    def test_kv_filter_is_checked_on_its_pressure_drop(self, ccc):
         """
-        `FT_KV` keeps the flow-at-1-bar comparison even though hand valves
-        left it (2026-09): their standalone imposes the Kv as a flow and
-        measures the drop, while the filter standalone still imposes pressure.
-        Converting the filters needs FT_KV_StandAlone.gtm changed first.
+        Changed 2026-09: `FT_KV_StandAlone.gtm` gained a `BoundaryFlow` inlet,
+        so a Kv filter is now verified the hand-valve way — its Kv imposed as
+        the inlet flow and the drop it produces measured against 1 bar.
         """
         chosen = ccc.resolve_comparison("FT", {"USER1": [0.0, 1.0], "USER2": [0.0, 49.5]})
-        assert chosen is ccc.calculate_KVs_direct
-        assert chosen is not ccc.calculate_dp_deviation
+        assert chosen is ccc.calculate_dp_deviation
+
+    def test_a_classic_filter_is_still_fitted(self, ccc):
+        """The Δp/flow sheet has no Kv to impose, so it keeps the regression."""
+        chosen = ccc.resolve_comparison("FT", {"FLOWF_VFR": [1.0], "DPRP": [10.0]})
+        assert chosen is ccc.calculate_KVs_from_pressure_loss
 
     def test_delta_p_filter_is_fitted(self, ccc):
         chosen = ccc.resolve_comparison("FT", {"FLOWF_VFR": [1.0], "DPRP": [10.0]})
