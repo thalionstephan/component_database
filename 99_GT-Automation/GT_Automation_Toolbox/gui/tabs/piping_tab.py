@@ -273,7 +273,9 @@ class PipingTab(ttk.Frame):
 
             if do_build:
                 reporter.update(step, total_steps, "Running SolidWorks blueprint extraction...")
-                yaml_path = orchestrator.run_build(self._yaml_out_dir.get())
+                yaml_path = orchestrator.run_build(
+                    self._yaml_out_dir.get(), self._sw_exe.get().strip() or None
+                )
                 step += 1
                 # Auto-fill the YAML file entry for the automation section
                 if yaml_path:

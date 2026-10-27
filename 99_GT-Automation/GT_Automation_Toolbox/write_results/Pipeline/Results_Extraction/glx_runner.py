@@ -1,6 +1,3 @@
-from write_results.Pipeline.Results_Extraction.glx_res_extractor import extract_res_results
-
-
 def _collect_parts(components):
     parts = []
     valve_long = []
@@ -23,6 +20,10 @@ def _collect_parts(components):
 
 
 def run_extraction(doc, components):
+
+    # Imported here: the extractor needs GTIHOME at import time, and the GUI must
+    # start without GT-SUITE.
+    from write_results.Pipeline.Results_Extraction.glx_res_extractor import extract_res_results
 
     parts, valve_long, res_to_long = _collect_parts(components)
 

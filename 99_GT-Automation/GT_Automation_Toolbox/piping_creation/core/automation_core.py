@@ -31,8 +31,14 @@ class HeadlessPipingAutomation:
         self._port = port
         # Replicate PipingAutomation.__init__ without calling it directly,
         # so our overridden initialize_gt_environment() is used.
-        self.initialize_gt_environment()
-        self.initialize_variable()
+        try:
+            self.initialize_gt_environment()
+            self.initialize_variable()
+        except BaseException:
+            # The caller never receives this object, so it cannot close it:
+            # release a session acquired before the failure here.
+            self.close()
+            raise
 
     # ------------------------------------------------------------------
     # Overridden GT environment initialisation (port is configurable)

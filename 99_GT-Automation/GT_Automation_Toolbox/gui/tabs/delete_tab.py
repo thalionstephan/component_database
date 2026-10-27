@@ -1,8 +1,11 @@
+import os
 import threading
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
-from delete_files.core.delete_files_core import delete_files
+from delete_files.core.delete_files_core import (
+    delete_files, find_files, summarize_by_extension,
+)
 from component_creation.config import DEFAULT_ROOT
 
 
@@ -55,25 +58,59 @@ class DeleteTab(ttk.Frame):
         if self._app.is_running():
             messagebox.showwarning("Warning", "Another process is already running!")
             return
+        approved = self._confirm_deletion()
+        if approved is None:
+            return
         self._app.start_run()
         self._progress["value"] = 0
         self._status.config(text="Starting...")
         self._run_btn.config(state="disabled")
-        threading.Thread(target=self._run, daemon=True).start()
+        threading.Thread(target=self._run, args=(approved,), daemon=True).start()
 
-    def _run(self):
+    def _confirm_deletion(self):
+        """
+        Show what would be deleted and ask first: deletion is permanent.
+
+        Returns the approved (root, extensions, files), to be deleted exactly,
+        or None when there is nothing to do or the user declined.
+        """
+        root = self._root_entry.get()
+        extensions = [ext for ext, var in self._ext_vars.items() if var.get()]
+        if not extensions:
+            messagebox.showwarning("Warning", "No file extensions selected.")
+            return None
+        if not os.path.isdir(root):
+            messagebox.showerror("Error", f"Directory does not exist:\n{root}")
+            return None
+
+        files = find_files(root, extensions)
+        counts = summarize_by_extension(files, extensions)
+        if not counts:
+            messagebox.showinfo("Nothing to delete", "No matching files found.")
+            return None
+
+        lines = "\n".join(f"  {ext}: {n}" for ext, n in counts.items())
+        confirmed = messagebox.askyesno(
+            "Confirm deletion",
+            f"Permanently delete {len(files)} files under\n{root}\n\n"
+            f"{lines}\n\nThis cannot be undone. Continue?",
+            icon="warning",
+        )
+        return (root, extensions, files) if confirmed else None
+
+    def _run(self, approved):
         reporter = self._app.make_reporter(self._progress, self._status)
         try:
-            extensions = [ext for ext, var in self._ext_vars.items() if var.get()]
-            if not extensions:
-                messagebox.showwarning("Warning", "No file extensions selected.")
-                return
+            root, extensions, files = approved
 
+            # Exactly what the preview showed: no rescan, and the controls are
+            # not read again.
             results = delete_files(
-                root_folder=self._root_entry.get(),
+                root_folder=root,
                 extensions=extensions,
                 progress_callback=reporter.update,
                 cancel_callback=reporter.is_cancelled,
+                files=files,
             )
             self._show_results(results)
         except Exception as e:

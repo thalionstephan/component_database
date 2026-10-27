@@ -2,6 +2,8 @@
 Pipeline orchestrator — coordinates all Write Results steps.
 """
 import logging
+import os
+import sys
 from time import time
 from pathlib import Path
 import traceback
@@ -20,7 +22,6 @@ from write_results.Pipeline.Results_Extraction.glx_runner import run_extraction
 from write_results.Pipeline.Results_Creation.summary_writer import SummaryWriter
 from write_results.Pipeline.Population.template_populator import populate_templates_from_memory
 from write_results.Pipeline.Results_Extraction.excel_io import read_piping_from_excel
-from write_results.Pipeline.Results_Extraction.glx_res_pipe_extractor import extract_pipe_results
 from write_results.Pipeline.Results_Creation.write_pipe_table import write_pipe_table
 from write_results.Pipeline.Results_Extraction.glx_sensor_timeseries_extractor import extract_sensor_timeseries
 from write_results.Pipeline.Results_Creation.sensor_timeseries_csv_writer import write_sensor_timeseries_csvs
@@ -230,6 +231,8 @@ def _run_pipe_phase(doc_bol, prog_step):
 
     pipes_extracted = {}
     if GLX_FILE_BoL:
+        # Imported here: needs GTIHOME at import time (see glx_runner).
+        from write_results.Pipeline.Results_Extraction.glx_res_pipe_extractor import extract_pipe_results
         pipe_result = extract_pipe_results(doc=doc_bol, pipes=list(pipes.keys()))
         pipes_extracted = pipe_result.get("pipes", {})
         logger.info("Extracted pipe results: %d", len(pipes_extracted))
@@ -324,6 +327,15 @@ def run_pipeline(
     # ------------------------------------------------------------------
     port_post = port_post or DEFAULT_PORT_POST
     logger.info("Initializing GT POST session on port %s...", port_post)
+    # The extractor modules used to put gtsuite.jar on sys.path as an import
+    # side effect; they are imported lazily now, so do it before the first
+    # vendor import.
+    gtihome = os.environ.get("GTIHOME")
+    if not gtihome:
+        raise EnvironmentError("GTIHOME must be set for GT-POST API access.")
+    jar_path = os.path.join(gtihome, "v2026", "GTsuite", "ext", "gtsuite.jar")
+    if jar_path not in sys.path:
+        sys.path.append(jar_path)
     from gtisoft.core.application import Application
     post_app = Application.get_instance(application_type="gtpost", port=port_post)
     try:

@@ -6,18 +6,32 @@ A filter sheet used to always carry a Δp/flow curve: `"Volume Flow"` against
 and written to the `FT_Template-GTC.gtc` `FlowPDropTableRef` (`dp_Table`).
 
 Suppliers now also deliver the other shape: `"Valve lift in fraction"` against
-a Kv column. That is the hand-valve shape, and it is built the hand-valve way —
-from `FT_KV_Template-GTC.gtc` / `FT_KV_StandAlone.gtm`, whose object library
-carries the same `Cd-Table` (FlowCoefficient) + `Cd-Table_values` (XYTable)
-pair as `H_Template-GTC.gtc`, and verified by comparing flow at Δp = 1 bar
-straight against the last Kv.
+a Kv column. It comes from `FT_KV_Template-GTC.gtc` / `FT_KV_StandAlone.gtm`.
+
+That template used to be a copy of the hand valve's, Cd pair and all. Since
+2026-09-10 it is not: it carries a single `FlowPDropSimple` object named
+`CD-Simple`, and the fully open Kv is written to its `VOLREF` — the flow at
+which the object's reference pressure drop is measured, which for a Kv is
+1 bar by definition. `DPREF` (1 bar) and `RHOREF` (1000 kg/m³) stay as the
+template ships them.
+
+The point of the move is `VREFDIA`. `FlowCoefficient` weighs the Kv against a
+valve reference diameter, so a Kv the bore could never pass has no consistent
+solution — Landefeld's hand valves came back at 5767 %. `FlowPDropSimple` has
+no reference diameter at all: it derives the orifice area from `VOLREF` alone.
+
+A filter has no lift, so the curve collapses to that one number. Hand valves
+followed onto the same object later the same day (see test_hand_valve.py), so
+`is_kv_driven()` now covers both and the Cd/XYTable route has no users left.
 
 Three decisions follow from the data shape, and all three come from one
 detector (`sheet_has_kv_table()`) so they cannot disagree:
 
   * which templates to open        — `resolve_short_name()` -> "FT" | "FT_KV"
-  * which object to write into     — `uses_cd_table()` inside process_pressure_loss_conn
-  * which comparison to run        — `resolve_comparison()`
+  * which object to write into     — `is_kv_driven()` inside
+                                     process_pressure_loss_conn
+  * which comparison to run        — `resolve_comparison()`, on the resolved
+                                     template name
 
 The component's identity stays `FT` throughout: files are `FT_<PDM>.gtc/.gtm`,
 the results row says `FT`, and `"FT_KV"` only ever names a template pair — the
@@ -134,15 +148,17 @@ def run_pressure_loss(ccc, ctx, part_name="Template"):
     part = FakePart(part_name, "PressureLossConn", {"PLOSSREF": ("dp_Table", None)})
     xytable = FakeObject("XYTable", "Cd-Table_values")
     flowcoeff = FakeObject("FlowCoefficient", "Cd-Table")
+    simple = FakeObject("FlowPDropSimple", "CD-Simple")
     dp_table = FakeObject("FlowPDropTableRef", "dp_Table")
 
     ccc.UNITS = UNITS
-    ccc.doc_gtc = FakeDoc([part], [xytable, flowcoeff, dp_table])
+    ccc.doc_gtc = FakeDoc([part], [xytable, flowcoeff, simple, dp_table])
 
     result = ccc.process_pressure_loss_conn(part_name, "PressureLossConn", PDM, ctx)
 
     return SimpleNamespace(result=result, part=part, xytable=xytable,
-                           flowcoeff=flowcoeff, dp_table=dp_table,
+                           flowcoeff=flowcoeff, simple=simple,
+                           dp_table=dp_table,
                            lookups=ccc.doc_gtc.objects.lookups)
 
 
@@ -186,29 +202,36 @@ class TestDataShapeDetection:
         assert ccc.sheet_has_kv_table(build_kv_filter_df(points=())) is False
 
 
-class TestUsesCdTable:
-    """Which components the Cd/XYTable route applies to."""
+class TestWriteRouteSelection:
+    """
+    Which object each component's characteristic goes into. One predicate
+    since 2026-09-10, when the hand valve's template followed the filter's
+    onto `FlowPDropSimple` and the Cd/XYTable route lost its last user.
+    """
 
-    def test_filter_with_a_kv_sheet(self, ccc, make_ft_ctx):
-        assert ccc.uses_cd_table(make_ft_ctx(kv=True)) is True
+    def test_a_kv_filter_is_kv_driven(self, ccc, make_ft_ctx):
+        assert ccc.is_kv_driven(make_ft_ctx(kv=True)) is True
 
-    def test_filter_with_a_delta_p_sheet(self, ccc, make_ft_ctx):
-        assert ccc.uses_cd_table(make_ft_ctx(kv=False)) is False
+    def test_a_delta_p_filter_is_not(self, ccc, make_ft_ctx):
+        assert ccc.is_kv_driven(make_ft_ctx(kv=False)) is False
 
-    def test_hand_valve_always(self, ccc, make_ft_ctx):
-        """`H` needs no detection — its template only has the Cd objects."""
-        assert ccc.uses_cd_table(make_ft_ctx(kv=False, short_name="H")) is True
+    @pytest.mark.parametrize("kv", [True, False])
+    def test_a_hand_valve_always_is(self, ccc, make_ft_ctx, kv):
+        """
+        `H` needs no detection - its template has only the one object, and its
+        sheet always carries a Kv table.
+        """
+        assert ccc.is_kv_driven(make_ft_ctx(kv=kv, short_name="H")) is True
 
     @pytest.mark.parametrize("short_name", ["F", "WD", "CV", "PV"])
     def test_other_components_stay_on_the_delta_p_route(
             self, ccc, make_ft_ctx, short_name):
         """
-        Scope is deliberate: only `H` and `FT` have Cd templates. A sensor
+        Scope is deliberate: only `H` and `FT` have Kv templates. A sensor
         sheet that happened to carry a lift/Kv table must not be re-routed
-        onto objects its template does not contain.
+        onto an object its template does not contain.
         """
-        ctx = make_ft_ctx(kv=True, short_name=short_name)
-        assert ccc.uses_cd_table(ctx) is False
+        assert ccc.is_kv_driven(make_ft_ctx(kv=True, short_name=short_name)) is False
 
 
 # ======================================================================
@@ -232,7 +255,7 @@ class TestTemplateRouting:
         """
         book = write_sheet(build_kv_filter_df())
         assert ccc.resolve_short_name(book, PDM, "FT") == "FT_KV"
-        assert ccc.uses_cd_table(make_ft_ctx(kv=True)) is True
+        assert ccc.is_kv_driven(make_ft_ctx(kv=True)) is True
 
     def test_other_component_types_are_untouched(self, ccc, write_sheet):
         """A kv-shaped sheet must not re-route a non-filter component type."""
@@ -260,23 +283,55 @@ class TestTemplateRouting:
 
 class TestKvFilterWrite:
 
-    def test_lift_and_kv_go_to_the_xytable(self, ccc, make_ft_ctx):
-        run = run_pressure_loss(ccc, make_ft_ctx(kv=True))
+    def test_the_fully_open_kv_goes_to_volref(self, ccc, make_ft_ctx):
+        value, unit = run_pressure_loss(
+            ccc, make_ft_ctx(kv=True)).simple.attribute_values.written["VOLREF"]
 
-        assert run.xytable.attribute_values.written["USER1"][0] == [0.0, 1.0]
-        assert run.xytable.attribute_values.written["USER2"][0] == [0.0, 49.5]
+        assert value == [49.5]
+        assert unit == UNITS["m^3/h"]
+
+    def test_the_shut_row_is_not_the_one_written(self, ccc, make_ft_ctx):
+        """
+        The table runs shut -> fully open. Taking the first row would write a
+        Kv of 0, and FlowPDropSimple would size an orifice of zero area.
+        """
+        run = run_pressure_loss(ccc, make_ft_ctx(kv=True))
+        assert run.simple.attribute_values.written["VOLREF"][0] != [0.0]
 
     @pytest.mark.parametrize("kv_header", ["KV", "Kv"])
-    def test_either_kv_spelling_reaches_user2(self, ccc, make_ft_ctx, kv_header):
+    def test_either_kv_spelling_reaches_volref(self, ccc, make_ft_ctx, kv_header):
         run = run_pressure_loss(ccc, make_ft_ctx(kv=True, kv_header=kv_header))
-        assert run.xytable.attribute_values.written["USER2"][0] == [0.0, 49.5]
+        assert run.simple.attribute_values.written["VOLREF"][0] == [49.5]
 
-    def test_reference_diameter_is_written_in_mm(self, ccc, make_ft_ctx):
+    def test_no_reference_diameter_is_written(self, ccc, make_ft_ctx):
+        """
+        `FlowPDropSimple` has no `VREFDIA`. The stand-in template still offers
+        a `FlowCoefficient`, so a filter that fell back to the Cd path would
+        write one here - which is exactly the state this move gets away from.
+        """
         run = run_pressure_loss(ccc, make_ft_ctx(kv=True))
-        value, unit = run.flowcoeff.attribute_values.written["VREFDIA"]
 
-        assert value == [50]
-        assert unit == UNITS["mm"]
+        assert run.flowcoeff.attribute_values.written == {}
+        assert "VREFDIA" not in run.simple.attribute_values.written
+
+    def test_the_reference_drop_and_density_are_left_to_the_template(
+            self, ccc, make_ft_ctx):
+        """
+        For a Kv they are always 1 bar and 1000 kg/m3, so the template owns
+        them - writing them per component would only add a way to disagree
+        with `calculate_dp_deviation()`'s 1 bar target.
+        """
+        written = run_pressure_loss(
+            ccc, make_ft_ctx(kv=True)).simple.attribute_values.written
+
+        assert "DPREF" not in written
+        assert "RHOREF" not in written
+
+    def test_the_xytable_is_left_alone(self, ccc, make_ft_ctx):
+        run = run_pressure_loss(ccc, make_ft_ctx(kv=True))
+
+        assert run.xytable.attribute_values.written == {}
+        assert not any(kind == "XYTable" for kind, _ in run.lookups)
 
     def test_the_delta_p_table_is_left_alone(self, ccc, make_ft_ctx):
         """
@@ -288,18 +343,81 @@ class TestKvFilterWrite:
         assert run.dp_table.attribute_values.written == {}
         assert not any(kind == "FlowPDropTableRef" for kind, _ in run.lookups)
 
-    def test_table_columns_carry_no_unit(self, ccc, make_ft_ctx):
+    def test_the_kv_column_keeps_its_unit(self, ccc, make_ft_ctx):
         """
-        `m^3/h` is a unit `ctx.units` knows, so without the Cd-table branch it
-        would be resolved and applied to an XYTable ordinate that is already
-        in the unit the table declares.
+        The blanket no-unit rule is `H`-only since 2026-09-10. A KV filter's
+        mapped values keep the sheet's units.
         """
         _, units = ccc.call_variable_mapping(make_ft_ctx(kv=True), ["ValveFlowRate"])
-        assert units["USER2"] == UNITS["No Unit"]
+        assert units["USER2"] == UNITS["m^3/h"]
 
-    def test_ploss_data_carries_the_table(self, ccc, make_ft_ctx):
+    def test_pipe_diameters_keep_millimetres(self, ccc, make_ft_ctx):
+        """
+        Same rule, the consequence that reaches the geometry: `MappingFilter`
+        maps the pipes to "Reference Diameter", and those used to arrive as
+        bare numbers because the Cd-table rule stripped the `mm`.
+        """
+        _, units = ccc.call_variable_mapping(make_ft_ctx(kv=True), ["PipeInletDia"])
+        assert units["D1"] == UNITS["mm"]
+
+    def test_ploss_data_carries_the_written_kv(self, ccc, make_ft_ctx):
+        """
+        Under the name it was written as, because process_boundary_flow() reads
+        it back to impose the same number on the standalone's inlet.
+        """
         run = run_pressure_loss(ccc, make_ft_ctx(kv=True))
-        assert run.result["USER2"] == [0.0, 49.5]
+        assert run.result == {"VOLREF": [49.5]}
+
+    def test_the_imposed_flow_is_the_value_that_was_written(self, ccc, make_ft_ctx):
+        """
+        The invariant that makes the comparison mean anything: `VOLREF` is the
+        flow at which the object promises 1 bar, so the inlet has to impose
+        that exact flow. One resolver, one value.
+        """
+        ctx = make_ft_ctx(kv=True)
+        run = run_pressure_loss(ccc, ctx)
+
+        ctx.ploss_data = run.result
+        inlet = FakePart("Inlet", "Inlet")
+        ccc.doc_gtm = FakeDoc([inlet], [])
+        ccc.process_boundary_flow("Inlet", "Inlet", PDM, ctx)
+
+        assert (inlet.attribute_values.written["FLOW"]
+                == run.simple.attribute_values.written["VOLREF"])
+
+    def test_a_missing_object_is_reported_not_written_elsewhere(
+            self, ccc, make_ft_ctx, capsys):
+        """
+        A template that moved on without the code must fail loudly, not fall
+        through to another object. The library listing is what makes that one
+        log line diagnosable.
+        """
+        part = FakePart("Template", "PressureLossConn",
+                        {"PLOSSREF": ("CD-Simple", None)})
+        dp_table = FakeObject("FlowPDropTableRef", "dp_Table")
+
+        ccc.UNITS = UNITS
+        ccc.doc_gtc = FakeDoc([part], [dp_table])
+
+        result = ccc.process_pressure_loss_conn(
+            "Template", "PressureLossConn", PDM, make_ft_ctx(kv=True))
+
+        assert result is None
+        assert dp_table.attribute_values.written == {}
+        assert "FlowPDropTableRef:dp_Table" in capsys.readouterr().out
+
+    def test_a_multi_point_curve_warns_that_it_is_collapsed(
+            self, ccc, make_ft_ctx, capsys):
+        """
+        FlowPDropSimple is a single operating point. Every filter sheet today
+        is two rows, but one that grows a real curve should not lose it in
+        silence.
+        """
+        ctx = make_ft_ctx(kv=True, points=((0.0, 0.0), (0.5, 30.0), (1.0, 49.5)))
+        run = run_pressure_loss(ccc, ctx)
+
+        assert run.simple.attribute_values.written["VOLREF"][0] == [49.5]
+        assert "single point" in capsys.readouterr().out
 
     @pytest.mark.parametrize("part_name", ["Template", PDM])
     def test_part_ends_up_named_after_the_pdm(self, ccc, make_ft_ctx, part_name):
@@ -318,11 +436,12 @@ class TestClassicFilterWriteUnchanged:
         assert written["DPRP"][0][0] == pytest.approx(10.0)
         assert written["flowtype"][0] == "Volume_Flow_Rate"
 
-    def test_the_xytable_is_not_touched(self, ccc, make_ft_ctx):
+    def test_no_kv_object_is_touched(self, ccc, make_ft_ctx):
         run = run_pressure_loss(ccc, make_ft_ctx(kv=False))
 
         assert run.xytable.attribute_values.written == {}
         assert run.flowcoeff.attribute_values.written == {}
+        assert run.simple.attribute_values.written == {}
 
     def test_delta_p_columns_keep_their_units(self, ccc, make_ft_ctx):
         """The Cd-table no-unit rule must not leak onto the Δp route."""
@@ -337,39 +456,71 @@ class TestClassicFilterWriteUnchanged:
 
 class TestComparisonDispatch:
     """
-    A filter has two comparisons. `USER2` in `ploss_data` is the signal: only
-    the Cd XYTable write produces it, so it says which route the GTC took
-    without threading the resolved template name through three signatures.
+    A filter has two comparisons, and its identity (`FT`) cannot tell them
+    apart. The signal is `short_name_resolved` - what `resolve_short_name()`
+    already decided when it picked the templates, so the comparison cannot
+    disagree with what was built.
+
+    It used to be inferred from a `USER2` key in `ploss_data`, which was
+    whatever the Cd XYTable write happened to return. That indirection broke
+    the moment the FT_KV write stopped producing that key (2026-09-10).
     """
 
     def test_kv_filter_is_checked_on_its_pressure_drop(self, ccc):
         """
-        Changed 2026-09: `FT_KV_StandAlone.gtm` gained a `BoundaryFlow` inlet,
-        so a Kv filter is now verified the hand-valve way — its Kv imposed as
-        the inlet flow and the drop it produces measured against 1 bar.
+        Its Kv is imposed as the standalone's inlet flow and the drop it
+        produces is measured against 1 bar.
         """
-        chosen = ccc.resolve_comparison("FT", {"USER1": [0.0, 1.0], "USER2": [0.0, 49.5]})
+        chosen = ccc.resolve_comparison("FT", {"VOLREF": [49.5]},
+                                        short_name_resolved="FT_KV")
         assert chosen is ccc.calculate_dp_deviation
 
     def test_a_classic_filter_is_still_fitted(self, ccc):
-        """The Δp/flow sheet has no Kv to impose, so it keeps the regression."""
-        chosen = ccc.resolve_comparison("FT", {"FLOWF_VFR": [1.0], "DPRP": [10.0]})
+        """The dp/flow sheet has no Kv to impose, so it keeps the regression."""
+        chosen = ccc.resolve_comparison("FT", {"FLOWF_VFR": [1.0], "DPRP": [10.0]},
+                                        short_name_resolved="FT")
         assert chosen is ccc.calculate_KVs_from_pressure_loss
 
-    def test_delta_p_filter_is_fitted(self, ccc):
-        chosen = ccc.resolve_comparison("FT", {"FLOWF_VFR": [1.0], "DPRP": [10.0]})
+    def test_a_classic_filter_is_not_swayed_by_its_data(self, ccc):
+        """
+        Guard: the routing must come from the resolved template, not from what
+        the write returned. A classic filter carrying a stray `VOLREF` still
+        gets fitted.
+        """
+        chosen = ccc.resolve_comparison("FT", {"VOLREF": [49.5]},
+                                        short_name_resolved="FT")
         assert chosen is ccc.calculate_KVs_from_pressure_loss
 
     @pytest.mark.parametrize("ploss", [None, {}])
-    def test_filter_without_ploss_data_falls_back_to_the_fit(self, ccc, ploss):
+    def test_a_kv_filter_with_nothing_written_is_unverified(self, ccc, ploss):
         """
-        A missing table means the GTC write failed; the fit is the documented
-        default for `FT` and reports NOT VERIFIED on its own guards.
+        No `ploss_data` means nothing reached `VOLREF`, so no Kv was imposed
+        and there is nothing to compare. It must NOT fall through to the
+        dp/flow fit: the sheet has no `Volume Flow` / `Pressure Drop` columns
+        for it to read, and the fit would report against an empty table.
         """
-        assert ccc.resolve_comparison("FT", ploss) is ccc.calculate_KVs_from_pressure_loss
+        assert ccc.resolve_comparison("FT", ploss,
+                                      short_name_resolved="FT_KV") is None
+
+    @pytest.mark.parametrize("ploss", [None, {}])
+    def test_a_classic_filter_without_ploss_data_still_falls_back(self, ccc, ploss):
+        """
+        Unchanged for the dp/flow route: the fit is the documented default for
+        `FT` and reports NOT VERIFIED on its own guards.
+        """
+        chosen = ccc.resolve_comparison("FT", ploss, short_name_resolved="FT")
+        assert chosen is ccc.calculate_KVs_from_pressure_loss
+
+    def test_an_unresolved_filter_falls_back_to_the_fit(self, ccc):
+        """
+        `short_name_resolved` defaults to None for callers that do not pass it
+        - the `FT` default stands rather than raising.
+        """
+        chosen = ccc.resolve_comparison("FT", {"FLOWF_VFR": [1.0]})
+        assert chosen is ccc.calculate_KVs_from_pressure_loss
 
     @pytest.mark.parametrize("short_name, expected", [
-        ("H", "calculate_dp_deviation"),      # hand valves moved to the Δp check 2026-09
+        ("H", "calculate_dp_deviation"),      # hand valves moved to the dp check 2026-09
         ("BV", "calculate_KVs_Value"),
         ("PV", "calculate_KVs_Value"),
         ("SV", "calculate_KVs_Value"),
@@ -380,9 +531,19 @@ class TestComparisonDispatch:
         chosen = ccc.resolve_comparison(short_name, {"USER2": [0.0, 1.0]})
         assert chosen is getattr(ccc, expected)
 
+    def test_a_ball_valve_template_does_not_reroute_its_component(self, ccc):
+        """
+        `short_name_resolved` is "BV" for a PV/SV realized as a ball valve.
+        That is a template choice only; the comparison follows the component's
+        own identity.
+        """
+        chosen = ccc.resolve_comparison("PV", {"USER2": [0.0, 1.0]},
+                                        short_name_resolved="BV")
+        assert chosen is ccc.calculate_KVs_Value
+
     def test_unknown_component_returns_none(self, ccc):
         """
-        `process_glx_file()` prints "Missing function" on None — it must not
+        `process_glx_file()` prints "Missing function" on None - it must not
         raise here, or the WD/RV gap becomes an exception at a new place.
         """
         assert ccc.resolve_comparison("WD", None) is None

@@ -27,9 +27,29 @@ import logging
 logger = logging.getLogger(__name__)
 
 
-def run_build(output_dir: str, ask_string_cb, wait_for_selection_cb) -> str:
+def run_build(output_dir: str, ask_string_cb, wait_for_selection_cb,
+              sw_exe: str | None = None) -> str:
     """
     Execute the SolidWorks piping blueprint extraction.
+
+    Runs inside its own COM apartment: every Build starts a fresh worker
+    thread, and COM is only initialised automatically on the importing thread.
+    """
+    import pythoncom  # noqa: PLC0415
+
+    pythoncom.CoInitialize()
+    try:
+        # The SolidWorks proxies live in _run_build's frame, so they are
+        # released before CoUninitialize below.
+        return _run_build(output_dir, ask_string_cb, wait_for_selection_cb, sw_exe)
+    finally:
+        pythoncom.CoUninitialize()
+
+
+def _run_build(output_dir: str, ask_string_cb, wait_for_selection_cb,
+               sw_exe: str | None) -> str:
+    """
+    Body of run_build().
 
     Args:
         output_dir: Directory where the generated YAML file will be saved.
@@ -37,6 +57,7 @@ def run_build(output_dir: str, ask_string_cb, wait_for_selection_cb) -> str:
             Called when the script needs a text answer (inlet/outlet port descriptions).
         wait_for_selection_cb: callable(message: str) -> None
             Called when the user must select components in SolidWorks before continuing.
+        sw_exe: SolidWorks executable, launched only when no instance is running.
 
     Returns:
         Absolute path to the generated YAML file.
@@ -70,8 +91,12 @@ def run_build(output_dir: str, ask_string_cb, wait_for_selection_cb) -> str:
 
     try:
         logger.info("Connecting to SolidWorks...")
-        swApp  = connectToSW()
+        swApp  = connectToSW(sw_exe)
         swModel       = swApp.ActiveDoc
+        if swModel is None:
+            raise RuntimeError(
+                "SolidWorks has no active document - open the assembly, then run again."
+            )
         swModelDocExt = swModel.Extension
         swSelMgr      = swModel.SelectionManager
         swSelData     = swSelMgr.CreateSelectData

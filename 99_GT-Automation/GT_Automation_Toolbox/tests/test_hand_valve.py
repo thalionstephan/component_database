@@ -167,21 +167,24 @@ def make_h_ctx(mapping_xlsx):
     return _make
 
 
-def run_pressure_loss(ccc, ctx, part_name="Template",
-                      with_xytable=True, with_flowcoeff=True):
+def run_pressure_loss(ccc, ctx, part_name="Template", with_simple=True):
     """
     Drive process_pressure_loss_conn() over a stand-in H template.
 
     The real GTC template contains exactly one `PressureLossConn` part (named
-    `Template` until it is renamed) plus the two objects the H branch writes
-    into: the `XYTable` holding the lift/Kv values and the `FlowCoefficient`
-    holding the reference diameter.
+    `Template` until it is renamed) plus the one object the write reaches for:
+    the `FlowPDropSimple` holding the reference volumetric flow rate.
+
+    The `XYTable` and `FlowCoefficient` are offered too, as negative controls.
+    They are NOT in the real template any more; a write that still reached for
+    them would find them here and the tests below could not tell.
     """
     part = FakePart(part_name, "PressureLossConn", {"PLOSSREF": ("Flow", None)})
 
-    xytable = FakeObject("XYTable", "Cd-Table_values") if with_xytable else None
-    flowcoeff = FakeObject("FlowCoefficient", "Cd-Table") if with_flowcoeff else None
-    objects = [o for o in (xytable, flowcoeff) if o is not None]
+    simple = FakeObject("FlowPDropSimple", "CD-Simple") if with_simple else None
+    xytable = FakeObject("XYTable", "Cd-Table_values")
+    flowcoeff = FakeObject("FlowCoefficient", "Cd-Table")
+    objects = [o for o in (simple, xytable, flowcoeff) if o is not None]
 
     ccc.UNITS = H_UNITS
     ccc.doc_gtc = FakeDoc([part], objects)
@@ -191,8 +194,10 @@ def run_pressure_loss(ccc, ctx, part_name="Template",
     return SimpleNamespace(
         result=result,
         part=part,
+        simple=simple,
         xytable=xytable,
         flowcoeff=flowcoeff,
+        names={key["object_name"] for key in ccc.doc_gtc.objects.keys()},
         lookups=ccc.doc_gtc.objects.lookups,
     )
 
@@ -296,45 +301,44 @@ class TestMappingSheetSelection:
         assert attributes["VREFDIA"] == [32]
 
 
-class TestHandValveUnitsAreStripped:
+class TestHandValveUnitsAreKept:
     """
-    For `H` every mapped value is tagged `No Unit`, unconditionally and before
-    any other unit handling. The lift column is dimensionless and the Kv column
-    is an XY-table ordinate: GT-SUITE takes both as raw numbers, so passing the
-    sheet's `m^3/h` through would have GT scale values that are already in the
-    unit the table expects.
+    `H` used to have every mapped value tagged `No Unit`, unconditionally and
+    before any other unit handling: the values went into an XY table whose
+    ordinates GT reads as raw numbers in the unit the table declares, so
+    passing the sheet's `m^3/h` through would have scaled them twice.
+
+    The rule went with the XY table on 2026-09-10. `VOLREF` is an ordinary
+    attribute written with an explicit unit, so the sheet's units are simply
+    resolved like every other component's. The rule was blanket, which is why
+    it needed removing rather than narrowing — it also stripped the `mm` off
+    the Reference Diameter, and only a re-application at the write site kept
+    that harmless.
     """
 
-    def test_kv_column_carries_no_unit(self, ccc, make_h_ctx):
+    def test_kv_column_keeps_its_unit(self, ccc, make_h_ctx):
         _, units = ccc.call_variable_mapping(make_h_ctx(), ["ValveFlowRate"])
+        assert units["USER2"] == H_UNITS["m^3/h"]
 
-        assert units["USER2"] == H_UNITS["No Unit"]
+    def test_the_dimensionless_lift_column_still_has_none(self, ccc, make_h_ctx):
+        """Not the old blanket rule — the sheet's lift unit really is `-`."""
+        _, units = ccc.call_variable_mapping(make_h_ctx(), ["ValveFlowRate"])
         assert units["USER1"] == H_UNITS["No Unit"]
 
     def test_the_sheet_really_does_name_a_known_unit(self, ccc, make_h_ctx):
         """
-        Guard for the test above. `m^3/h` is a unit `ctx.units` knows, so
-        without the H branch it would be resolved rather than falling through
-        to the unknown-unit default — which is what makes the assertion above
-        able to fail.
+        Guard for the test above: `m^3/h` is a unit `ctx.units` knows, so it
+        resolves rather than falling through to the unknown-unit default.
         """
-        ctx = make_h_ctx()
-        ctx.short_name = "CV"                     # any non-H component
-        value, unit = ccc.get_excel_table(ctx, "Kv")
+        value, unit = ccc.get_excel_table(make_h_ctx(), "Kv")
 
         assert unit == "m^3/h"
-        assert unit in ctx.units
+        assert unit in H_UNITS
 
-    def test_reference_diameter_is_unitless_here_too(self, ccc, make_h_ctx):
-        """
-        The `mm` on the Reference Diameter row is dropped as well — the
-        blanket H rule doesn't exempt it. That is only safe because
-        process_pressure_loss_conn() re-applies `UNITS['mm']` explicitly at the
-        write site instead of using this dict (pinned in TestXYTableWrite).
-        """
+    def test_reference_diameter_keeps_millimetres(self, ccc, make_h_ctx):
         _, units = ccc.call_variable_mapping(
             make_h_ctx(), ["ValveReferenceDia"])
-        assert units["VREFDIA"] == H_UNITS["No Unit"]
+        assert units["VREFDIA"] == H_UNITS["mm"]
 
 
 # ======================================================================
@@ -375,118 +379,174 @@ class TestTableBlockIsReadAsPairedColumns:
 # process_pressure_loss_conn() — the H branch
 # ======================================================================
 
-class TestXYTableWrite:
+class TestFlowPDropSimpleWrite:
+    """
+    Since 2026-09-10 a hand valve is written the same way a KV filter is: the
+    fully open Kv into `VOLREF` on the template's `FlowPDropSimple`, and
+    nothing else.
 
-    def test_lift_and_kv_are_written_to_the_xytable(self, ccc, make_h_ctx):
+    What went with the Cd pair: the lift curve (`USER1`/`USER2`), the
+    reference diameter (`VREFDIA`), and the blanket `No Unit` rule that
+    existed only to keep the XY table's ordinates unscaled. The lift axis had
+    already lost its driver — the template's `SignalGenerator` and
+    `ActuatorConn` parts are gone, leaving a plain flow path — so a curve the
+    model could index no longer exists to lose.
+    """
+
+    def test_the_fully_open_kv_goes_to_volref(self, ccc, make_h_ctx):
+        value, unit = run_pressure_loss(
+            ccc, make_h_ctx()).simple.attribute_values.written["VOLREF"]
+
+        assert value == [pytest.approx(KVS)]
+        assert unit == H_UNITS["m^3/h"]
+
+    def test_the_shut_row_is_not_the_one_written(self, ccc, make_h_ctx):
+        """
+        The table runs shut -> fully open, and Kv is defined at fully open.
+        Reading the first row would write 0 and size an orifice of zero area.
+        """
         run = run_pressure_loss(ccc, make_h_ctx())
-        written = run.xytable.attribute_values.written
+        assert run.simple.attribute_values.written["VOLREF"][0] != [0.0]
 
-        assert written["USER1"][0] == [0.0, 1.0]
-        assert written["USER2"][0] == [0.0, pytest.approx(KVS)]
-
-    def test_values_are_written_as_floats(self, ccc, make_h_ctx):
-        """
-        Cells arrive from pandas as whatever the workbook held. The XY table
-        takes numbers, so both columns are coerced before the write.
-        """
+    def test_the_value_is_written_as_a_float(self, ccc, make_h_ctx):
+        """Cells arrive from pandas as whatever the workbook held."""
         run = run_pressure_loss(ccc, make_h_ctx(lift_kv=(("0", "0"), ("1", "8"))))
-        written = run.xytable.attribute_values.written
+        value = run.simple.attribute_values.written["VOLREF"][0]
 
-        assert written["USER1"][0] == [0.0, 1.0]
-        assert written["USER2"][0] == [0.0, 8.0]
-        assert all(isinstance(v, float) for v in written["USER2"][0])
+        assert value == [8.0]
+        assert isinstance(value[0], float)
+
+    def test_no_cd_object_is_touched(self, ccc, make_h_ctx):
+        """
+        The real H template no longer carries either. The stand-in offers both
+        so that a write still reaching for them shows up here rather than as a
+        silent template-default component.
+        """
+        run = run_pressure_loss(ccc, make_h_ctx())
+
+        assert run.xytable.attribute_values.written == {}
+        assert run.flowcoeff.attribute_values.written == {}
+        assert not any(kind in ("XYTable", "FlowCoefficient")
+                       for kind, _ in run.lookups)
+
+    def test_no_reference_diameter_is_written(self, ccc, make_h_ctx):
+        """
+        `FlowPDropSimple` has none. The bore is no longer part of the model at
+        all: the orifice area is derived from the Kv, which is exactly what
+        stops a Kv the bore cannot pass from producing a nonsense drop.
+        """
+        run = run_pressure_loss(ccc, make_h_ctx())
+        assert "VREFDIA" not in run.simple.attribute_values.written
+
+    def test_the_reference_drop_is_left_to_the_template(self, ccc, make_h_ctx):
+        """
+        `DPREF` is 1 bar for every Kv, so the template owns it - writing it per
+        component would only add a way to disagree with
+        `calculate_dp_deviation()`'s target.
+        """
+        written = run_pressure_loss(ccc, make_h_ctx()).simple.attribute_values.written
+
+        assert "DPREF" not in written
+        assert "RHOREF" not in written
 
     def test_no_flow_pdrop_table_is_consulted(self, ccc, make_h_ctx):
         """
         The `FlowPDropTableRef` route is the other components' path and the H
-        template has no such object — reaching for it would abort the write
+        template has no such object - reaching for it would abort the write
         with `[ERROR] FlowPDropTableRef not found` and leave the valve at its
         template default.
         """
         run = run_pressure_loss(ccc, make_h_ctx())
 
-        assert ("XYTable", "Cd-Table_values") in run.lookups
         assert not any(kind == "FlowPDropTableRef" for kind, _ in run.lookups)
-        assert "flowtype" not in run.xytable.attribute_values.written
+        assert "flowtype" not in run.simple.attribute_values.written
 
-    def test_reference_diameter_is_written_in_mm(self, ccc, make_h_ctx):
-        """
-        The one value that keeps a unit, applied at the write site rather than
-        taken from call_variable_mapping()'s (blanket `No Unit`) dict.
-        """
+    def test_the_object_gets_a_pdm_unique_name(self, ccc, make_h_ctx):
         run = run_pressure_loss(ccc, make_h_ctx())
-        value, unit = run.flowcoeff.attribute_values.written["VREFDIA"]
 
-        assert value == [32]
-        assert unit == H_UNITS["mm"]
-
-    def test_reference_diameter_given_as_dn_is_converted(self, ccc, make_h_ctx):
-        run = run_pressure_loss(
-            ccc, make_h_ctx(reference_diameter="DN32", reference_unit=None))
-        value, unit = run.flowcoeff.attribute_values.written["VREFDIA"]
-
-        assert value == [37.2]                    # DIN 2448 bore for DN32
-        assert unit == H_UNITS["mm"]
+        assert f"CD-Simple_{PDM}" in run.names
+        assert "CD-Simple" not in run.names
 
     @pytest.mark.parametrize("part_name", ["Template", PDM])
     def test_part_ends_up_named_after_the_pdm(self, ccc, make_h_ctx, part_name):
         """
-        Not cosmetic: `calculate_KVs_direct()` addresses the simulated part as
-        `f"{PDM}!{PDM}"`, so a part left called `Template` produces no flow
-        dataset and the component silently reports NOT VERIFIED.
-        (`creating_gtc_model()` renames `Template` before dispatch too — this
+        Not cosmetic: `calculate_dp_deviation()` finds the simulated part by
+        the PDM, so a part left called `Template` produces no dataset and the
+        component silently reports NOT VERIFIED.
+        (`creating_gtc_model()` renames `Template` before dispatch too - this
         pins the end state regardless of which name arrives.)
         """
         run = run_pressure_loss(ccc, make_h_ctx(), part_name=part_name)
         assert run.part.part_name == PDM
 
-    def test_the_table_is_returned_as_ploss_data(self, ccc, make_h_ctx):
+    def test_the_kv_is_returned_as_ploss_data(self, ccc, make_h_ctx):
         """
         The return value is what `creating_gtc_model()` captures and hands to
-        the comparison stage — it is the only route by which the supplier's Kv
-        reaches `calculate_KVs_direct()`.
+        the GTM stage, which imposes the same number on the standalone's
+        inlet - under the name it was written as.
         """
         run = run_pressure_loss(ccc, make_h_ctx())
+        assert run.result == {"VOLREF": [pytest.approx(KVS)]}
 
-        assert run.result["USER2"] == [0.0, pytest.approx(KVS)]
+    def test_the_imposed_flow_is_the_value_that_was_written(self, ccc, make_h_ctx):
+        """
+        The invariant the comparison rests on: `VOLREF` is the flow at which
+        the object promises 1 bar, so the inlet must impose that exact flow.
+        One resolver, one value.
+        """
+        ctx = make_h_ctx()
+        run = run_pressure_loss(ccc, ctx)
 
-    def test_missing_xytable_object_aborts_without_writing(self, ccc, make_h_ctx):
-        run = run_pressure_loss(ccc, make_h_ctx(), with_xytable=False)
+        ctx.ploss_data = run.result
+        inlet = FakePart("Inlet", "Inlet")
+        ccc.doc_gtm = FakeDoc([inlet], [])
+        ccc.process_boundary_flow("Inlet", "Inlet", PDM, ctx)
+
+        assert (inlet.attribute_values.written["FLOW"]
+                == run.simple.attribute_values.written["VOLREF"])
+
+    def test_missing_object_aborts_without_writing(self, ccc, make_h_ctx):
+        run = run_pressure_loss(ccc, make_h_ctx(), with_simple=False)
 
         assert run.result is None
+        assert run.xytable.attribute_values.written == {}
         assert run.flowcoeff.attribute_values.written == {}
 
-    def test_missing_kv_column_writes_no_half_table(self, ccc, make_h_ctx):
+    def test_missing_kv_column_writes_nothing(self, ccc, make_h_ctx):
         """
-        A lift column without its Kv column would otherwise write USER1 and
-        leave USER2 at the template's placeholder — a valve that looks
-        configured and flows like the template.
-
-        Mutation note: flipping the `VLift is None or Kv is None` guard to
-        `and` does NOT fail this test, and that is not a gap. Both columns are
-        coerced to float before either is written, so the missing one raises
-        first and the write never starts — two defences for one contract. This
-        pins the contract (nothing written, `None` returned); it takes removing
-        both — flipping the guard *and* moving the coercion into the
-        `set_value()` calls — to produce an actual half table, which does fail
-        it.
+        A lift column without its Kv column leaves nothing to write. It must
+        not reach the object at all: a `VOLREF` left at the template's blank
+        is a valve that fails to solve, which is visible, but one written with
+        a stray value would flow like the wrong valve.
         """
         run = run_pressure_loss(ccc, make_h_ctx(kv_header="Kvs"))
 
         assert run.result is None
-        assert run.xytable.attribute_values.written == {}
+        assert run.simple.attribute_values.written == {}
 
-    def test_missing_reference_diameter_still_writes_the_table(
-            self, ccc, make_h_ctx):
+    def test_missing_reference_diameter_no_longer_matters(self, ccc, make_h_ctx):
         """
-        VREFDIA is written first and its failure is contained: losing the
-        reference diameter must not cost the whole Kv curve.
+        It used to be written first, with its failure contained so that losing
+        the bore did not cost the Kv curve. Nothing reads it now.
         """
         run = run_pressure_loss(
             ccc, make_h_ctx(reference_diameter=None, reference_unit=None))
 
-        assert run.result["USER2"] == [0.0, pytest.approx(KVS)]
-        assert "VREFDIA" not in run.flowcoeff.attribute_values.written
+        assert run.result == {"VOLREF": [pytest.approx(KVS)]}
+
+    def test_a_multi_point_curve_warns_that_it_is_collapsed(
+            self, ccc, make_h_ctx, capsys):
+        """
+        A hand valve CAN physically sit part-open, so this is the case where
+        the collapse would cost something real. No sheet in the database has
+        an intermediate row and no template can index one, but the warning is
+        the thing that would say so if either changed.
+        """
+        ctx = make_h_ctx(lift_kv=((0.0, 0.0), (0.5, 6.0), (1.0, KVS)))
+        run = run_pressure_loss(ccc, ctx)
+
+        assert run.simple.attribute_values.written["VOLREF"][0] == [pytest.approx(KVS)]
+        assert "single point" in capsys.readouterr().out
 
 
 # ======================================================================

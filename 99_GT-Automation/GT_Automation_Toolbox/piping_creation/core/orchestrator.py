@@ -36,12 +36,13 @@ class PipingOrchestrator:
     # Build step
     # ------------------------------------------------------------------
 
-    def run_build(self, output_dir: str) -> str:
+    def run_build(self, output_dir: str, sw_exe: str | None = None) -> str:
         """
         Run the SolidWorks extraction and return the YAML file path.
 
         Args:
             output_dir: Directory where the YAML blueprint will be saved.
+            sw_exe: SolidWorks executable, launched only if none is running.
 
         Returns:
             Absolute path of the generated YAML file.
@@ -49,7 +50,7 @@ class PipingOrchestrator:
         logger.info("[Orchestrator] Starting Build step...")
         from piping_creation.core.build_core import run_build  # noqa: PLC0415
 
-        yaml_path = run_build(output_dir, self._ask, self._wait)
+        yaml_path = run_build(output_dir, self._ask, self._wait, sw_exe)
         logger.info("[Orchestrator] Build step complete: %s", yaml_path)
         return yaml_path
 
@@ -116,6 +117,7 @@ class PipingOrchestrator:
         component_lib:  str,
         fluid_lib:      str,
         output_path:    str,
+        sw_exe:         str | None = None,
     ) -> str:
         """
         Run Build followed immediately by Automation.
@@ -124,7 +126,7 @@ class PipingOrchestrator:
             Path of the generated YAML blueprint (for display in the GUI).
         """
         logger.info("[Orchestrator] Starting combined workflow...")
-        yaml_path = self.run_build(output_dir)
+        yaml_path = self.run_build(output_dir, sw_exe)
         self.run_automation(
             port           = port,
             yaml_path      = yaml_path,

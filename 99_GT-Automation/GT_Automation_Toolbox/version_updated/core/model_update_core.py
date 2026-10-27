@@ -37,6 +37,15 @@ def _close_gt_session(gt_app) -> None:
         print("[WARNING] Could not close GT-SUITE application session.")
 
 
+def _replacement_path(file, version_pattern) -> str:
+    """
+    The current model a versioned file is the old copy of: same folder, same
+    name with the `-Vxxxx` token removed (`X-V2026.gtc` -> `X.gtc`).
+    """
+    folder, filename = os.path.split(file)
+    return os.path.join(folder, version_pattern.sub("", filename, count=1))
+
+
 # =============================
 # MAIN FUNCTION (GUI CALLS THIS)
 # =============================
@@ -109,29 +118,33 @@ def run_model_update(
     # ------------------------------------------------------------------
     try:
         # -----------------------------
-        # Delete old version files (UNCHANGED)
+        # Old version files: only queued here
         # -----------------------------
+        # Deleting is irreversible and the old copy is the only recovery
+        # point, so it is removed after its replacement has been converted
+        # successfully (see below), never before.
         version_pattern = re.compile(r"-V(202[4-6]|2[4-6])", re.IGNORECASE)
 
         cleaned_files = []
-        deleted_count = 0
+        pending_deletes = []   # (old_version_file, replacement)
 
         for file in all_files:
             filename = os.path.basename(file)
 
             if version_pattern.search(filename):
-                try:
-                    os.remove(file)
-                    deleted_count += 1
-                except Exception as e:
-                    # Was previously swallowed silently — a failed deletion must
-                    # still show up in the results so it doesn't look like the
-                    # cleanup succeeded when it didn't.
+                replacement = _replacement_path(file, version_pattern)
+                if not os.path.isfile(replacement):
+                    # The old-version file is the only copy: keep it, and let
+                    # the re-save below convert it in place.
                     results.append({
                         "file": file,
-                        "status": "delete_failed",
-                        "error": str(e)
+                        "status": "kept_no_replacement",
+                        "error": f"no {os.path.basename(replacement)} next to it"
                     })
+                    cleaned_files.append(file)
+                    continue
+
+                pending_deletes.append((file, replacement))
             else:
                 cleaned_files.append(file)
 
@@ -185,6 +198,36 @@ def run_model_update(
             # ✅ progress callback to GUI
             if progress_callback:
                 progress_callback(i, total_files, file)
+
+        # -----------------------------
+        # Delete old version files whose replacement converted
+        # -----------------------------
+        converted = {
+            os.path.normcase(os.path.normpath(r["file"]))
+            for r in results if r.get("status") == "updated"
+        }
+        deleted_count = 0
+
+        for file, replacement in pending_deletes:
+            if os.path.normcase(os.path.normpath(replacement)) not in converted:
+                results.append({
+                    "file": file,
+                    "status": "kept_replacement_not_converted",
+                    "error": f"{os.path.basename(replacement)} was not converted"
+                })
+                continue
+
+            try:
+                os.remove(file)
+                deleted_count += 1
+            except Exception as e:
+                # A failed deletion must still show up in the results so it
+                # doesn't look like the cleanup succeeded when it didn't.
+                results.append({
+                    "file": file,
+                    "status": "delete_failed",
+                    "error": str(e)
+                })
 
         # -----------------------------
         # FINAL SUMMARY ENTRY

@@ -328,10 +328,13 @@ class TestDpDeviation:
 
     def test_kv_filters_are_routed_here_too(self, ccc):
         """
-        `FT_KV` shares the hand valve's Cd/XYTable write AND, since its
-        standalone gained a BoundaryFlow inlet (2026-09), its verification.
+        `FT_KV` no longer shares the hand valve's Cd/XYTable write — it writes
+        a `FlowPDropSimple` `VOLREF` instead (2026-09-10) — but it still shares
+        the verification, because its standalone still imposes the Kv at a
+        BoundaryFlow inlet.
         """
-        chosen = ccc.resolve_comparison("FT", {"USER2": [0.0, 49.5]})
+        chosen = ccc.resolve_comparison("FT", {"VOLREF": [49.5]},
+                                        short_name_resolved="FT_KV")
         assert chosen is ccc.calculate_dp_deviation
 
     def test_a_classic_filter_is_still_fitted(self, ccc):

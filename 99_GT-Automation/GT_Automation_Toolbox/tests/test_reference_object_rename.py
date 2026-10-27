@@ -1,33 +1,33 @@
 """
-Giving each component's Cd table a PDM-unique name (added 2026-09-10).
+Giving each component's pressure-loss object a PDM-unique name (added
+2026-09-10).
 
-Both Cd-driven templates — `H_Template-GTC.gtc` and `FT_KV_Template-GTC.gtc` —
-name their objects `Cd-Table` (a `FlowCoefficient`) and `Cd-Table_values` (an
-`XYTable`), so every generated component would carry identically named
-objects. `rename_cd_table_object()` renames the FlowCoefficient to
-`Cd-Table_<PDM>` once the values are written.
+Both Kv templates — `H_Template-GTC.gtc` and `FT_KV_Template-GTC.gtc` — name
+their `FlowPDropSimple` object `CD-Simple`, so every generated hand valve and
+KV filter would otherwise carry an object under that one name.
+`rename_reference_object()` renames it to `CD-Simple_<PDM>` once the value is
+written.
 
-Only that one object is renamed, and that is deliberate. Verified against a
-live GT session and in the saved XML: renaming an object through
-`Object.object_name` makes GT re-point every reference to it — the part's
-`PLOSSREF` and the FlowCoefficient's own `FLOWCOEF` pointer both follow:
+Verified against a live GT session and in the saved XML: renaming an object
+through `Object.object_name` makes GT re-point every reference to it — the
+part's `PLOSSREF` follows.
 
-    before: PLOSSREF='Cd-Table'          FLOWCOEF='Cd-Table_values'
-    after : PLOSSREF='Cd-Table_2412'     FLOWCOEF='Cd-Table_values_2412'
+    before: PLOSSREF='CD-Simple'
+    after : PLOSSREF='CD-Simple_2412'
 
-(the second line is from a probe that renamed both; renaming only the
-FlowCoefficient leaves `FLOWCOEF` pointing at `Cd-Table_values`, which is
-still correct because that object keeps its name.)
+(That was established on the `Cd-Table` pair this file used to cover, where
+the FlowCoefficient's own `FLOWCOEF` pointer followed to the XYTable as well.
+Both templates dropped the pair for `FlowPDropSimple` on the same day.)
 
 Also verified: external sub-assemblies keep their own object namespace, so two
-components' `Cd-Table_values` cannot collide in a parent model — importing
-`H_2412.gtc` and `H_2429.gtc` into one GTM left the parent's object library at
-10 entries, with the sub-assemblies appearing as templates `H_2412` / `H_2429`
-and none of their internals merged in. And `Cd-Table_003.020.0263` is a valid
-object name, so dotted PDMs go in verbatim.
+components' objects cannot collide in a parent model — importing `H_2412.gtc`
+and `H_2429.gtc` into one GTM left the parent's object library at 10 entries,
+with the sub-assemblies appearing as templates `H_2412` / `H_2429` and none of
+their internals merged in. And `CD-Simple_003.020.0263` is a valid object
+name, so dotted PDMs go in verbatim.
 
-Ordering is the one real constraint: the value writes look the objects up by
-their template names, so the rename has to come last.
+Ordering is the one real constraint: the value write looks the object up by
+its template name, so the rename has to come last.
 """
 from types import SimpleNamespace
 
@@ -98,6 +98,7 @@ def run_pressure_loss(ccc, ctx, sheet_name=PDM):
     part = FakePart("Template", "PressureLossConn", {"PLOSSREF": ("Cd-Table", None)})
     objects = [FakeObject("XYTable", "Cd-Table_values"),
                FakeObject("FlowCoefficient", "Cd-Table"),
+               FakeObject("FlowPDropSimple", "CD-Simple"),
                FakeObject("FlowPDropTableRef", "dp_Table")]
 
     ccc.UNITS = UNITS
@@ -112,54 +113,56 @@ def run_pressure_loss(ccc, ctx, sheet_name=PDM):
 
 
 # ======================================================================
-# rename_cd_table_object() on its own
+# rename_reference_object() on its own
 # ======================================================================
 
-class TestRenameCdTableObject:
+class TestRenameReferenceObject:
 
     def _doc(self, ccc, objects=None):
         if objects is None:
-            objects = [FakeObject("FlowCoefficient", "Cd-Table"),
-                       FakeObject("XYTable", "Cd-Table_values")]
+            objects = [FakeObject("FlowPDropSimple", "CD-Simple")]
         ccc.doc_gtc = FakeDoc([], objects)
         return ccc.doc_gtc
 
-    def test_the_flow_coefficient_is_renamed(self, ccc):
+    def _rename(self, ccc, sheet_name=PDM):
+        return ccc.rename_reference_object(sheet_name, *ccc.FLOW_PDROP_SIMPLE_OBJECT)
+
+    def test_the_object_is_renamed(self, ccc):
         doc = self._doc(ccc)
-        assert ccc.rename_cd_table_object(PDM) is True
+        assert self._rename(ccc) is True
 
         names = {k["object_name"] for k in doc.objects.keys()}
-        assert "Cd-Table_2412" in names
-        assert "Cd-Table" not in names
-
-    def test_the_values_table_keeps_its_name(self, ccc):
-        """
-        Deliberate: GT re-points `FLOWCOEF` at whatever the table is called, and
-        external sub-assemblies keep their own namespace, so two components'
-        `Cd-Table_values` never meet.
-        """
-        doc = self._doc(ccc)
-        ccc.rename_cd_table_object(PDM)
-
-        names = {k["object_name"] for k in doc.objects.keys()}
-        assert "Cd-Table_values" in names
+        assert "CD-Simple_2412" in names
+        assert "CD-Simple" not in names
 
     def test_lookup_follows_the_new_name(self, ccc):
         """A rename moves the object for lookups, as it does in GT."""
         doc = self._doc(ccc)
-        ccc.rename_cd_table_object(PDM)
+        self._rename(ccc)
 
-        assert doc.objects.get_object("FlowCoefficient", "Cd-Table_2412") is not None
-        assert doc.objects.get_object("FlowCoefficient", "Cd-Table") is None
+        assert doc.objects.get_object("FlowPDropSimple", "CD-Simple_2412") is not None
+        assert doc.objects.get_object("FlowPDropSimple", "CD-Simple") is None
+
+    def test_the_template_name_is_part_of_the_lookup(self, ccc):
+        """
+        `get_object()` keys on both halves, and the object name alone is not
+        unique across a library — an object of another template under the same
+        name must not be swept up.
+        """
+        doc = self._doc(ccc, objects=[FakeObject("XYTable", "CD-Simple"),
+                                      FakeObject("FlowPDropSimple", "CD-Simple")])
+        self._rename(ccc)
+
+        assert doc.objects.get_object("XYTable", "CD-Simple") is not None
 
     @pytest.mark.parametrize("sheet_name, expected", [
-        ("2412", "Cd-Table_2412"),
-        ("003.020.0263", "Cd-Table_003.020.0263"),   # dots are valid in GT
-        ("1990", "Cd-Table_1990"),
+        ("2412", "CD-Simple_2412"),
+        ("003.020.0263", "CD-Simple_003.020.0263"),   # dots are valid in GT
+        ("1990", "CD-Simple_1990"),
     ])
     def test_the_pdm_goes_in_verbatim(self, ccc, sheet_name, expected):
         doc = self._doc(ccc)
-        ccc.rename_cd_table_object(sheet_name)
+        self._rename(ccc, sheet_name)
 
         assert expected in {k["object_name"] for k in doc.objects.keys()}
 
@@ -168,9 +171,9 @@ class TestRenameCdTableObject:
         Defensive: each component starts from a pristine template, so the
         original name is always there. A second pass must not explode.
         """
-        self._doc(ccc, objects=[FakeObject("XYTable", "Cd-Table_values")])
+        self._doc(ccc, objects=[])
 
-        assert ccc.rename_cd_table_object(PDM) is False
+        assert self._rename(ccc) is False
         assert "not found" in capsys.readouterr().out
 
     def test_a_rejected_name_is_reported_not_raised(self, ccc, capsys):
@@ -178,11 +181,11 @@ class TestRenameCdTableObject:
         class Rejecting:
             """Stands in for an object GT refuses to rename."""
 
-            object_type = "FlowCoefficient"
+            object_type = "FlowPDropSimple"
 
             @property
             def object_name(self):
-                return "Cd-Table"
+                return "CD-Simple"
 
             @object_name.setter
             def object_name(self, value):
@@ -190,7 +193,7 @@ class TestRenameCdTableObject:
 
         ccc.doc_gtc = FakeDoc([], [Rejecting()])
 
-        assert ccc.rename_cd_table_object(PDM) is False
+        assert self._rename(ccc) is False
         assert "Could not rename" in capsys.readouterr().out
 
 
@@ -200,38 +203,58 @@ class TestRenameCdTableObject:
 
 class TestRenameInThePressureLossPath:
 
-    def test_a_hand_valve_gets_a_unique_table(self, ccc, make_ctx_for):
-        run = run_pressure_loss(ccc, make_ctx_for("H"))
-
-        assert "Cd-Table_2412" in run.names
-        assert "Cd-Table" not in run.names
-
-    def test_a_kv_filter_gets_one_too(self, ccc, make_ctx_for):
-        """Both Cd templates carry the same objects and the same clash."""
-        run = run_pressure_loss(ccc, make_ctx_for("FT"), sheet_name="1990")
-
-        assert "Cd-Table_1990" in run.names
-        assert "Cd-Table" not in run.names
-
-    def test_the_values_still_land(self, ccc, make_ctx_for):
+    @pytest.mark.parametrize("short_name, sheet_name", [
+        ("H", PDM),
+        ("FT", "1990"),
+    ])
+    def test_both_kv_components_rename_their_object(
+            self, ccc, make_ctx_for, short_name, sheet_name):
         """
-        The ordering constraint: the writes resolve the objects by their
-        template names, so renaming first would break them.
+        Same object, same clash: both Kv templates name it `CD-Simple`, so
+        every generated hand valve and filter would carry that one name.
+        """
+        run = run_pressure_loss(ccc, make_ctx_for(short_name),
+                                sheet_name=sheet_name)
+
+        assert f"CD-Simple_{sheet_name}" in run.names
+        assert "CD-Simple" not in run.names
+
+    @pytest.mark.parametrize("short_name, sheet_name", [
+        ("H", PDM),
+        ("FT", "1990"),
+    ])
+    def test_the_cd_pair_is_left_alone(self, ccc, make_ctx_for,
+                                       short_name, sheet_name):
+        """
+        Guard for the test above: the stand-in template still offers the Cd
+        pair, so a component that reached the old hand-valve path would rename
+        those instead and the assertion above could not tell the difference.
+        """
+        run = run_pressure_loss(ccc, make_ctx_for(short_name),
+                                sheet_name=sheet_name)
+
+        assert "Cd-Table" in run.names
+        assert "Cd-Table_values" in run.names
+        assert f"Cd-Table_{sheet_name}" not in run.names
+
+    def test_the_value_still_lands(self, ccc, make_ctx_for):
+        """
+        The ordering constraint: the write resolves the object by its template
+        name, so renaming first would break it.
         """
         run = run_pressure_loss(ccc, make_ctx_for("H"))
-        xytable, flowcoeff = run.objects[0], run.objects[1]
+        simple = next(o for o in run.objects
+                      if o.object_type == "FlowPDropSimple")
 
-        assert xytable.attribute_values.written["USER1"][0] == [0.0, 1.0]
-        assert xytable.attribute_values.written["USER2"][0] == [0.0, pytest.approx(KVS)]
-        assert flowcoeff.attribute_values.written["VREFDIA"][0] == [25]
+        assert simple.attribute_values.written["VOLREF"][0] == [pytest.approx(KVS)]
 
     def test_ploss_data_is_still_returned(self, ccc, make_ctx_for):
         run = run_pressure_loss(ccc, make_ctx_for("H"))
-        assert run.result["USER2"] == [0.0, pytest.approx(KVS)]
+        assert run.result == {"VOLREF": [pytest.approx(KVS)]}
 
     def test_a_classic_filter_is_not_renamed(self, ccc, make_ctx_for):
         """
-        The Δp/flow route writes a `FlowPDropTableRef` and has no Cd objects to
+        The Δp/flow route writes a `FlowPDropTableRef` and has no object to
         make unique — its `dp_Table` is referenced through PLOSSREF per
         component in the same way, but nothing here touches it.
         """
@@ -239,8 +262,8 @@ class TestRenameInThePressureLossPath:
                                 sheet_name="003.037.0013")
 
         assert "dp_Table" in run.names
-        assert "Cd-Table" in run.names            # untouched, not renamed
-        assert "Cd-Table_003.037.0013" not in run.names
+        assert "CD-Simple" in run.names           # untouched, not renamed
+        assert "CD-Simple_003.037.0013" not in run.names
 
     def test_a_failed_value_write_skips_the_rename(self, ccc, make_ctx_for):
         """
@@ -251,5 +274,5 @@ class TestRenameInThePressureLossPath:
         run = run_pressure_loss(ccc, ctx)
 
         assert run.result is None
-        assert "Cd-Table" in run.names
-        assert "Cd-Table_2412" not in run.names
+        assert "CD-Simple" in run.names
+        assert f"CD-Simple_{PDM}" not in run.names

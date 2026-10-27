@@ -9,6 +9,7 @@ from openpyxl import Workbook, load_workbook # for ExtractData
 from openpyxl.styles import PatternFill # for ExtractData
 import gc
 import re
+import socket
 
 from toolbox import excel_cache
 from toolbox.progress import OperationCancelled
@@ -219,9 +220,12 @@ def _designation_to_mm(token):
         digits = text[2:].strip(" -")
 
         try:
-            key = "DN" + str(int(float(digits)))
+            size = float(digits)
         except ValueError:
             return None
+
+        # Only a whole nominal size may hit the table: int() would map DN2.4 to DN2.
+        key = "DN" + str(int(size)) if size.is_integer() else None
 
         if key in DN_TO_MM:
             return DN_TO_MM[key]
@@ -237,9 +241,12 @@ def _designation_to_mm(token):
         digits = text[2:].strip(" -")
 
         try:
-            key = "OD" + str(int(float(digits)))
+            size = float(digits)
         except ValueError:
             return None
+
+        # A fractional tube size must not resolve through its truncated entry.
+        key = "OD" + str(int(size)) if size.is_integer() else None
 
         if key not in OD_TO_MM:
             print(f"[WARNING] No bore listed for tube size {token.strip()!r}")
@@ -353,11 +360,13 @@ def convert_dn_to_mm(value):
 
 
 class ProcessingContext:
-    def __init__(self, df, mapping_path, short_name, units):
+    def __init__(self, df, mapping_path, short_name, units, doc=None):
         self.df = df
         self.mapping_path = mapping_path
         self.short_name = short_name
         self.units = units
+        # The document whose parts are being processed (GTC or GTM stage).
+        self.doc = doc
         
         
 # ==========================================================
@@ -686,11 +695,6 @@ def call_variable_mapping(ctx, attribute_names):
     attributes = {}
     units = {}
 
-    # Once per call, not per attribute: uses_cd_table() scans the sheet for an
-    # FT component, and this function runs 12-13x per component. Values that
-    # go into a Cd XYTable carry no unit of their own (see below).
-    cd_table_component = uses_cd_table(ctx)
-
     # =========================
     # TABLE VARIABLES
     # =========================
@@ -756,12 +760,6 @@ def call_variable_mapping(ctx, attribute_names):
             # =========================
             # UNIT HANDLING (SAFE)
             # =========================
-
-            # SPECIAL CASE: XY tables
-            if cd_table_component:
-                units[gt] = ctx.units['No Unit']
-                print(f"[DEBUG] Cd-table component → No Unit for {gt}")
-                continue
 
             # SPECIAL CASE: size designations carry no unit (DN15, G 1/2)
             if is_size_designation(value):
@@ -1134,7 +1132,9 @@ def process_pipe_inlet(part_name, object_name, sheet_name, ctx):
         
 def process_pipe_outlet(part_name, object_name, sheet_name, ctx):
 
-    part = doc_gtm.parts.get_part(part_name)
+    # The stage's own document: the module-level doc_gtm can still hold the
+    # previous component's GTM while the GTC stage runs.
+    part = ctx.doc.parts.get_part(part_name)
 
     if part is None:
         print(f"PipeOutlet part not found: {part_name}")
@@ -1323,7 +1323,7 @@ def sheet_has_kv_table(df):
 
     Both decisions that depend on the shape call this one function — the
     template routing (resolve_short_name, reading the workbook) and the part
-    processing (uses_cd_table, reading ctx.df) — so they cannot disagree.
+    processing (is_kv_driven, reading ctx.df) — so they cannot disagree.
     """
     probe = ProcessingContext(df=df, mapping_path=None, short_name=None, units=None)
 
@@ -1335,13 +1335,30 @@ def sheet_has_kv_table(df):
     return any(get_excel_table(probe, label)[0] for label in KV_TABLE_LABELS)
 
 
-def uses_cd_table(ctx):
-    """
-    True when this component's characteristic goes into the template's Cd
-    XYTable (`Cd-Table_values`) rather than a `FlowPDropTableRef`.
+# The template pair a lift/Kv filter is built from. It is a TEMPLATE name,
+# never a component identity - see resolve_short_name(). Shared by the routing
+# that picks the templates and the comparison that has to know which was used.
+FT_KV_TEMPLATE = "FT_KV"
 
-    Hand valves always do. Filters do when their sheet carries a lift/Kv
-    table — the same condition that routed them onto the FT_KV templates.
+
+def is_kv_driven(ctx):
+    """
+    True when this component's characteristic IS a Kv: hand valves always, and
+    filters whose sheet carries a lift/Kv table instead of a Δp/flow curve.
+
+    One predicate governs everything that follows from that — which object the
+    value is written into (`FlowPDropSimple`), which mapping row is read
+    (`ValveFlowRate`), and how the component is verified (its Kv imposed at
+    the standalone's inlet, the drop measured against 1 bar).
+
+    It used to be three. `H` wrote a `FlowCoefficient` + `XYTable` pair,
+    `FT_KV` a `FlowPDropSimple`, and this was the union of the two. Both
+    templates now carry the single `FlowPDropSimple`, so the distinction has
+    no referent left.
+
+    For a filter this reads the sheet, so it is the same detector the template
+    routing used (`resolve_short_name` -> FT_KV_TEMPLATE): the object written
+    and the template opened cannot disagree.
     """
     if ctx.short_name == "H":
         return True
@@ -1349,36 +1366,77 @@ def uses_cd_table(ctx):
     return ctx.short_name == "FT" and sheet_has_kv_table(ctx.df)
 
 
-def rename_cd_table_object(sheet_name):
+# The whole pressure-loss reference of both Kv templates: one FlowPDropSimple
+# object, spelled `CD-Simple` in the file. The lookup is case-sensitive, so
+# this matches the templates exactly (`CD-`, not `Cd-`).
+FLOW_PDROP_SIMPLE_OBJECT = ("FlowPDropSimple", "CD-Simple")
+
+
+def report_object_library():
     """
-    Give this component's Cd table a PDM-unique name: `Cd-Table_<PDM>`.
+    Log what the GTC's object library actually holds.
 
-    The template calls it `Cd-Table`, so every generated component would
-    otherwise carry an identically named object.
-
-    Only this one object needs renaming. GT re-points the references itself —
-    the part's `PLOSSREF` follows the rename, and so does this object's own
-    `FLOWCOEF` pointer to `Cd-Table_values` (verified in a live session and in
-    the saved XML), so the values table stays reachable under its own name.
-
-    Must be called AFTER the values are written, because those writes look the
-    objects up by their template names.
+    Called when a pressure-loss reference will not resolve. The lookup keys are
+    a GT template name plus an object name and both come from the template
+    file, so a miss almost always means the template moved on without the code
+    — worth one readable line rather than a bare `None` two frames up.
     """
-    obj = doc_gtc.objects.get_object("FlowCoefficient", "Cd-Table")
+    def describe(key):
+        # `key['object_name']` is the proven shape (process_switch() reads the
+        # library the same way). The template half is only wanted for the log,
+        # so it degrades to the object name alone rather than losing the line.
+        try:
+            return f"{key['template_name']}:{key['object_name']}"
+        except Exception:
+            return str(key.get("object_name", key))
+
+    try:
+        entries = sorted(describe(key) for key in doc_gtc.objects.keys())
+    except Exception as e:
+        print(f"[DEBUG] Could not list the object library: {e}")
+        return
+
+    print(f"[DEBUG] object library holds: {', '.join(entries)}")
+
+
+def rename_reference_object(sheet_name, template_name, base):
+    """
+    Give this component's pressure-loss object a PDM-unique name, so that
+    every generated component does not carry the template's name for it.
+
+    GT re-points every reference itself, verified live and in the saved XML —
+    the part's `PLOSSREF` follows:
+
+        before: PLOSSREF='CD-Simple'
+        after : PLOSSREF='CD-Simple_2412'
+
+    Worth doing even though components are used as EXTERNAL sub-assemblies,
+    whose objects stay encapsulated: importing two hand valves into one GTM
+    left the parent's object library untouched, so the names could not have
+    met that way. But the parent's object view does not show nested content
+    either, so that observation cannot distinguish "separate namespaces" from
+    "not displayed", and a workflow that flattened a component into its parent
+    would make two `CD-Simple` collide — silently, both valves then sharing
+    one Kv. A unique name costs one rename.
+
+    Must be called AFTER the value is written, because that write looks the
+    object up by its template name.
+    """
+    obj = doc_gtc.objects.get_object(template_name, base)
 
     if obj is None:
-        print("[WARNING] Cd-Table not found - already renamed?")
+        print(f"[WARNING] {base} not found - already renamed?")
         return False
 
-    new_name = f"Cd-Table_{sheet_name}"
+    new_name = f"{base}_{sheet_name}"
 
     try:
         obj.object_name = new_name
     except Exception as e:
-        print(f"[ERROR] Could not rename Cd-Table to {new_name}: {e}")
+        print(f"[ERROR] Could not rename {base} to {new_name}: {e}")
         return False
 
-    print(f"[DEBUG] Cd-Table renamed to {new_name}")
+    print(f"[DEBUG] {base} renamed to {new_name}")
 
     return True
 
@@ -1405,20 +1463,26 @@ def process_pressure_loss_conn(part_name, object_name, sheet_name, ctx):
     # ==================================================
     # OBJECT SELECTION
     # ==================================================
-    if uses_cd_table(ctx):
-        xytable_obj = doc_gtc.objects.get_object("XYTable", "Cd-Table_values")
+    simple_obj = None
+    ref_obj = None
 
-        if xytable_obj is None:
-            print("[ERROR] XYTable object not found")
+    if is_kv_driven(ctx):
+        simple_obj = doc_gtc.objects.get_object(*FLOW_PDROP_SIMPLE_OBJECT)
+
+        if simple_obj is None:
+            print("[ERROR] FlowPDropSimple object not found:"
+                  f" {FLOW_PDROP_SIMPLE_OBJECT[1]}")
+            report_object_library()
             return None
 
-        print("[DEBUG] Using XYTable object")
+        print("[DEBUG] Using FlowPDropSimple object")
 
     else:
         ref_obj = doc_gtc.objects.get_object("FlowPDropTableRef", ref)
 
         if ref_obj is None:
             print(f"[ERROR] FlowPDropTableRef not found: {ref}")
+            report_object_library()
             return None
 
         print("[DEBUG] Using FlowPDropTableRef object")
@@ -1426,10 +1490,10 @@ def process_pressure_loss_conn(part_name, object_name, sheet_name, ctx):
     # ==================================================
     # SELECT MAPPING
     # ==================================================
-    # The Cd-table check comes first: it covers H, and the FT sheets that
-    # carry a lift/Kv table instead of the Δp/flow columns FlowRateFilter
-    # would look for.
-    if uses_cd_table(ctx):
+    # The Kv check comes first: it covers H, and the FT sheets that carry a
+    # lift/Kv table instead of the Δp/flow columns FlowRateFilter would look
+    # for. Both read the same row into the same object.
+    if is_kv_driven(ctx):
         attribute_names = ["ValveFlowRate"]
 
     elif ctx.short_name == "F":
@@ -1461,78 +1525,41 @@ def process_pressure_loss_conn(part_name, object_name, sheet_name, ctx):
     try:
 
         # ==================================================
-        # Cd XYTable WRITE (H, and FT with a lift/Kv sheet)
+        # FlowPDropSimple WRITE (H, and FT with a lift/Kv sheet)
         # ==================================================
-        if uses_cd_table(ctx):
+        # One number, not a curve: VOLREF is the flow at which the object's
+        # reference pressure drop is measured, and Kv IS that flow at 1 bar.
+        # DPREF and RHOREF stay as the template ships them - for a Kv the
+        # reference drop is always 1 bar, so the template is the right owner.
+        # No VREFDIA either: this object derives its orifice area from VOLREF
+        # alone, which is the whole point of moving off FlowCoefficient.
+        if is_kv_driven(ctx):
 
-            # -------------------------
-            # VREFDIA
-            # -------------------------
+            kv = resolve_reference_kv(ctx, attributes)
 
-            try:
-                attr_refdia, _ = call_variable_mapping(ctx, ["ValveReferenceDia"])
-            
-                if attr_refdia and "VREFDIA" in attr_refdia:
-            
-                    value = attr_refdia["VREFDIA"][0]
-            
-                else:
-                    print("[DEBUG] No mapping for VREFDIA → fallback to 'Reference Diameter'")
-                    value, _ = get_excel_single(ctx, "Reference Diameter")
-            
-                if value is None:
-                    print("[WARNING] No VREFDIA value found")
-            
-                else:
-                    val_mm = convert_dn_to_mm(value)
-                    if val_mm is not None:
-                        value = val_mm
-            
-                    flowcoeff_obj = doc_gtc.objects.get_object("FlowCoefficient", "Cd-Table")
-            
-                    if flowcoeff_obj is None:
-                        print("[ERROR] FlowCoefficient 'Cd-Table' not found")
-                    else:
-                        print(f"[DEBUG] Writing VREFDIA: {value} mm")
-            
-                        flowcoeff_obj.attribute_values['VREFDIA'].set_value([value], UNITS['mm'])
-            
-                        print("[SUCCESS] VREFDIA written")
-            
-            except Exception as e:
-                print(f"[ERROR] Failed setting VREFDIA: {e}")
-
-            # -------------------------
-            # XY TABLE WRITE
-            # -------------------------
-            print("[DEBUG] Writing XYTable USER1 / USER2")
-
-            VLift = attributes.get("USER1")
-            Kv    = attributes.get("USER2")
-
-            if VLift is None or Kv is None:
-                print("[ERROR] USER1 or USER2 missing")
+            if kv is None:
                 return None
 
+            warn_if_curve_is_discarded(attributes)
+
             try:
-                VLift = [float(x) for x in VLift]
-                Kv    = [float(x) for x in Kv]
-
-                xytable_obj.attribute_values['USER1'].set_value(VLift)
-                xytable_obj.attribute_values['USER2'].set_value(Kv)
-
-                print(f"[DEBUG] USER1 sample: {VLift[:3]}")
-                print(f"[DEBUG] USER2 sample: {Kv[:3]}")
-                print("[SUCCESS] XYTable written")
+                simple_obj.attribute_values['VOLREF'].set_value(
+                    [kv], UNITS[INLET_FLOW_UNIT])
 
             except Exception as e:
-                print(f"[ERROR] XYTable write failed: {e}")
+                print(f"[ERROR] VOLREF write failed: {e}")
                 return None
 
-            # Last, so the lookups above still find the template names.
-            rename_cd_table_object(sheet_name)
+            print(f"[SUCCESS] VOLREF written: {kv} {INLET_FLOW_UNIT}")
 
-            return attributes  # ploss_data
+            # Last, so the lookup above still finds the template name.
+            rename_reference_object(sheet_name, *FLOW_PDROP_SIMPLE_OBJECT)
+
+            # The Kv, under the name it was written as. process_boundary_flow()
+            # reads it back to impose the same number on the standalone inlet,
+            # so the imposed flow and the object's reference flow are one value
+            # from one place and cannot drift apart.
+            return {"VOLREF": [kv]}
 
         # ==================================================
         # STANDARD CASE
@@ -1696,27 +1723,49 @@ INLET_FLOW_ATTRIBUTE = "FLOW"
 INLET_FLOW_UNIT = "m^3/h"
 
 
-def resolve_hand_valve_kv(ctx):
-    """
-    The Kv to impose on the standalone's inlet, in m³/h.
+# Where the fully open Kv can be found, in the order the sources are tried.
+# `USER2` is the hand valve's XY-table ordinate; `VOLREF` is the KV filter's
+# FlowPDropSimple reference flow. Both are written by the GTC stage and both
+# hold the Kv in m^3/h.
+KV_KEYS = ("USER2", "VOLREF")
 
-    The LAST entry of the lift/Kv table — the fully open valve — which is the
-    same value `calculate_dp_deviation()` expects the model to reproduce as a
-    1 bar drop. Prefers the table the GTC stage already wrote (`ctx.ploss_data`)
-    and falls back to re-reading the sheet.
+
+def resolve_reference_kv(ctx, attributes=None):
+    """
+    The component's fully open Kv, in m³/h — one value, one place.
+
+    Two callers need it and must agree: the GTC stage writes it into the model
+    (a hand valve's XY table, a KV filter's `VOLREF`), and the GTM stage
+    imposes it on the standalone's inlet, where `calculate_dp_deviation()` then
+    expects the model to answer with a 1 bar drop. A disagreement between the
+    two would not fail — it would quietly report a deviation that is really
+    just the ratio of two different Kv values.
+
+    It is the LAST entry of the lift/Kv table: shut → fully open, and Kv is
+    defined at fully open. Sources, in order: a table already resolved by the
+    caller, then the one the GTC stage handed on (`ctx.ploss_data`), then the
+    sheet.
     """
     values = None
-    ploss = getattr(ctx, "ploss_data", None)
 
-    if ploss:
-        values = ploss.get("USER2")
+    for source in (attributes, getattr(ctx, "ploss_data", None)):
+        if not source:
+            continue
+
+        for key in KV_KEYS:
+            if source.get(key):
+                values = source[key]
+                break
+
+        if values:
+            break
 
     if not values:
-        attributes, _ = call_variable_mapping(ctx, ["ValveFlowRate"])
-        values = attributes.get("USER2") if attributes else None
+        mapped, _ = call_variable_mapping(ctx, ["ValveFlowRate"])
+        values = mapped.get("USER2") if mapped else None
 
     if not values:
-        print("[ERROR] No Kv table - cannot impose the inlet flow")
+        print("[ERROR] No Kv table - cannot resolve the reference Kv")
         return None
 
     try:
@@ -1732,6 +1781,25 @@ def resolve_hand_valve_kv(ctx):
     return kv
 
 
+def warn_if_curve_is_discarded(attributes):
+    """
+    Say so when a lift/Kv sheet carries more than the shut and fully open rows.
+
+    `FlowPDropSimple` is a single operating point, so anything between them is
+    dropped. Every sheet in the database today — filter and hand valve alike —
+    is exactly those two rows, and neither template has anything left to drive
+    a lift axis with: the hand valve's `SignalGenerator` and `ActuatorConn`
+    parts went when it moved off the Cd table, leaving both templates a plain
+    flow path. A sheet that grows a real curve should still not lose it in
+    silence.
+    """
+    lift = attributes.get("USER1") or []
+
+    if len(lift) > 2:
+        print(f"[WARNING] Kv table has {len(lift)} rows; FlowPDropSimple takes"
+              " a single point, so only the fully open Kv is used")
+
+
 def process_boundary_flow(part_name, object_name, sheet_name, ctx):
     """
     Impose the valve's Kv as the standalone's inlet volumetric flow rate.
@@ -1742,13 +1810,15 @@ def process_boundary_flow(part_name, object_name, sheet_name, ctx):
     the definition of Kv. That removes the pipes from the comparison, since
     the drop is read across the component's own part.
 
-    `uses_cd_table()` is exactly the right set: hand valves always, and the
-    filters whose sheet carries a lift/Kv table (`FT_KV`). Both standalones
-    now have a `BoundaryFlow` inlet — a classic `FT` keeps its
-    `BoundaryPressure` one, whose object is not named `Inlet`, so the
-    dispatcher never reaches this function for it.
+    `is_kv_driven()` is exactly the right set: hand valves always, and the
+    filters whose sheet carries a lift/Kv table (`FT_KV`). The two write their
+    Kv into different objects — an XY table and a `FlowPDropSimple` — but they
+    are excited and read identically, which is why this is the one place that
+    still treats them as one kind. Both standalones have a `BoundaryFlow`
+    inlet; a classic `FT` keeps its `BoundaryPressure` one, whose object is not
+    named `Inlet`, so the dispatcher never reaches this function for it.
     """
-    if not uses_cd_table(ctx):
+    if not is_kv_driven(ctx):
         return
 
     part = doc_gtm.parts.get_part(part_name)
@@ -1757,7 +1827,7 @@ def process_boundary_flow(part_name, object_name, sheet_name, ctx):
         print(f"[ERROR] BoundaryFlow part not found: {part_name}")
         return
 
-    kv = resolve_hand_valve_kv(ctx)
+    kv = resolve_reference_kv(ctx)
 
     if kv is None:
         return
@@ -2096,8 +2166,8 @@ def resolve_short_name(ExcelFile, sheet_name, short_name):
     # from the FT_KV templates — the Cd XYTable pair, same as a hand valve.
     if short_name == "FT":
         if sheet_has_kv_table(df_local):
-            print("FT → FT_KV detected → using FT_KV template")
-            return "FT_KV"
+            print(f"FT → {FT_KV_TEMPLATE} detected → using {FT_KV_TEMPLATE} template")
+            return FT_KV_TEMPLATE
         return short_name
 
     first_column = df_local.iloc[:, 0]
@@ -2144,7 +2214,7 @@ def creating_gtc_model(ExcelFile, sheet_name, component_type, short_name, variab
         short_name=short_name,
         units=UNITS
     )
-    
+
 
 
     # ========================
@@ -2175,7 +2245,8 @@ def creating_gtc_model(ExcelFile, sheet_name, component_type, short_name, variab
         raise RuntimeError(f"Failed to open GTC template: {GTCmodel}")
 
     print("GTC successfully opened")
-    
+    ctx.doc = doc_gtc
+
     if doc_gtm is None:
         doc_gtm=doc_gtc
 
@@ -2330,7 +2401,8 @@ def process_gtm_model(gtc_file, sheet_name, path_01, ExcelFile,
         df=df_local,
         mapping_path=variable_mapping_path,
         short_name=short_name,
-        units=UNITS)
+        units=UNITS,
+        doc=doc_gtm)
     ctx.gtc_file = gtc_file
     # The GTM part loop passes only (part_name, object_name, sheet_name, ctx),
     # so the Kv table the GTC stage produced rides along on the context - same
@@ -3005,7 +3077,7 @@ prefix_comparison = {
     
     }
 
-def resolve_comparison(short_name, ploss_data=None):
+def resolve_comparison(short_name, ploss_data=None, short_name_resolved=None):
     """
     Pick the post-simulation comparison for a component.
 
@@ -3013,17 +3085,36 @@ def resolve_comparison(short_name, ploss_data=None):
     shapes: the Δp/flow sheet is fitted (`calculate_KVs_from_pressure_loss`),
     while the lift/Kv sheet is verified the hand-valve way — its Kv imposed as
     the inlet flow, and the drop it produces measured against 1 bar
-    (`calculate_dp_deviation`). `USER2` in `ploss_data` is the signal: it is
-    written only by the Cd XYTable path, i.e. only for the FT_KV variant.
+    (`calculate_dp_deviation`).
+
+    `short_name_resolved` is what separates them: `resolve_short_name()`
+    already decided the shape when it picked the templates, so asking it again
+    here cannot disagree with what was built. It used to be inferred from a
+    `USER2` key in `ploss_data`, which is what the Cd XYTable write happened to
+    return — an indirection that broke the moment the FT_KV write stopped
+    producing that key.
+
+    A KV filter that produced no `ploss_data` had nothing written into its
+    `VOLREF`, so there is no Kv to have imposed and nothing to compare: that
+    returns None (NOT VERIFIED) rather than falling through to a Δp/flow fit
+    the sheet has no columns for.
+
+    `short_name_resolved` may also be "BV" for a PV/SV realized as a ball
+    valve. That is a template choice only — the comparison still follows the
+    component's own identity, so nothing keys on it.
     """
-    if short_name == "FT" and ploss_data and "USER2" in ploss_data:
+    if short_name == "FT" and short_name_resolved == FT_KV_TEMPLATE:
+        if not ploss_data:
+            print("[ERROR] KV filter has no written Kv - nothing to compare")
+            return None
+
         return calculate_dp_deviation
 
     return prefix_comparison.get(short_name)
 
 
 # Extracting simulation results and compare to the provided supplier data in excel    
-def extracting_data(sheet_name, path_01, ExcelFile, port_post, short_name, progress_callback=None, current=None, total=None, port_ise=None, variable_mapping_path=None, ploss_data=None):
+def extracting_data(sheet_name, path_01, ExcelFile, port_post, short_name, progress_callback=None, current=None, total=None, port_ise=None, variable_mapping_path=None, ploss_data=None, short_name_resolved=None):
 
     try:
         try:
@@ -3045,6 +3136,10 @@ def extracting_data(sheet_name, path_01, ExcelFile, port_post, short_name, progr
             if glx_file.endswith(".err"):
                 print(f"Simulation error in '{glx_file}'")
                 create_excel(sheet, sheet_name, book, None, True)
+                # The sheet got its red row; the popup has to hear about it
+                # too, or a failed simulation is simply missing from the
+                # report while every other outcome is listed.
+                save_result(supplier_name, sheet_name, short_name, GENERAL_ERROR)
                 break
 
             elif glx_file.startswith(short_name) and glx_file.endswith('.glx'):
@@ -3066,7 +3161,8 @@ def extracting_data(sheet_name, path_01, ExcelFile, port_post, short_name, progr
                     port_post,
                     port_ise, 
                     variable_mapping_path,
-                    ploss_data = ploss_data
+                    ploss_data = ploss_data,
+                    short_name_resolved = short_name_resolved
                 )
 
     except OperationCancelled:
@@ -3083,6 +3179,7 @@ def extracting_data(sheet_name, path_01, ExcelFile, port_post, short_name, progr
 
 # Written into the result column when a comparison could not be computed.
 NOT_VERIFIED = "NOT VERIFIED"
+GENERAL_ERROR = "GENERAL ERROR"   # the simulation itself failed (.err file)
 
 # Result-column fill colours.
 _FILL_FAIL         = "FF0000"   # > 5 % deviation, or a simulation .err file
@@ -3144,7 +3241,7 @@ def create_excel(sheet, PDM, book, relative_error = None, is_warning=False):
         new_row = [PDM, supplier_name]
         new_row_index = sheet.max_row + 1
         if is_warning:
-            new_row.append("GENERAL ERROR")
+            new_row.append(GENERAL_ERROR)
             sheet.append(new_row)
             _fill_cells(sheet, new_row_index, _FILL_FAIL)
         elif relative_error is None:
@@ -3164,7 +3261,7 @@ def create_excel(sheet, PDM, book, relative_error = None, is_warning=False):
         #sheet.sort.sort_range = sheet.dimensions  # Sort the sheet
     book.save(simulation_result_excel)
 
-def process_glx_file(glx_file, sheet_name, ExcelFile, sheet, book, short_name,port_post, port_ise, variable_mapping_path,ploss_data=None): # extracting the simulation result data and calculate the relative error
+def process_glx_file(glx_file, sheet_name, ExcelFile, sheet, book, short_name,port_post, port_ise, variable_mapping_path,ploss_data=None, short_name_resolved=None): # extracting the simulation result data and calculate the relative error
    
     # Extracting the datas 
 
@@ -3194,7 +3291,15 @@ def process_glx_file(glx_file, sheet_name, ExcelFile, sheet, book, short_name,po
         # Call the appropriate function based on the prefix
         # For example for Proportional Valve, we want to calculate the relative error for KVs value only
 
-        comparison = resolve_comparison(short_name, ploss_data)
+        comparison = resolve_comparison(short_name, ploss_data,
+                                        short_name_resolved)
+
+        # No comparison IS a result - NOT VERIFIED - and has to reach both the
+        # sheet and the popup as one. Left unassigned, the create_excel() call
+        # below raised UnboundLocalError, which extracting_data()'s blanket
+        # handler swallowed as "Extraction error": no row, no popup entry, the
+        # component simply missing from the report.
+        relative_error = None
 
         if comparison is not None:
             relative_error = comparison(case_rlts, PDM, ExcelFile, variable_mapping_path, short_name, ploss_data)
@@ -3351,7 +3456,8 @@ def creating_model_sequence(short_name, component_type, variable_mapping_path, p
                 total,
                 port_ise,
                 variable_mapping_path,
-                ploss_data=ploss_data
+                ploss_data=ploss_data,
+                short_name_resolved=short_name_resolved
             )
 
 
@@ -3433,6 +3539,57 @@ component_types = {
 ################################################################################################################################################################
 #%%   Main
 ################################################################################################################################################################
+
+GATEWAY_RETRY_TIMEOUT = 60   # seconds to wait for a half-started GT-ISE to listen
+
+
+def _wait_for_port(port, timeout, interval=1.0) -> bool:
+    """True once something accepts connections on localhost:port, within `timeout`."""
+    deadline = time.time() + timeout
+    while True:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=1):
+                return True
+        except OSError:
+            pass
+        if time.time() >= deadline:
+            return False
+        time.sleep(interval)
+
+
+def _start_ise(Application, port):
+    """
+    Start (or attach to) GT-ISE, surviving the vendor's one-shot gateway connect.
+
+    `get_instance()` launches GT-ISE and connects exactly once after it prints
+    `GATEWAY_PORT=`, which can be before the gateway is ready - a cold start
+    then raises although the instance it launched is fine. Waiting for the port
+    to accept connections before retrying makes the retry very likely to attach
+    to that instance instead of launching another.
+
+    That is a likelihood, not a guarantee: `get_instance()` launches a new
+    instance whenever its own gateway handshake fails, even on an open port.
+    And when it raises, we never receive a handle, so an instance it launched
+    cannot be closed from here. The final error therefore says so, rather than
+    leaving a licence seat held silently.
+    """
+    orphan_note = (
+        f" - a GT-ISE launched by the failed start-up may still be running on "
+        f"port {port} and holding a licence seat; close it "
+        f"(netstat -ano | findstr {port}) before running again."
+    )
+    try:
+        return Application.get_instance(application_type='gtise', port=port)
+    except RuntimeError as first_error:
+        print(f"[INIT] GT-ISE gateway not ready ({first_error}); "
+              f"waiting up to {GATEWAY_RETRY_TIMEOUT} s for port {port}...")
+        if not _wait_for_port(port, GATEWAY_RETRY_TIMEOUT):
+            raise RuntimeError(f"{first_error}{orphan_note}") from first_error
+        try:
+            return Application.get_instance(application_type='gtise', port=port)
+        except RuntimeError as second_error:
+            raise RuntimeError(f"{second_error}{orphan_note}") from second_error
+
 
 def _close_gt_sessions(ise_app_ref, post_app_ref) -> None:
     """
@@ -3519,31 +3676,32 @@ def run_model_generation(root_dir, comp_numbers, overwrite,
     from gtisoft.core.application import Application
 
     global ise_app, post_app, app
-    
-    print("[INIT] Starting GT ISE...")
-    ise_app = Application.get_instance(application_type='gtise', port=port_ise)
-    
-    print("[INIT] Starting GT POST (attached to ISE)...")
-    post_app = Application.get_instance(
-        application_type='gtpost',
-        port=port_post,
-        from_application=ise_app
-    )
-    
-    # existing code uses "app" → point it to ISE
-    app = ise_app
-
-    UNITS = app.gtt.units
-    UNIT_CATEGORIES = app.gtt.unit_categories
+    ise_app = post_app = None
 
     # ------------------------------------------------------------------
-    # Everything below must run inside try/finally: any exception raised
-    # while walking the database or generating a component must still
-    # close the GT-ISE/GT-POST session — otherwise it keeps a license
-    # seat occupied when another tool (e.g. Write Results) tries to
-    # start its own GT-SUITE session next.
+    # Everything below, the session acquisition included, must run inside
+    # try/finally: any exception raised while starting POST, walking the
+    # database or generating a component must still close the GT-ISE/GT-POST
+    # session - otherwise it keeps a license seat occupied when another tool
+    # (e.g. Write Results) tries to start its own GT-SUITE session next.
     # ------------------------------------------------------------------
     try:
+        print("[INIT] Starting GT ISE...")
+        ise_app = _start_ise(Application, port_ise)
+
+        print("[INIT] Starting GT POST (attached to ISE)...")
+        post_app = Application.get_instance(
+            application_type='gtpost',
+            port=port_post,
+            from_application=ise_app
+        )
+
+        # existing code uses "app" → point it to ISE
+        app = ise_app
+
+        UNITS = app.gtt.units
+        UNIT_CATEGORIES = app.gtt.unit_categories
+
         # =============================
         # CALCULATE TOTAL WORKLOAD
         # =============================

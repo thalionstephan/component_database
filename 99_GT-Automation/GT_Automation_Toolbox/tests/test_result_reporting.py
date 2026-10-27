@@ -219,11 +219,31 @@ class TestProcessGlxFileIntegration:
         yield ws, book
         core.results_list.clear()
 
-    def _run(self, ws, book, short_name="PV"):
+    def _run(self, ws, book, short_name="PV", **kwargs):
         core.process_glx_file(
             "PV_007-001-0001.glx", "007.001.0001", "supplier.xlsx",
-            ws, book, short_name, 25335, 25333, "mapping.xlsx",
+            ws, book, short_name, 25335, 25333, "mapping.xlsx", **kwargs,
         )
+
+    def test_no_comparison_at_all_is_not_verified(self, wired):
+        """
+        `resolve_comparison()` returning None - a component type without one,
+        or a KV filter whose write produced no ploss_data. Before this,
+        `relative_error` was never assigned on that branch and the call below
+        raised UnboundLocalError, swallowed upstream as "Extraction error": the
+        component vanished from both the sheet and the popup.
+        """
+        ws, book = wired
+        self._run(ws, book, short_name="WD")          # WD has no comparison
+        assert value_of(ws) == NOT_VERIFIED
+        assert core.results_list[-1]["error"] == NOT_VERIFIED
+
+    def test_kv_filter_without_ploss_data_is_not_verified(self, wired):
+        ws, book = wired
+        self._run(ws, book, short_name="FT", ploss_data=None,
+                  short_name_resolved="FT_KV")
+        assert value_of(ws) == NOT_VERIFIED
+        assert core.results_list[-1]["error"] == NOT_VERIFIED
 
     def test_none_reaches_the_sheet_as_not_verified(self, wired, monkeypatch):
         ws, book = wired
@@ -253,3 +273,45 @@ class TestProcessGlxFileIntegration:
         assert value_of(ws) == 0.0
         assert fill_of(ws) == core._FILL_PASS
         assert core.results_list[-1]["error"] == 0.0
+
+
+class TestSimulationErrorReachesThePopup:
+    """
+    A `.err` file in the standalone folder is the simulation itself failing.
+    create_excel() already painted that red as GENERAL ERROR; the popup was
+    never told - `save_result()` was only called from process_glx_file(), which
+    the `.err` branch never reaches - so a failed component was the one
+    outcome missing from the report window.
+    """
+
+    @pytest.fixture
+    def failed_run(self, tmp_path, monkeypatch):
+        folder = tmp_path / "01_Standalone"
+        folder.mkdir()
+        (folder / "H_2243.err").write_text("solver blew up")
+        monkeypatch.chdir(tmp_path)                 # simulation_result_excel is relative
+        core.component_type_folder = "7_HandValves"
+        core.supplier_name = "Landefeld"
+        core.results_list.clear()
+        yield folder
+        core.results_list.clear()
+
+    def test_general_error_is_pushed_to_the_popup(self, failed_run):
+        core.extracting_data("2243", str(failed_run), "irrelevant.xlsx", 25335, "H",
+                             lambda *a: None, 1, 1)
+
+        assert core.results_list == [{
+            "supplier": "Landefeld", "pdm": "2243",
+            "component": "H", "error": core.GENERAL_ERROR,
+        }]
+
+    def test_the_sheet_and_the_popup_say_the_same_thing(self, failed_run):
+        core.extracting_data("2243", str(failed_run), "irrelevant.xlsx", 25335, "H",
+                             lambda *a: None, 1, 1)
+
+        from openpyxl import load_workbook
+        ws = load_workbook(core.simulation_result_excel)["7_HandValves"]
+        sheet_value = [row for row in ws.iter_rows(values_only=True)
+                       if row[0] == "2243"][0][2]
+
+        assert sheet_value == core.results_list[-1]["error"] == "GENERAL ERROR"

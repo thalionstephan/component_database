@@ -35,11 +35,27 @@ def find_files(root_folder, extensions):
     return files_found
 
 
+def summarize_by_extension(files, extensions):
+    """
+    Count `files` per requested extension, for the confirmation preview.
+
+    Returns a dict {extension: count}, in the order of `extensions`, with
+    zero-count extensions left out.
+    """
+    counts = {}
+    for ext in extensions:
+        n = sum(1 for f in files if f.lower().endswith(ext.lower()))
+        if n:
+            counts[ext] = n
+    return counts
+
+
 def delete_files(
     root_folder,
     extensions,
     progress_callback=None,
-    cancel_callback=None
+    cancel_callback=None,
+    files=None
 ):
     """
     Deletes files recursively.
@@ -57,6 +73,11 @@ def delete_files(
 
     cancel_callback : callable, optional
         Returns True if user requested cancellation.
+
+    files : list[str], optional
+        Exactly the files to delete, e.g. the list a confirmation preview
+        showed. When given, the folder is not scanned again, so files that
+        appeared after the preview are left alone.
 
     Returns
     -------
@@ -76,10 +97,13 @@ def delete_files(
             f"Directory does not exist:\n{root_folder}"
         )
 
-    files_to_delete = find_files(
-        root_folder=root_folder,
-        extensions=extensions
-    )
+    if files is not None:
+        files_to_delete = list(files)
+    else:
+        files_to_delete = find_files(
+            root_folder=root_folder,
+            extensions=extensions
+        )
 
     total = len(files_to_delete)
 

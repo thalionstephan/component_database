@@ -125,3 +125,76 @@ class TestExtractingDataPropagation:
             "007.001.0001", str(glx_dir), "irrelevant.xlsx", 25335, "PV",
             boom, 1, 10,
         )   # must return normally
+
+
+class TestProgressReporterThreading:
+    """Widgets belong to the Tk thread; a worker must only queue work onto it."""
+
+    class _QueueingRoot:
+        def __init__(self):
+            self.queued = []
+            self.idle_calls = 0
+
+        def after(self, delay, fn):
+            self.queued.append(fn)
+
+        def update_idletasks(self):
+            self.idle_calls += 1
+
+    def _run_in_worker(self, fn):
+        import threading
+        errors = []
+
+        def target():
+            try:
+                fn()
+            except BaseException as exc:      # noqa: BLE001 - re-raised below
+                errors.append(exc)
+
+        thread = threading.Thread(target=target)
+        thread.start()
+        thread.join()
+        return errors
+
+    def test_main_thread_updates_the_widgets_directly(self):
+        bar, label, root = _Widget(), _Widget(), self._QueueingRoot()
+        ProgressReporter(bar, label, [False], root).update(2, 10, "working")
+
+        assert bar.state == {"maximum": 10, "value": 2}
+        assert "20%" in label.state["text"] and "working" in label.state["text"]
+        assert root.queued == []
+
+    def test_worker_thread_touches_no_widget_until_the_tk_thread_runs_the_callback(self):
+        bar, label, root = _Widget(), _Widget(), self._QueueingRoot()
+        reporter = ProgressReporter(bar, label, [False], root)
+
+        errors = self._run_in_worker(lambda: reporter.update(3, 10, "from worker"))
+
+        assert errors == []
+        assert bar.state == {} and label.state == {} and root.idle_calls == 0
+        assert len(root.queued) == 1
+
+        root.queued[0]()                         # what the Tk main loop does
+
+        assert bar.state == {"maximum": 10, "value": 3}
+        assert "from worker" in label.state["text"]
+        assert root.idle_calls == 1
+
+    def test_cancellation_still_raises_on_the_worker_thread(self):
+        root = self._QueueingRoot()
+        reporter = ProgressReporter(_Widget(), _Widget(), [True], root)
+
+        errors = self._run_in_worker(lambda: reporter.update(1, 10, "x"))
+
+        assert len(errors) == 1 and isinstance(errors[0], OperationCancelled)
+        assert root.queued == []
+
+    def test_reset_from_a_worker_is_queued_too(self):
+        bar, label, root = _Widget(), _Widget(), self._QueueingRoot()
+        reporter = ProgressReporter(bar, label, [False], root)
+
+        self._run_in_worker(reporter.reset)
+        assert bar.state == {} and len(root.queued) == 1
+
+        root.queued[0]()
+        assert bar.state == {"value": 0} and label.state == {"text": "Idle"}

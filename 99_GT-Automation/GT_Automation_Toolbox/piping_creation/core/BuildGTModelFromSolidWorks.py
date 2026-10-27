@@ -1,5 +1,6 @@
 import subprocess as sb
-import win32com.client          #needs to be installed first, not native to python      
+import win32com.client          #needs to be installed first, not native to python
+import pythoncom
 import time
 import numpy as np              #may need to be installed first, not native to python    
 import sys
@@ -22,10 +23,36 @@ def shutSW():
     ## Kills Solidworks
     sb.call('Taskkill /IM SLDWORKS.exe /F')
 
-def connectToSW():
-    ## With Solidworks window open, connects to application      
-    sw = win32com.client.Dispatch("SLDWORKS.Application")
-    return sw
+MK_E_UNAVAILABLE = -2147221021   # ROT lookup found no running server
+
+def _attachToRunningSW():
+    ## Returns the running SolidWorks instance, or None when there is none.
+    ## Any other COM failure (e.g. CO_E_NOTINITIALIZED) is a real error.
+    try:
+        return win32com.client.GetActiveObject("SLDWORKS.Application")
+    except pythoncom.com_error as e:
+        if e.args and e.args[0] == MK_E_UNAVAILABLE:
+            return None
+        raise
+
+def connectToSW(exe=None, timeout=120, poll=1.0):
+    ## Attaches to a running SolidWorks; otherwise launches `exe` and waits for it.
+    ## Without `exe` it falls back to the COM-registered SolidWorks.
+    sw = _attachToRunningSW()
+    if sw is not None:
+        return sw
+
+    if not exe:
+        return win32com.client.Dispatch("SLDWORKS.Application")
+
+    sb.Popen([exe])
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        time.sleep(poll)
+        sw = _attachToRunningSW()
+        if sw is not None:
+            return sw
+    raise RuntimeError(f"SolidWorks did not start within {timeout} s: {exe}")
 
 def openFile(sw, Path):
     ## With connection established (sw), opens part, assembly, or drawing file            

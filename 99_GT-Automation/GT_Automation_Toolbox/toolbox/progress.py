@@ -12,6 +12,7 @@ signature: (current: int, total: int, message: str).
 from __future__ import annotations
 
 import logging
+import threading
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +44,8 @@ class ProgressReporter:
         A one-element list used as a mutable cancellation flag.
         Worker calls ``reporter.is_cancelled()``; GUI sets ``cancel_ref[0] = True``.
     root : tk.Tk | tk.Toplevel
-        The root window, used to call ``update_idletasks()``.
+        The root window. Widget updates requested from a worker thread are
+        handed to it with ``after(0, ...)`` so they run on the Tk thread.
     """
 
     def __init__(self, progress_bar, status_label, cancel_ref: list, root):
@@ -57,17 +59,27 @@ class ProgressReporter:
     # ------------------------------------------------------------------
 
     def update(self, current: int, total: int, message: str) -> None:
-        """Update progress bar and status label.  Raises on cancellation."""
+        """
+        Update progress bar and status label.  Raises on cancellation.
+
+        The cancellation check runs on the calling (worker) thread, so the
+        exception unwinds the worker; the widgets are only touched on the Tk
+        thread.
+        """
         if self.is_cancelled():
             raise OperationCancelled("User cancelled")
 
-        if total:
-            self._bar["maximum"] = total
-            self._bar["value"]   = current
-
         pct = int(current / total * 100) if total else 0
-        self._label.config(text=f"{current}/{total}  ({pct}%)  —  {message}")
-        self._root.update_idletasks()
+        text = f"{current}/{total}  ({pct}%)  —  {message}"
+
+        def apply() -> None:
+            if total:
+                self._bar["maximum"] = total
+                self._bar["value"]   = current
+            self._label.config(text=text)
+            self._root.update_idletasks()
+
+        self._on_ui_thread(apply)
 
         logger.debug("Progress %d/%d: %s", current, total, message)
 
@@ -76,6 +88,16 @@ class ProgressReporter:
 
     def reset(self) -> None:
         """Reset bar and label to initial state."""
-        self._bar["value"] = 0
-        self._label.config(text="Idle")
-        self._root.update_idletasks()
+        def apply() -> None:
+            self._bar["value"] = 0
+            self._label.config(text="Idle")
+            self._root.update_idletasks()
+
+        self._on_ui_thread(apply)
+
+    def _on_ui_thread(self, fn) -> None:
+        """Run `fn` now on the main (Tk) thread, otherwise queue it onto it."""
+        if threading.current_thread() is threading.main_thread():
+            fn()
+        else:
+            self._root.after(0, fn)
