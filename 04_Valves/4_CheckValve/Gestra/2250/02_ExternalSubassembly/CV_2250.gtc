@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="ISO-8859-1" standalone="no"?>
 <!--Internal Information used to aid in debugging customer issues:
 Build Version: 2.0000
-Time Stamp: 08/11/2026 09:38:19 20ms
+Time Stamp: 09/11/2026 12:11:54 799ms
 License Information: Licensed Feature: GTguiB
 Entitlement ID: AUXTHWPWKHLRQJONLJHKDKFDGEFTPE
 License Server: 10.30.30.11
@@ -31,14 +31,14 @@ System Properties:
 GTIHOME Environment Variable: C:\Program Files\GTI
 GTISOFT LICENSE FILE: 27005@10.30.30.11
 LCTYPE: null
-PATH Environment Variable: C:\Program Files\GTI\bin\win64;C:\Program Files\GTI\v2026\GTsuite\bin\win64;C:\Program Files\GTI\v2026\GTsuite\bin\win64\external;C:\Program Files\GTI\v2026\GTsuite\python\3_12_12\win64;C:\Program Files\GTI\v2026\GTsuite\bin\win64\external\Spatial_InterOp\R33HF\code\bin;C:\Program Files\GTI\v2026\GTsuite\jre\21.0.9_10\win64\bin;C:\Program Files\GTI\v2026\GTsuite\jre\21.0.9_10\win64\bin\server;C:\Program Files\GTI\bin\win64;C:\Program Files\GTI\v2026\GTsuite\bin\win64;C:\Program Files\GTI\v2026\GTsuite\bin\win64\external;C:\Program Files\GTI\v2026\GTsuite\python\3_12_12\win64;C:\WINDOWS\System32;C:\WINDOWS;C:\WINDOWS\System32\wbem;C:\WINDOWS\System32\WindowsPowerShell\v1.0;C:\WINDOWS\System32\OpenSSH;C:\Program Files\GTI\bin;C:\Users\Admin\.local\bin;C:\Users\Admin\AppData\Local\Microsoft\WindowsApps;C:\Users\Admin\AppData\Local\Programs\Microsoft VS Code\bin;
+PATH Environment Variable: C:\Program Files\GTI\bin\win64;C:\Program Files\GTI\v2026\GTsuite\bin\win64;C:\Program Files\GTI\v2026\GTsuite\bin\win64\external;C:\Program Files\GTI\v2026\GTsuite\python\3_12_12\win64;C:\Program Files\GTI\v2026\GTsuite\bin\win64\external\Spatial_InterOp\R33HF\code\bin;C:\Program Files\GTI\v2026\GTsuite\jre\21.0.9_10\win64\bin;C:\Program Files\GTI\v2026\GTsuite\jre\21.0.9_10\win64\bin\server;C:\Program Files\GTI\bin\win64;C:\Program Files\GTI\v2026\GTsuite\bin\win64;C:\Program Files\GTI\v2026\GTsuite\bin\win64\external;C:\Program Files\GTI\v2026\GTsuite\python\3_12_12\win64;C:\Program Files\GTI\bin;C:\Program Files\GTI\bin;C:\WINDOWS\System32;C:\WINDOWS;C:\WINDOWS\System32\wbem;C:\WINDOWS\System32\WindowsPowerShell\v1.0;C:\WINDOWS\System32\OpenSSH;C:\Program Files\Git\cmd;C:\Program Files\Git LFS;C:\Program Files\TortoiseGit\bin;C:\Users\Admin\.local\bin;C:\Users\Admin\AppData\Local\Microsoft\WindowsApps;C:\Users\Admin\AppData\Local\Programs\Microsoft VS Code\bin;
 Java Runtime Environment version: 21.0.9
 Java Runtime Environment vendor: Amazon.com Inc.
 Java installation directory: C:\Program Files\GTI\v2026\GTsuite\jre\21.0.9_10\win64
 Java temporary directory: C:\Users\Admin\AppData\Local\Temp\
 Java Virtual Machine specification version: 21
 Java Virtual Machine implementation version: 21.0.9+10-LTS
-Java maximum heap: 1572542m
+Java maximum heap: 629016m
 Operating system name: Windows 11
 Operating system architecture: amd64
 Operating system version: 10.0
@@ -52,9 +52,9 @@ Database directory: C:\GT-SUITE_working_data\gtidata\dbdir\Admin\Desktop-RV0KNHA
 Direct Draw: false
 Direct Draw OffScreen: false
 Skip Java Paint Manager: true
-Video Card name: Microsoft Basic Display Adapter
-Video Driver Name: c:\windows\system32\driverstore\filerepository\basicdisplay.inf_amd64_2753efdbb0d9a226\basicdisplay.sys
-Video Driver Version: 10.0.26100.1
+Video Card name: Microsoft Remote Display Adapter
+Video Driver Name: c:\windows\system32\driverstore\filerepository\rdpidd.inf_amd64_e766072a51d651dd\rdpidd.dll,c:\windows\system32\drivers\wudfrd.sys
+Video Driver Version: 10.0.26100.8737
 Default Max Number of Integrated Design Optimizer instances: 5
 Amount of attempts until the database gives up: 20
 DPI Awareness: true
@@ -114,7 +114,7 @@ JMF    version : 2.1.1e
                 <va a_id="977733" text="0.1" unitID="36"/>
                 <va a_id="977734" text="def" unitID="0"/>
                 <va a_id="977736" text="ign" unitID="0"/>
-                <va a_id="977738" unitID="285"/>
+                <va a_id="977738" unitID="285"><![CDATA[19.5|20.0|50.0|100.0|200.0|300.0|500.0]]></va>
                 <va a_id="977741" text="h969225" unitID="0"/>
                 <va a_id="977742" text="0.025" unitID="25"/>
                 <va a_id="977743" text="=60*(1-0.03)/(37-5.6)" unitID="542"/>
@@ -124,7 +124,7 @@ JMF    version : 2.1.1e
                 <va a_id="977747" text="Water" unitID="0"/>
                 <va a_id="977748" text="20" unitID="34"/>
                 <va a_id="977749" text="1" unitID="25"/>
-                <va a_id="977752" unitID="70"/>
+                <va a_id="977752" unitID="70"><![CDATA[0.0|13.1|20.7|29.2|411.3|50.6|65.5]]></va>
                 <va a_id="977753" unitID="79"/>
                 <va a_id="977764" on="true" text="" unitID="0"/>
                 <va a_id="977765" text="" unitID="0"/>
@@ -263,7 +263,7 @@ JMF    version : 2.1.1e
         </object>
         <object id="o60011" name="PipeRound" t_id="19">
             <value>
-                <va a_id="165" text="nan" unitID="3"/>
+                <va a_id="165" text="82.5" unitID="3"/>
                 <va a_id="166" text="def" unitID="3"/>
                 <va a_id="167" text="50" unitID="3"/>
                 <va a_id="168" text="50" unitID="3"/>
@@ -421,7 +421,7 @@ JMF    version : 2.1.1e
         <comment author="SAUMYAGANDHI" date="2025-03-03T17:20:54"><![CDATA[ File Saved from:[D:\component-database\04_Valves\4_CheckValve\CV_Template-GTC-V2025.gtc] to:[D:\component-database\04_Valves\4_CheckValve\CV_Template-GTC.gtc]]]></comment>
         <comment author="Admin" date="2026-06-23T09:50:39"><![CDATA[File Evolved from [D:\component-database\04_Valves\4_CheckValve\CV_Template-GTC.gtc] to [D:\component-database\04_Valves\4_CheckValve\CV_Template-GTC-V2026.gtc]. File Saved from:[D:\component-database\04_Valves\4_CheckValve\CV_Template-GTC-V2026.gtc] to:[D:\component-database\04_Valves\4_CheckValve\CV_Template-GTC-V2026.gtc]]]></comment>
         <comment author="Admin" date="2026-06-23T09:50:39"><![CDATA[ File Saved from:[D:\component-database\04_Valves\4_CheckValve\CV_Template-GTC-V2026.gtc] to:[D:\component-database\04_Valves\4_CheckValve\CV_Template-GTC.gtc]]]></comment>
-        <comment author="Admin" date="2026-08-11T09:38:19"><![CDATA[ File Saved from:[D:\component-database\04_Valves\4_CheckValve\CV_Template-GTC.gtc] to:[D:\component-database\04_Valves\4_CheckValve\Gestra\2250\02_ExternalSubassembly\CV_2250.gtc]]]></comment>
+        <comment author="Admin" date="2026-09-11T12:11:54"><![CDATA[ File Saved from:[D:\component-database\04_Valves\4_CheckValve\CV_Template-GTC.gtc] to:[D:\component-database\04_Valves\4_CheckValve\Gestra\2250\02_ExternalSubassembly\CV_2250.gtc]]]></comment>
     </comments>
     <sa_mapping_table/>
     <plots>
