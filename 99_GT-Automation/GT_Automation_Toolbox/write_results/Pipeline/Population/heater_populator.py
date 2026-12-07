@@ -5,7 +5,8 @@
 from __future__ import annotations
 from typing import Dict, Any, Optional
 
-ABS_TO_GAUGE_OFFSET = 1.01325
+from write_results.Pipeline.Population.pressure import gauge_if_absolute, to_barg
+from write_results.Pipeline.Population.sheet_helpers import write_number
 
 
 def is_heater(component_obj: Dict[str, Any]) -> bool:
@@ -18,17 +19,6 @@ def is_heater(component_obj: Dict[str, Any]) -> bool:
     return ("HT" in ns) or ("HT" in cl)
 
 
-def to_barg(p_abs: Optional[float]) -> Optional[float]:
-    """
-    Convert absolute pressure [bar(a)] → gauge pressure [bar(g)].
-    """
-    if p_abs is None:
-        return None
-    try:
-        return float(p_abs) - ABS_TO_GAUGE_OFFSET
-    except Exception:
-        return None
-    
 # ======================================================================
 # BLOCK B — Heater OperatingPoints Extractor
 # ======================================================================
@@ -228,14 +218,11 @@ def write_heater_operating_points(
         for row in rows:
             if row["State"] == state and str(row["OP"]) == str(op):
 
-                for label, col in header_map.items():
+                for col, label in header_map.items():
                     val = row.get(label)
 
-                    if label.endswith("_bar") and val is not None:
-                        val = to_barg(val)
-
-                    if label == "PressureDrop_bar" and val is not None:
-                        val = val  # stays in bar per template
+                    # Absolute pressures become gauge; a pressure drop stays in bar.
+                    val = gauge_if_absolute(label, val)
 
                     if val is not None:
                         ws.cell(r, col, val)
@@ -269,10 +256,10 @@ def write_heater_mixtures(
 
         for row in rows:
             if row["State"] == state and str(row["OP"]) == str(op):
-                for label, col in header_map.items():
+                for col, label in header_map.items():
                     val = row.get(label)
                     if val is not None:
-                        ws.cell(r, col, round(float(val), 4))
+                        write_number(ws, r, col, float(val), "0.0000")
                         
 # ======================================================================
 # BLOCK G — Heater GeneralInformation Writer
@@ -285,11 +272,11 @@ def write_heater_general_information(
     helpers,
     diag: bool = False,
 ):
-    helpersws_info, triples, diag=diag
-    
-    
-    
-    
+    helpers["write_first_page"](ws_info, triples, diag=diag)
+
+
+
+
 # ======================================================================
 # BLOCK H — Main Orchestrator (populate_heater)
 # ======================================================================

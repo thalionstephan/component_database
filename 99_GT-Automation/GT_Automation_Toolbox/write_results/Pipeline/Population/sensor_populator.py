@@ -11,8 +11,9 @@ from typing import Any, Dict, List, Tuple
 
 logger = logging.getLogger(__name__)
 
+from write_results.Pipeline.Population.sheet_helpers import (canonical_columns, header_text_columns, label_rows, norm_label)
+from write_results.Pipeline.Population.pressure import gauge_if_absolute, is_absolute_pressure, to_barg
 from write_results.Pipeline.config import (
-    ABS_TO_GAUGE_OFFSET,
     PROJECT,
     PID_REVISION,
     PID_NUMBER,
@@ -78,6 +79,14 @@ def sensor_prefix(component_obj: Dict[str, Any]) -> str:
         P_110  â†’ P
     """
     meta = component_obj.get("meta", {}) or {}
+
+    # The component list's own type, when the orchestrator supplied it. The name
+    # parse below is the fallback only: with the current naming
+    # (<unit>_<sub-unit>_<type>_<number>) it yields the functional-unit code.
+    component_type = str(meta.get("component_type") or "").strip().upper()
+    if component_type:
+        return component_type
+
     name = str(
         meta.get("component_long")
         or meta.get("name_short")
@@ -93,17 +102,7 @@ def sensor_prefix(component_obj: Dict[str, Any]) -> str:
 # GENERIC HELPERS SHARED BY ALL SENSOR BLOCKS
 # ======================================================================
 
-def to_barg(p: float | None) -> float | None:
-    """Convert abs pressure â†’ barg using config.ABS_TO_GAUGE_OFFSET."""
-    if p is None:
-        return None
-    try:
-        return float(p) - ABS_TO_GAUGE_OFFSET
-    except Exception:
-        return None
-
-
-def get_header_map_for_sheet(ws, helpers) -> Dict[str, int]:
+def get_header_map_for_sheet(ws, helpers, labels=()) -> Dict[str, int]:
     """
     Wrapper for excel_io helper helpers["map_horizontal_headers"].
     Returns: {"Header Label": column_index, ...}
@@ -115,7 +114,7 @@ def get_header_map_for_sheet(ws, helpers) -> Dict[str, int]:
     if func is None:
         return {}
 
-    return func(ws)
+    return canonical_columns(ws, helpers, labels)
 
 
 def resolve_target_row(ws, state: str, op_point: str) -> int | None:
@@ -214,8 +213,9 @@ def extract_sensor_operating_points(
                     if "Temp" in sig or "Temperature" in sig:
                         temps.append(float(val))
 
-                    # Any pressure signal
-                    if "Pressure" in sig:
+                    # Absolute pressure signals only: a pressure drop is not a pressure
+                    # and must not enter the min/max inlet pressure.
+                    if is_absolute_pressure(sig):
                         press.append(float(val))
 
                     # Density signals
@@ -296,14 +296,14 @@ class SensorStats:
         """Convert bar(abs) â†’ barg for min."""
         if not self.pressures:
             return None
-        return min(float(p) - ABS_TO_GAUGE_OFFSET for p in self.pressures)
+        return min(to_barg(p) for p in self.pressures)
 
     @property
     def p_max_barg(self):
         """Convert bar(abs) â†’ barg for max."""
         if not self.pressures:
             return None
-        return max(float(p) - ABS_TO_GAUGE_OFFSET for p in self.pressures)
+        return max(to_barg(p) for p in self.pressures)
 
     @property
     def d_min(self):
@@ -519,7 +519,8 @@ def write_sensor_operating_points(
     # ------------------------------------------------------------
     # 1) Dynamische Spalten Ã¼ber excel_io ermitteln
     # ------------------------------------------------------------
-    header_map = get_header_map_for_sheet(ws, helpers)
+    labels = sorted({k for entry in rows for k in entry if k not in ("State", "OperatingPoint")})
+    header_map = get_header_map_for_sheet(ws, helpers, labels)
 
     if not header_map:
         # Template hat keine erkennbaren OP-Header
@@ -551,11 +552,7 @@ def write_sensor_operating_points(
             col = header_map[sig]
 
             # Druckfelder in barg konvertieren (wie im Original)
-            if "Pressure" in sig:
-                try:
-                    value = float(value) - ABS_TO_GAUGE_OFFSET
-                except Exception:
-                    pass
+            value = gauge_if_absolute(sig, value)     # a pressure drop stays as it is
 
             ws.cell(row=row_index, column=col).value = value
 
@@ -593,7 +590,7 @@ def write_sensor_general_information(
     # ------------------------------------------------------------
     # 1) Dynamic header map via excel_io
     # ------------------------------------------------------------
-    header_map = get_header_map_for_sheet(ws_info, helpers)
+    header_map = label_rows(ws_info)
 
     if not header_map:
         if diag:
@@ -604,6 +601,7 @@ def write_sensor_general_information(
     # 2) Write only fields existing in template
     # ------------------------------------------------------------
     for label, value in triples:
+        label = norm_label(label)          # label_rows() keys are normalised
         if label not in header_map:
             # Template doesn't have this field â†’ skip cleanly
             continue

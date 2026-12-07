@@ -11,8 +11,10 @@ from typing import Any, Dict, List, Tuple
 
 logger = logging.getLogger(__name__)
 
+from write_results.Pipeline.Population.sheet_helpers import (canonical_columns, header_key, header_text_columns, label_rows, norm_label)
+from write_results.Pipeline.Population.pressure import gauge_if_absolute, to_barg
+from write_results.Pipeline.Population.units import header_problem
 from write_results.Pipeline.config import (
-    ABS_TO_GAUGE_OFFSET,
     PROJECT,
     PID_REVISION,
     PID_NUMBER,
@@ -45,16 +47,47 @@ REACTOR_RESULT_NAMES = [
     "Heat_W",
 ]
 
-# Mapping reactor GLX signals â†’ template column labels
-REACTOR_RESULT_TO_LABEL = {
-    "MassFlow_kgh": "Mass flow [kg/h]",
-    "VolumeFlow_m3h": "Volume flow [m3/h]",
-    "Inlet-Temperature": "Fluid inlet temperature [degC]",
-    "Outlet-Temperature": "Temperature outlet [degC]",
-    "Inlet-Pressure": "Pressure at inlet [barg]",
-    "PressureOutlet_bar": "Pressure at outlet [barg]",
-    "DensityInlet_kgm3": "Fluid density at inlet [kg/m3]",
-    "Heat_W": "Heat [W]",
+# The reactors of the current model (PipeDiams.glx, read 2026-11-02) carry the shared signal
+# names, not the ones this populator was written for: RX_CR_601 and RX_CR_602 have
+# TemperatureInlet_C, TemperatureOutlet_C, PressureInlet_bar and PressureOutlet_bar, and
+# RX_CR_101 / RX_CR_102 have PressureOutlet without the unit suffix (unit bar). Each is the
+# same quantity as the older name below, so it is read as that signal; nothing else changes.
+REACTOR_SIGNAL_ALIASES = {
+    "TemperatureInlet_C": "Inlet-Temperature",
+    "TemperatureOutlet_C": "Outlet-Temperature",
+    "PressureInlet_bar": "Inlet-Pressure",
+    "PressureOutlet": "PressureOutlet_bar",
+}
+
+# Template column -> reactor GLX signal, by the header's quantity (`header_key`: the unit in
+# brackets does not matter, the wording does). Both wordings of a pressure header are
+# accepted. `Density inlet` is deliberately NOT here: the real CR template has a second
+# density column next to `Fluid density at inlet` and what it should hold (side, position,
+# operating point) is not established, so it is left empty and reported (finding I-25)
+# rather than given a copy of the first.
+REACTOR_HEADER_SIGNALS = {
+    "mass flow": "MassFlow_kgh",
+    "volume flow": "VolumeFlow_m3h",
+    "fluid inlet temperature": "Inlet-Temperature",
+    "temperature outlet": "Outlet-Temperature",
+    "pressure at inlet": "Inlet-Pressure",
+    "pressure inlet": "Inlet-Pressure",
+    "pressure at outlet": "PressureOutlet_bar",
+    "pressure outlet": "PressureOutlet_bar",
+    "fluid density at inlet": "DensityInlet_kgm3",
+    "heat": "Heat_W",
+}
+
+# The canonical label each reactor signal stands for, to check a header's unit against.
+REACTOR_SIGNAL_LABEL = {
+    "MassFlow_kgh": "MassFlow_kgh",
+    "VolumeFlow_m3h": "VolumeFlow_m3h",
+    "Inlet-Temperature": "TemperatureInlet_C",
+    "Outlet-Temperature": "TemperatureOutlet_C",
+    "Inlet-Pressure": "PressureInlet_bar",
+    "PressureOutlet_bar": "PressureOutlet_bar",
+    "DensityInlet_kgm3": "DensityInlet_kgm3",
+    "Heat_W": "Heat_W",
 }
 
 # ======================================================================
@@ -77,18 +110,6 @@ def is_reactor(component_obj: Dict[str, Any]) -> bool:
 # GENERIC HELPERS SHARED BY ALL BLOCKS
 # ======================================================================
 
-def to_barg(p: float | None) -> float | None:
-    """
-    Convert absolute pressure â†’ barg using ABS_TO_GAUGE_OFFSET.
-    """
-    if p is None:
-        return None
-    try:
-        return float(p) - ABS_TO_GAUGE_OFFSET
-    except:
-        return None
-
-
 def get_header_map_for_sheet(ws, helpers) -> Dict[str, int]:
     """
     Wrapper for excel_io['map_horizontal_headers'].
@@ -101,7 +122,7 @@ def get_header_map_for_sheet(ws, helpers) -> Dict[str, int]:
     if func is None:
         return {}
 
-    return func(ws)
+    return header_text_columns(ws)
 
 
 def resolve_target_row(ws, state: str, op_point: str) -> int | None:
@@ -132,114 +153,65 @@ def resolve_target_row(ws, state: str, op_point: str) -> int | None:
 
 def extract_reactor_operating_points(
     component_obj: Dict[str, Any],
-    parse_case_label
+    parse_case_label,
+    issues=None,
 ) -> Tuple[List[dict], Dict[Tuple[str, str], str], Dict[str, List[float]]]:
     """
     Extract operating point data for Reactor (CR) components.
 
-    Returns:
-        rows       â†’ list of dicts, one per operating point
-        index_map  â†’ mapping (state, op) -> case_key
-        stats_dict â†’ raw statistics for Block C:
-                      {
-                        "temps": [...],
-                        "press_in": [...],
-                        "press_out": [...],
-                        "densities": [...],
-                        "massflows": [...],
-                        "heat": [...],           # (we add this for completeness)
-                        "volume_flows": [...],   # (added)
-                      }
+    Returns (rows, index_map, stats): one row per operating point, (state, op) -> case key, and
+    the raw statistics of Block C.
 
-    Notes:
-        âœ” EXACT SAME SIGNAL DETECTION as original
-        âœ” EXACT SAME data fields
-        âœ” EXACT SAME dp_calc later (Block C or Triple logic)
+    A signal may arrive under its older name or under the name the current model uses
+    (`REACTOR_SIGNAL_ALIASES`). If BOTH occur in one case and disagree, which one is right is
+    not known: no value is written for that signal and the collision is appended to `issues`
+    (when the caller keeps one). Equal values are not a collision.
     """
-
     cases = component_obj.get("cases", {}) or {}
 
     rows = []
     index_map: Dict[Tuple[str, str], str] = {}
+    series = {name: [] for name in ("temps", "press_in", "press_out", "densities",
+                                    "massflows", "volume_flows", "heat")}
+    stat_of = {"Inlet-Temperature": "temps", "Inlet-Pressure": "press_in",
+               "PressureOutlet_bar": "press_out", "DensityInlet_kgm3": "densities",
+               "MassFlow_kgh": "massflows", "VolumeFlow_m3h": "volume_flows", "Heat_W": "heat"}
 
-    # raw statistics
-    temps: List[float] = []
-    press_in: List[float] = []
-    press_out: List[float] = []
-    dens: List[float] = []
-    mfs: List[float] = []
-    vfs: List[float] = []
-    heat_vals: List[float] = []
-
-    # ------------------------------------------------------------
-    # Loop over all case entries
-    # ------------------------------------------------------------
     for case_key, posmap in cases.items():
-
-        # (State, OperatingPoint)
         state, op_point = parse_case_label(case_key)
         row = {"State": state, "OperatingPoint": op_point}
 
-        # --------------------------------------------------------
-        # Extract signals from case structure
-        # --------------------------------------------------------
+        seen: Dict[str, Dict[str, Any]] = {}          # signal -> {name as in the GLX: value}
         for pos, pmap in (posmap or {}).items():
             if not isinstance(pmap, dict):
                 continue
-
             for _, entry in (pmap or {}).items():
-                sig = entry.get("signal")
-                val = entry.get("value")
+                raw = entry.get("signal")
+                sig = REACTOR_SIGNAL_ALIASES.get(raw, raw)
+                if sig in REACTOR_RESULT_NAMES:
+                    seen.setdefault(sig, {})[raw] = entry.get("value")
 
-                if sig not in REACTOR_RESULT_NAMES:
-                    continue
+        for sig, found in seen.items():
+            values = list(found.values())
+            if len(found) > 1 and any(v != values[0] for v in values[1:]):
+                row[sig] = None
+                if issues is not None:
+                    issues.append(f"collision|{sig} is given by {sorted(found)} with different values "
+                                  f"in case {case_key}")
+            else:
+                row[sig] = values[0]
 
-                # add signal-value pair
-                row[sig] = val
-
-                # collect stats
-                try:
-                    if sig == "Inlet-Temperature":
-                        temps.append(float(val))
-
-                    if sig == "Inlet-Pressure":
-                        press_in.append(float(val))
-
-                    if sig == "PressureOutlet_bar":
-                        press_out.append(float(val))
-
-                    if sig == "DensityInlet_kgm3":
-                        dens.append(float(val))
-
-                    if sig == "MassFlow_kgh":
-                        mfs.append(float(val))
-
-                    if sig == "VolumeFlow_m3h":
-                        vfs.append(float(val))
-
-                    if sig == "Heat_W":
-                        heat_vals.append(float(val))
-
-                except Exception:
-                    pass
+        for sig, stat in stat_of.items():
+            try:
+                if row.get(sig) is not None:
+                    series[stat].append(float(row[sig]))
+            except Exception:
+                pass
 
         rows.append(row)
         index_map[(state, op_point)] = case_key
 
-    # ------------------------------------------------------------
-    # Build raw statistics dictionary for later Blocks
-    # ------------------------------------------------------------
-    stats_dict = {
-        "temps": temps,
-        "press_in": press_in,
-        "press_out": press_out,
-        "densities": dens,
-        "massflows": mfs,
-        "volume_flows": vfs,
-        "heat": heat_vals,
-        # dp is computed in Triple/Stats logic (Block C/D)
-    }
-
+    stats_dict = {**series}
     return rows, index_map, stats_dict
 	
 # ======================================================================
@@ -280,13 +252,13 @@ class ReactorStats:
     def p_min_barg(self):
         if not self.press_in:
             return None
-        return min([p - ABS_TO_GAUGE_OFFSET for p in self.press_in])
+        return min([to_barg(p) for p in self.press_in])
 
     @property
     def p_max_barg(self):
         if not self.press_in:
             return None
-        return max([p - ABS_TO_GAUGE_OFFSET for p in self.press_in])
+        return max([to_barg(p) for p in self.press_in])
 
     @property
     def d_min(self): return min(self.densities) if self.densities else None
@@ -506,10 +478,6 @@ def write_reactor_operating_points(
     # Build reverse lookup: template label â†’ GLX signal
     # Example:
     #   "Mass flow [kg/h]" â†’ "MassFlow_kgh"
-    label_to_signal = {
-        tpl_label: sig
-        for sig, tpl_label in REACTOR_RESULT_TO_LABEL.items()
-    }
 
     # ------------------------------------------------------------
     # 2) Dynamisches Schreiben aller numerischer Werte
@@ -528,10 +496,14 @@ def write_reactor_operating_points(
         for label, col in header_map.items():
 
             # label muss einem GLX-Signal zugeordnet sein
-            if label not in label_to_signal:
+            sig = REACTOR_HEADER_SIGNALS.get(header_key(label))
+            if sig is None:
                 continue
 
-            sig = label_to_signal[label]
+            problem = header_problem(REACTOR_SIGNAL_LABEL[sig], label)
+            if problem:                      # the unit does not fit: write nothing, report it
+                (helpers.get("issues") or {}).get("list", []).append("unit|" + problem)
+                continue
 
             # Wert aus GLX?
             if sig not in entry:
@@ -541,10 +513,7 @@ def write_reactor_operating_points(
 
             # Druckkonvertierung abs â†’ barg wie im Original
             if sig in ("Inlet-Pressure", "PressureOutlet_bar"):
-                try:
-                    value = float(value) - ABS_TO_GAUGE_OFFSET
-                except Exception:
-                    pass
+                value = gauge_if_absolute(sig, value)
 
             # Schreiben ins Sheet
             ws.cell(row=row_index, column=col).value = value
@@ -651,7 +620,7 @@ def write_reactor_general_information(
     # ------------------------------------------------------------
     # 1. Get dynamic header map for the GI sheet
     # ------------------------------------------------------------
-    header_map = get_header_map_for_sheet(ws_info, helpers)
+    header_map = label_rows(ws_info)
 
     if not header_map:
         if diag:
@@ -662,6 +631,7 @@ def write_reactor_general_information(
     # 2. Write triples dynamically
     # ------------------------------------------------------------
     for label, value in triples:
+        label = norm_label(label)          # label_rows() keys are normalised
         if label not in header_map:
             # Field does not exist in template â†’ skip silently
             continue
@@ -723,7 +693,8 @@ def populate_reactor(
     # ------------------------------------------------------------
     rows, index_map, stats_raw = extract_reactor_operating_points(
         component_obj,
-        helpers["parse_case_label"]
+        helpers["parse_case_label"],
+        issues=(helpers.get("issues") or {"list": []})["list"],
     )
 
     # ------------------------------------------------------------

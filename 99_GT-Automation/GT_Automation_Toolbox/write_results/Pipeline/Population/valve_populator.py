@@ -12,8 +12,9 @@ from typing import Any, Dict, List, Tuple
 logger = logging.getLogger(__name__)
 
 # We import the same global config as HE-populator
+from write_results.Pipeline.Population.sheet_helpers import (canonical_columns, header_text_columns, label_rows, norm_label)
+from write_results.Pipeline.Population.pressure import gauge_if_absolute, to_barg
 from write_results.Pipeline.config import (
-    ABS_TO_GAUGE_OFFSET,
     PROJECT,
     PID_REVISION,
     PID_NUMBER,
@@ -48,7 +49,7 @@ VALVE_RESULT_NAMES = [
 # Map GLX-signal â†’ Template Header (dynamic refinement through excel_io)
 VALVE_RESULT_TO_LABEL = {
     "MassFlow_kgh":           "Mass flow [kg/h]",
-    "TemperatureInlet_C":     "Fluid inlet temperature [Â°C]",
+    "TemperatureInlet_C":     "Fluid inlet temperature [°C]",
     "PressureInlet_bar":      "Pressure at inlet [barg]",
     "PressureOutlet_bar":     "Pressure at outlet [barg]",
     "PressureDrop_bar":       "Pressure drop [bar]",
@@ -59,18 +60,20 @@ VALVE_RESULT_TO_LABEL = {
 # ======================================================================
 # BASIC HELPERS (Shared Core Logic)
 # ======================================================================
-def to_barg(p: float | None) -> float | None:
+POSITION_FEEDBACK_UNRESOLVED = "unresolved"
+
+
+def position_feedback_text(has_feedback: bool) -> str:
+    """`Yes` where a feedback is established; otherwise `unresolved`, NEVER `No`.
+
+    No source for the pairing of a valve with its feedback has been decided (register D-WR-6),
+    and "no feedback found" is not "established that there is none": the owner ruled that an
+    unknown association must not be shown as No. `No` will be written only where the absence
+    is established, once a source exists.
     """
-    Convert bar(abs) â†’ bar(gauge).
-    Uses config.ABS_TO_GAUGE_OFFSET.
-    """
-    if p is None:
-        return None
-    try:
-        return float(p) - ABS_TO_GAUGE_OFFSET
-    except Exception:
-        return None
-    
+    return "Yes" if has_feedback else POSITION_FEEDBACK_UNRESOLVED
+
+
 def extract_prefix(component_name: str) -> str:
     """
     Extract the valve prefix (e.g. BV, CV, RV, PV, SV, VV, PC, TV, OPV, OTV, OBV, OSV)
@@ -96,6 +99,19 @@ def extract_prefix(component_name: str) -> str:
     # No underscore? Then the entire string is the prefix
     return name
 
+def valve_prefix(meta: Dict[str, Any], component_long: str) -> str:
+    """The valve's type: the component list's own type when the orchestrator
+    supplied it (`meta["component_type"]`, e.g. "PV"), otherwise the text before the
+    first underscore of the long name.
+
+    The long-name parse is the fallback only. With the current naming
+    (`<unit>_<sub-unit>_<type>_<number>`, e.g. AS_AX_PV_201) it yields the
+    functional-unit code ("AS"), so on its own it recognises no valve at all and
+    the populator returns without writing anything.
+    """
+    return str((meta or {}).get("component_type") or "").strip().upper() or extract_prefix(component_long)
+
+
 def get_header_map_for_sheet(ws, helpers) -> Dict[str, int]:
     """
     Wrapper for excel_io helper: helpers["map_horizontal_headers"].
@@ -104,7 +120,7 @@ def get_header_map_for_sheet(ws, helpers) -> Dict[str, int]:
         helpers["map_horizontal_headers"](worksheet) -> Dict[label, column_index]
 
     RETURNS:
-        { "Mass flow [kg/h]": 12, "Fluid inlet temperature [Â°C]": 3, ... }
+        { "Mass flow [kg/h]": 12, "Fluid inlet temperature [°C]": 3, ... }
     """
     if helpers is None:
         return {}
@@ -114,7 +130,7 @@ def get_header_map_for_sheet(ws, helpers) -> Dict[str, int]:
         return {}
 
     # Excel_io helper must return a dict {label: column}
-    return func(ws)
+    return header_text_columns(ws)
 
 def resolve_target_row(ws, system_state: str, op_point: str) -> int | None:
     """
@@ -387,7 +403,7 @@ def build_valve_general_info_triples(
 
     meta = component_obj.get("meta", {}) or {}
     comp_long = meta.get("component_long", "") or meta.get("component", "")
-    prefix = extract_prefix(comp_long)
+    prefix = valve_prefix(meta, comp_long)
 
     # ------------------------------------------------------------
     # Project / Revision / Component Identity
@@ -472,7 +488,7 @@ def build_valve_general_info_triples(
     # ------------------------------------------------------------
     # Position Feedback (must preserve original behavior)
     # ------------------------------------------------------------
-    triples.append(("Position Feedback", "Yes" if position_feedback else "No"))
+    triples.append(("Position Feedback", position_feedback_text(position_feedback)))
 
     # ------------------------------------------------------------
     # Designation (unchanged logic)
@@ -553,10 +569,7 @@ def write_valve_operating_points(
 
             # Convert absolute â†’ barg where applicable
             if sig in ("PressureInlet_bar", "PressureOutlet_bar"):
-                try:
-                    value = float(value) - ABS_TO_GAUGE_OFFSET
-                except Exception:
-                    pass
+                value = gauge_if_absolute(sig, value)
 
             # Write into template cell
             ws.cell(row=row_index, column=col_index).value = value
@@ -586,7 +599,7 @@ def build_valve_general_info_triples(
 
     meta = component_obj.get("meta", {}) or {}
     comp_long = meta.get("component_long", "") or meta.get("component", "")
-    prefix = extract_prefix(comp_long)
+    prefix = valve_prefix(meta, comp_long)
 
     # ------------------------------------------------------------
     # 1) Project / Identity (unchanged functionality)
@@ -676,7 +689,7 @@ def build_valve_general_info_triples(
     # ------------------------------------------------------------
     # 10) Position Feedback (OPV / OTV / OBV / OSV)
     # ------------------------------------------------------------
-    triples.append(("Position Feedback", "Yes" if position_feedback else "No"))
+    triples.append(("Position Feedback", position_feedback_text(position_feedback)))
 
     # ------------------------------------------------------------
     # 11) Designation (unchanged behaviour)
@@ -709,7 +722,7 @@ def write_valve_general_information(
     # ------------------------------------------------------------
     # 1) Dynamic header mapping for GeneralInformation sheet
     # ------------------------------------------------------------
-    header_map = get_header_map_for_sheet(ws_info, helpers)
+    header_map = label_rows(ws_info)
 
     if not header_map:
         # If template has no recognized headers, nothing can be written
@@ -719,6 +732,7 @@ def write_valve_general_information(
     # 2) Write each provided triple into its matching template row
     # ------------------------------------------------------------
     for label, value in triples:
+        label = norm_label(label)          # label_rows() keys are normalised
         if label not in header_map:
             # Template does not define this field â†’ skip
             continue
@@ -771,7 +785,7 @@ def populate_valve(
     # ------------------------------------------------------------
     meta = component_obj.get("meta", {}) or {}
     comp_long = meta.get("component_long", "") or meta.get("component", "")
-    prefix = extract_prefix(comp_long)
+    prefix = valve_prefix(meta, comp_long)
 
     # ------------------------------------------------------------
     # 1. FEEDBACK VALVES â€” DO NOT WRITE TEMPLATE
@@ -864,6 +878,12 @@ def populate_valve(
         triples=gi_triples,
         helpers=helpers,
     )
+
+    # An unresolved association is reported, not left to look like an answer.
+    if not position_feedback and "position feedback" in label_rows(gi_sheet):
+        ((helpers or {}).get("issues") or {}).setdefault("list", []).append(
+            "unresolved|Position Feedback is written as 'unresolved': no source for the pairing "
+            "of a valve with its feedback is decided (register D-WR-6)")
 
     # ------------------------------------------------------------
     # 10. Done

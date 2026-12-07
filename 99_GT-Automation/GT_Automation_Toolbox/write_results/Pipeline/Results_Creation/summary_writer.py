@@ -50,6 +50,10 @@ class SummaryWriter:
         dbg(f"FAILED XLSX: {failed_xlsx}")
         dbg(f"DIAG TXT   : {diagnostics_txt}")
 
+        # Files THIS run wrote successfully. A path that merely exists on disk may
+        # be a previous run's file, so existence is never used to say it was produced.
+        self.produced: Dict[str, str] = {}
+
         self.failed_rows: List[Dict[str, Any]] = []
         self.empty_parts: List[str] = []
         self.extra_summary: Dict[str, Any] = {}
@@ -113,14 +117,24 @@ class SummaryWriter:
         parent.mkdir(parents=True, exist_ok=True)
 
         if not self.failed_rows:
-            dbg("No failed rows → XLSX not written")
+            # A clean run must not leave the previous run's failures to be read as
+            # current. If the old file cannot be removed that is an error, and
+            # finalize() reports it.
+            self.produced.pop("failed_xlsx", None)
+            if out_path.exists():
+                dbg("No failed rows → removing the previous run's failure report")
+                out_path.unlink()
+            else:
+                dbg("No failed rows → XLSX not written")
             return
 
         dbg(f"Writing failed rows to: {out_path}")
         dbg(f"Row count: {len(self.failed_rows)}")
 
+        self.produced.pop("failed_xlsx", None)
         df = pd.DataFrame(self.failed_rows)
         df.to_excel(out_path, index=False)
+        self.produced["failed_xlsx"] = str(out_path)
 
         size = out_path.stat().st_size
         dbg(f"FAILED XLSX written (size={size} bytes)")
@@ -158,8 +172,10 @@ class SummaryWriter:
         dbg(f"Writing JSON: {out_path}")
         dbg(f"Contents: {self.extra_summary}")
 
+        self.produced.pop("summary_json", None)
         with open(out_path, "w", encoding="utf-8") as f:
             json.dump(self.extra_summary, f, indent=2, ensure_ascii=False)
+        self.produced["summary_json"] = str(out_path)
 
         size = out_path.stat().st_size
         dbg(f"SUMMARY JSON written (size={size} bytes)")
@@ -167,29 +183,46 @@ class SummaryWriter:
     # ----------------------------------------------------------
     # FINALIZATION
     # ----------------------------------------------------------
+    def write_reports(self):
+        """Write the failure report and the diagnostics file. Returns the errors
+        that occurred (empty when both were written); one failing does not stop
+        the other."""
+        errors = []
+        for label, write in (("failure report", self.write_failed_xlsx),
+                             ("diagnostics", self.write_diagnostics_txt)):
+            try:
+                write()
+            except Exception as exc:
+                dbg(f"ERROR writing {label}!")
+                traceback.print_exc()
+                errors.append(f"{label} could not be written: {type(exc).__name__}: {exc}")
+        return errors
+
+    def write_summary(self):
+        """Write the summary file. Returns an error message, or None."""
+        try:
+            self.write_summary_json()
+        except Exception as exc:
+            dbg("ERROR writing SUMMARY JSON!")
+            traceback.print_exc()
+            return f"summary could not be written: {type(exc).__name__}: {exc}"
+        return None
+
     def finalize(self):
+        """Write all three files and return the errors (empty when all were
+        written). The summary file records the problems with the files before it."""
         banner("SUMMARY FINALIZATION")
 
         dbg("Failed rows count : " + str(len(self.failed_rows)))
         dbg("Empty GLX parts   : " + str(len(self.empty_parts)))
         dbg("Summary fields    : " + str(self.extra_summary))
 
-        try:
-            self.write_failed_xlsx()
-        except Exception as exc:
-            dbg("ERROR writing FAILED XLSX!")
-            traceback.print_exc()
+        errors = self.write_reports()
+        if errors:
+            self.extra_summary["write_errors"] = list(errors)
 
-        try:
-            self.write_diagnostics_txt()
-        except Exception as exc:
-            dbg("ERROR writing DIAGNOSTICS TXT!")
-            traceback.print_exc()
+        summary_error = self.write_summary()
+        if summary_error:
+            errors.append(summary_error)
 
-        try:
-            self.write_summary_json()
-        except Exception as exc:
-            dbg("ERROR writing SUMMARY JSON!")
-            traceback.print_exc()
-
-        banner("SUMMARY WRITER COMPLETE")
+        return errors

@@ -18,6 +18,10 @@ import logging
 import traceback
 from typing import Any, Dict, List, Tuple
 
+from write_results.Pipeline import soc
+from write_results.Pipeline.Population.pressure import gauge_if_absolute, to_barg
+from write_results.Pipeline.Population.sheet_helpers import write_number
+
 logger = logging.getLogger(__name__)
 
 
@@ -102,11 +106,12 @@ def _build_operating_points_table(component_obj: Dict[str, Any], parse_case_labe
     # Sorting rules
     def sort_key(r):
         s = (r["State"] or "").lower()
+        op = r["OperatingPoint"] if isinstance(r["OperatingPoint"], int) else 10 ** 9
         if s == "bol":
-            return (0, r["OperatingPoint"])
+            return (0, op)
         if s == "eol":
-            return (1, r["OperatingPoint"])
-        return (2, r["OperatingPoint"])
+            return (1, op)
+        return (2, op)
 
     rows_dict.sort(key=sort_key)
 
@@ -162,8 +167,8 @@ def _write_first_page_generic(
     # ====== Min/max pressure → barg ======
     press_abs = op_table.get("press_abs", [])
     if press_abs:
-        min_barg = round(min(press_abs) - 1.01325, 1)
-        max_barg = round(max(press_abs) - 1.01325, 1)
+        min_barg = to_barg(min(press_abs))
+        max_barg = to_barg(max(press_abs))
         triples.append(("Fluid inlet min pressure", min_barg, "barg"))
         triples.append(("Fluid inlet max pressure", max_barg, "barg"))
 
@@ -339,11 +344,10 @@ def _write_operating_points_horizontal(
         try:
             
             o_str = str(o).strip().lower()
-            # NEW: support both SoC-LP and SoC-HP
-            if o_str in ("soc-lp", "soc lp", "lp"):
-                op_val = -2
-            elif o_str in ("soc-hp", "soc hp", "hp", "soc"):
-                op_val = -1
+            if soc.is_soc_label(o_str):
+                # one assignment for every consumer (Pipeline/soc.py); None while undecided,
+                # so the row is not filled
+                op_val = soc.case_number(o_str)
             else:
                 op_val = int(str(o).strip())
         except:
@@ -356,7 +360,10 @@ def _write_operating_points_horizontal(
 
     by_state_op = {}
     for row_data in rows:
-        state, op = row_data[0], int(row_data[1])
+        try:
+            state, op = row_data[0], int(row_data[1])
+        except (TypeError, ValueError):       # a state-of-charge case with no assignment yet
+            continue
         rowmap = {}
         for i, lbl in enumerate(plot_labels):
             idx = 2 + i
@@ -369,10 +376,19 @@ def _write_operating_points_horizontal(
         comp_long = str(meta.get("component_long") or meta.get("component") or "")
 
     # fill sheet
+    held_back = set()
+    if not soc.confirmed():
+        # Which of the cases -1 / -2 is SOC-HP and which SOC-LP is not established
+        # (register I-26), so nothing is written under the SOC rows.
+        for (state, op), data in by_state_op.items():
+            if op in (-1, -2) and any(v is not None for v in data.values()):
+                held_back.add(f"{state}/case {op}")
     for (state, op), r_idx in existing.items():
         rowmap = by_state_op.get((state, op), {})
         for c, label in col_map.items():
-            val = rowmap.get(label)
+            # Absolute pressure columns are gauge ([barg] headers); a pressure drop is
+            # not offset. The drop logic below reads the raw inlet/outlet values.
+            val = gauge_if_absolute(label, rowmap.get(label))
 
             # --- Combined DP logic (direct preferred, fallback allowed) ---
             if label in ("PressureDrop_bar", "PressureLoss_bar", "PressureDrop", "PressureLoss"):
@@ -410,14 +426,13 @@ def _write_operating_points_horizontal(
                     comp_long, case_key, where, fluid_info_by_component_and_case
                 )
 
-            if isinstance(val, (int, float)):
-                try:
-                    val = round(float(val), 1)
-                except:
-                    pass
-
             if val is not None:
-                ws.cell(row=r_idx, column=c, value=val)
+                write_number(ws, r_idx, c, val)       # full precision, one decimal shown
+
+    if held_back:
+        ((helpers or {}).get("issues") or {}).setdefault("list", []).append(
+            "soc|SoC rows not written, the assignment of the cases -1 and -2 to SOC-HP and "
+            "SOC-LP is not established (register I-26): " + ", ".join(sorted(held_back)))
 
 
 # ===============================================================

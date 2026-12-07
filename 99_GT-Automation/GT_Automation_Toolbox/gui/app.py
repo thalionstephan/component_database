@@ -9,7 +9,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from toolbox.config_loader import load_settings
 from toolbox.logging_setup import setup_logging
-from toolbox.progress import ProgressReporter
+from toolbox.progress import ProgressReporter, UiQueue
 
 from gui.tabs.component_tab import ComponentTab
 from gui.tabs.version_tab import VersionTab
@@ -28,6 +28,11 @@ class App:
         self._settings = load_settings()
         self._cancel_ref: list = [False]
         self._running = False
+
+        # Worker threads hand work to the main thread through this queue and never
+        # call Tk themselves. Started here, on the main thread.
+        self.ui = UiQueue(root)
+        self.ui.start()
 
         notebook = ttk.Notebook(root)
 
@@ -67,7 +72,7 @@ class App:
             font=("Segoe UI", 8),
         ).pack(anchor="e", padx=2, pady=2)
 
-        setup_logging(log_widget=self._log_panel)
+        setup_logging(log_widget=self._log_panel, ui_queue=self.ui)
 
     # ------------------------------------------------------------------
     # Interface used by tab modules
@@ -89,7 +94,8 @@ class App:
         self._cancel_ref[0] = True
 
     def make_reporter(self, progress_bar, status_label) -> ProgressReporter:
-        return ProgressReporter(progress_bar, status_label, self._cancel_ref, self.root)
+        return ProgressReporter(progress_bar, status_label, self._cancel_ref, self.root,
+                                ui_queue=self.ui)
 
     def show_result_window(self, title: str, results: list) -> None:
         win = tk.Toplevel(self.root)

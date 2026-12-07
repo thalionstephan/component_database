@@ -13,12 +13,13 @@ from typing import Any, Dict, List, Tuple
 logger = logging.getLogger(__name__)
 
 # Import configuration (boiling tables, offsets, fluid codes, etc.)
+from write_results.Pipeline.Population.sheet_helpers import (canonical_columns, header_key, header_text_columns, label_rows, norm_label)
+from write_results.Pipeline.Population.pressure import to_bara, to_barg
 from write_results.Pipeline.config import (
     BOILING_TABLE_WATER,
     BOILING_TABLE_METHANOL,
     WORST_CASE_TEMP_OFFSET,
     WORST_CASE_PRESSURE_OFFSET,
-    ABS_TO_GAUGE_OFFSET,
     FLUID_CODE_MAP,
     PROJECT,
     PID_REVISION,
@@ -30,16 +31,6 @@ from write_results.Pipeline.config import (
 # ======================================================================
 # BASIC HELPER FUNCTIONS (Used Globally)
 # ======================================================================
-
-def to_barg(p: float | None) -> float | None:
-    """Convert absolute pressure (bar abs) to barg using config offset."""
-    if p is None:
-        return None
-    try:
-        return float(p) - ABS_TO_GAUGE_OFFSET
-    except Exception:
-        return None
-    
 
 def is_he_component(component_obj: Dict[str, Any]) -> bool:
     meta = component_obj.get("meta", {}) or {}
@@ -144,7 +135,7 @@ def get_header_map_for_sheet(ws, helpers) -> Dict[str, int]:
       â†’ graceful fallback if helper missing
     """
     if helpers and "map_horizontal_headers" in helpers:
-        return helpers["map_horizontal_headers"](ws)
+        return header_text_columns(ws)
     return {}  # fallback (should not happen in proper orchestrator usage)
 
 
@@ -162,7 +153,7 @@ def resolve_target_row(ws, system_state: str, operating_point: str) -> int | Non
     Template-driven row finder (Option 2):
     Find the row where:
         column A == system_state (e.g. "BoL", "EoL")
-        column B == operating_point (e.g. "10", "SOC-LP")
+        column B == operating_point (e.g. "10", "20")
     """
     for r in range(1, ws.max_row + 1):
         s = ws.cell(r, 1).value
@@ -226,8 +217,8 @@ def extract_op_data(component_obj: Dict[str, Any]) -> Tuple[List[dict], List[dic
         hot_entry = {
             "System state": system_state,
             "Operating point": op_point,
-            "Temperature inlet [Â°C]": hi.get("temperature", {}).get("value"),
-            "Temperature outlet [Â°C]": ho.get("temperature", {}).get("value"),
+            "Temperature inlet [°C]": hi.get("temperature", {}).get("value"),
+            "Temperature outlet [°C]": ho.get("temperature", {}).get("value"),
             "Heat [W]": h.get("heat", {}).get("value"),
             "Pressure inlet [barg]": to_barg(hi.get("pressure", {}).get("value")),
             "Pressure outlet [barg]": to_barg(ho.get("pressure", {}).get("value")),
@@ -253,8 +244,8 @@ def extract_op_data(component_obj: Dict[str, Any]) -> Tuple[List[dict], List[dic
         cold_entry = {
             "System state": system_state,
             "Operating point": op_point,
-            "Temperature inlet [Â°C]": ci.get("temperature", {}).get("value"),
-            "Temperature outlet [Â°C]": co.get("temperature", {}).get("value"),
+            "Temperature inlet [°C]": ci.get("temperature", {}).get("value"),
+            "Temperature outlet [°C]": co.get("temperature", {}).get("value"),
             "Heat [W]": c.get("heat", {}).get("value"),
             "Pressure inlet [barg]": to_barg(ci.get("pressure", {}).get("value")),
             "Pressure outlet [barg]": to_barg(co.get("pressure", {}).get("value")),
@@ -292,7 +283,7 @@ class HEFluidStats:
         # Identifikation
         self.fluid_name = fluid_name
 
-        # Temperature (Â°C)
+        # Temperature (°C)
         self.t_in_vals: List[float] = []
 
         # Pressure (barg)
@@ -376,7 +367,7 @@ def compute_he_statistics(
     # Populate HOT side stats
     # -----------------------------
     for row in hot_rows:
-        t = row.get("Temperature inlet [Â°C]")
+        t = row.get("Temperature inlet [°C]")
         if t is not None:
             hot_stats.t_in_vals.append(t)
 
@@ -400,7 +391,7 @@ def compute_he_statistics(
     # Populate COLD side stats
     # -----------------------------
     for row in cold_rows:
-        t = row.get("Temperature inlet [Â°C]")
+        t = row.get("Temperature inlet [°C]")
         if t is not None:
             cold_stats.t_in_vals.append(t)
 
@@ -426,7 +417,7 @@ def compute_he_statistics(
     if hot_stats.t_in_vals and hot_stats.p_in_vals:
         t_min = hot_stats.t_min
         t_max = hot_stats.t_max
-        p_abs = max(p + ABS_TO_GAUGE_OFFSET for p in hot_stats.p_in_vals)
+        p_abs = max(to_bara(p) for p in hot_stats.p_in_vals)
         hot_stats.phase_transition = detect_phase_transition(
             hot_stats.fluid_name, t_min, t_max, p_abs
         )
@@ -434,13 +425,13 @@ def compute_he_statistics(
     if cold_stats.t_in_vals and cold_stats.p_in_vals:
         t_min = cold_stats.t_min
         t_max = cold_stats.t_max
-        p_abs = max(p + ABS_TO_GAUGE_OFFSET for p in cold_stats.p_in_vals)
+        p_abs = max(to_bara(p) for p in cold_stats.p_in_vals)
         cold_stats.phase_transition = detect_phase_transition(
             cold_stats.fluid_name, t_min, t_max, p_abs
         )
 
     # ---------------------------------------------------------------
-    # Worstâ€‘Case values (Â±30Â°C, Â±3 bar)
+    # Worstâ€‘Case values (Â±30°C, Â±3 bar)
     # ---------------------------------------------------------------
 
     # HOT
@@ -472,6 +463,22 @@ def compute_he_statistics(
 # Template-driven Writer using excel_io header mapping
 # ======================================================================
 
+def _report_unfilled_same_quantity(ws, rows, helpers):
+    """A header that names a quantity the HE writes but whose text differs from the one the
+    populator writes under (`cp inlet [W/(mK)]` against `cp inlet [J/(kgK)]`) gets no value;
+    that is reported instead of left silent (WP-2b: the unit has to fit before a value is
+    written, and a conductivity unit is not a specific heat)."""
+    if not rows:
+        return
+    written = {header_key(k): k for k in rows[0] if k not in ("System state", "Operating point")}
+    sink = (helpers or {}).get("issues") or {}
+    for text in header_text_columns(ws):
+        if text not in rows[0] and header_key(text) in written:
+            sink.setdefault("list", []).append(
+                f"unit|'{text}' names the quantity the heat exchanger writes as "
+                f"'{written[header_key(text)]}' but its unit differs; no value is written")
+
+
 def write_operating_points(
     ws_hot,
     ws_cold,
@@ -494,6 +501,9 @@ def write_operating_points(
     # ------------------------------------------------------------
     map_hot = get_header_map_for_sheet(ws_hot, helpers)
     map_cold = get_header_map_for_sheet(ws_cold, helpers)
+
+    _report_unfilled_same_quantity(ws_hot, hot_rows, helpers)
+    _report_unfilled_same_quantity(ws_cold, cold_rows, helpers)
 
     # ------------------------------------------------------------
     # 2. Write HOT-SIDE operating points
@@ -542,7 +552,10 @@ def build_general_info_triples(
     hot_stats: HEFluidStats,
     cold_stats: HEFluidStats,
     fluid_hot_name: str,
-    fluid_cold_name: str
+    fluid_cold_name: str,
+    project: str | None = None,
+    pid_revision: str | None = None,
+    pid_number: str | None = None,
 ) -> List[Tuple[str, Any]]:
     """
     Builds a dynamic list of (excel_label, value) required for the
@@ -564,17 +577,19 @@ def build_general_info_triples(
     # Project / Revision / Component Identity
     # ------------------------------------------------------------------
     triples.append(("Date of file creation", datetime.today().strftime("%Y-%m-%d")))
-    triples.append((
-        "Simulation file name",
-        ", ".join(filter(None, [
-            Path(GLX_FILE_BoL).stem if GLX_FILE_BoL else None,
-            Path(GLX_FILE_EoL).stem if GLX_FILE_EoL else None
-        ]))
-    ))
-    triples.append(("Project", PROJECT))
-    triples.append(("P&ID Revision", PID_REVISION))
-    triples.append(("P&ID Number", component_long))
-    triples.append(("Designation", f"Heat Exchanger â€“ {fluid_hot_name}"))
+    # The identity of THIS run, like every other populator: the project, revision and
+    # P&ID number the caller passed, and the files the results were read from. The config
+    # constants are only the fallback for a caller that passes nothing (WP-2b: they used
+    # to be written unconditionally, so a run for another project carried the settings
+    # file's name, revision and result file).
+    sources = meta.get("source_files") or ([meta["source_file"]] if meta.get("source_file") else [])
+    files = [Path(str(f)).stem for f in sources] or [
+        Path(str(f)).stem for f in (GLX_FILE_BoL, GLX_FILE_EoL) if f]
+    triples.append(("Simulation file name", ", ".join(files)))
+    triples.append(("Project", PROJECT if project is None else project))
+    triples.append(("P&ID Revision", PID_REVISION if pid_revision is None else pid_revision))
+    triples.append(("P&ID Number", component_long if pid_number is None else pid_number))
+    triples.append(("Designation", f"Heat Exchanger – {fluid_hot_name}"))
 
     # ------------------------------------------------------------------
     # Fluid 1 (Hot)
@@ -655,12 +670,13 @@ def write_general_information(
     # ------------------------------------------------------------
     # Dynamic column/row header mapping for the GI sheet
     # ------------------------------------------------------------
-    header_map = get_header_map_for_sheet(ws_info, helpers)
+    header_map = label_rows(ws_info)
 
     # ------------------------------------------------------------
     # Write values
     # ------------------------------------------------------------
     for label, value in triples:
+        label = norm_label(label)          # label_rows() keys are normalised
         if label not in header_map:
             # Template does not contain this field â†’ skip silently
             continue
@@ -674,7 +690,7 @@ def write_general_information(
 
 # ======================================================================
 # BLOCK H â€” Main Orchestrator (populate_he)
-# Combines all blocks Aâ€“G into one final dynamic HE-population pipeline.
+# Combines all blocks A–G into one final dynamic HE-population pipeline.
 # ======================================================================
 
 def populate_he(
@@ -683,7 +699,10 @@ def populate_he(
     *,
     helpers=None,
     var_to_label=None,
-    diag=False
+    diag=False,
+    project=None,
+    pid_revision=None,
+    pid_number=None,
 ):
     """
     FINAL ENTRY POINT.
@@ -745,7 +764,10 @@ def populate_he(
         hot_stats=hot_stats,
         cold_stats=cold_stats,
         fluid_hot_name=fluid_hot_name,
-        fluid_cold_name=fluid_cold_name
+        fluid_cold_name=fluid_cold_name,
+        project=project,
+        pid_revision=pid_revision,
+        pid_number=pid_number,
     )
 
     # ------------------------------------------------------------

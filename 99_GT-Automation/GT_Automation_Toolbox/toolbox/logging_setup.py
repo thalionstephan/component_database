@@ -44,21 +44,29 @@ LOG_DATE_FORMAT = "%H:%M:%S"
 class TkLogHandler(logging.Handler):
     """
     Logging handler that appends records to a tkinter ScrolledText widget.
-    Safe to call from worker threads: appends are scheduled via widget.after().
+
+    Safe to call from worker threads. With a `ui_queue` (toolbox.progress.UiQueue)
+    the record is only put on a queue that the main thread drains, so a worker that
+    logs makes no Tk call at all. Without one, the append is scheduled with
+    `widget.after(0, ...)`, which IS a Tk call from the logging thread; that is kept
+    only as the fallback for callers that have no queue.
     """
 
-    def __init__(self, widget) -> None:
+    def __init__(self, widget, ui_queue=None) -> None:
         super().__init__()
         self._widget = widget
+        self._ui_queue = ui_queue
         self.setFormatter(logging.Formatter(LOG_FORMAT, datefmt=LOG_DATE_FORMAT))
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
             msg = self.format(record) + "\n"
             tag = _LEVEL_TAG.get(record.levelno, "info")
-            widget = self._widget
-            # Schedule on the main thread to avoid Tkinter thread-safety issues
-            widget.after(0, self._append, msg, tag)
+            if self._ui_queue is not None:
+                self._ui_queue.post(lambda: self._append(msg, tag))
+            else:
+                # Schedule on the main thread to avoid Tkinter thread-safety issues
+                self._widget.after(0, self._append, msg, tag)
         except Exception:
             self.handleError(record)
 
@@ -83,6 +91,7 @@ def setup_logging(
     log_widget=None,
     log_level: int = logging.DEBUG,
     logger_name: Optional[str] = None,
+    ui_queue=None,
 ) -> logging.Logger:
     """
     Configure the root logger (or a named logger) for the toolbox.
@@ -96,6 +105,9 @@ def setup_logging(
         Minimum level forwarded to all handlers.
     logger_name:
         Logger to configure.  Defaults to the root logger (None).
+    ui_queue:
+        A UiQueue. When given, log lines reach the widget through it, so worker
+        threads never call Tk to log.
 
     Returns
     -------
@@ -119,7 +131,7 @@ def setup_logging(
     # Tkinter widget handler
     if log_widget is not None:
         _configure_widget_tags(log_widget)
-        tk_handler = TkLogHandler(log_widget)
+        tk_handler = TkLogHandler(log_widget, ui_queue=ui_queue)
         tk_handler.setLevel(log_level)
         logger.addHandler(tk_handler)
 

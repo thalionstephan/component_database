@@ -95,41 +95,104 @@ class ResultsTab(ttk.Frame):
         tk.Button(btn_frame, text="Cancel",
                   command=self._app.cancel).pack(side="left", padx=10)
 
+    def _collect_params(self):
+        """Read the form. These are Tk calls, so this runs on the main thread only;
+        the worker is handed the values and reads no widget."""
+        return dict(
+            project=self._project.get(),
+            pid_revision=self._pid_rev.get(),
+            pid_number=self._pid_num.get(),
+            glx_bol=self._glx_bol.get(),
+            glx_eol=self._glx_eol.get(),
+            do_components=self._do_components.get(),
+            do_pipes=self._do_pipes.get(),
+            extract_time_series=self._do_ts.get(),
+            ts_case_mode=self._get_ts_mode(),
+            port_post=int(self._port_post.get()),
+        )
+
     def _start(self):
         if self._app.is_running():
             messagebox.showwarning("Warning", "Process already running!")
+            return
+        try:
+            params = self._collect_params()
+        except ValueError as e:
+            messagebox.showerror("Error", f"Invalid value in the form: {e}")
             return
         self._progress["value"] = 0
         self._status.config(text="Starting...")
         self._app.start_run()
         self._run_btn.config(state="disabled")
-        threading.Thread(target=self._run, daemon=True).start()
-
-    def _run(self):
         reporter = self._app.make_reporter(self._progress, self._status)
+        threading.Thread(target=self._run, args=(params, reporter), daemon=True).start()
+
+    def _run(self, params, reporter):
+        """Worker thread. Runs the pipeline and nothing else. It calls no Tk
+        function at all: the form was read on the main thread, and the outcome is
+        posted to the app's UI queue, which the main thread polls; `_finish` runs
+        there."""
+        outcome = ("error", None)
         try:
-            run_pipeline(
-                project=self._project.get(),
-                pid_revision=self._pid_rev.get(),
-                pid_number=self._pid_num.get(),
-                glx_bol=self._glx_bol.get(),
-                glx_eol=self._glx_eol.get(),
-                do_components=self._do_components.get(),
-                do_pipes=self._do_pipes.get(),
-                extract_time_series=self._do_ts.get(),
-                ts_case_mode=self._get_ts_mode(),
-                progress_callback=reporter.update,
-                port_post=int(self._port_post.get()),
-            )
-            messagebox.showinfo("Done", "Pipeline finished!")
-        except OperationCancelled:
-            self._status.config(text="Cancelled")
-            messagebox.showinfo("Cancelled", "Pipeline cancelled by user.")
+            result = run_pipeline(**params, progress_callback=reporter.update)
+            outcome = ("result", result)
+        except OperationCancelled as e:
+            outcome = ("cancelled", e)
         except Exception as e:
-            messagebox.showerror("Error", str(e))
+            outcome = ("error", e)
+        finally:
+            self._app.ui.post(lambda: self._finish(*outcome))
+
+    def _finish(self, kind, payload):
+        """Main thread: show what happened, then release the run."""
+        try:
+            if kind == "result":
+                self._show_result(payload)
+            elif kind == "cancelled":
+                self._status.config(text="Cancelled")
+                messagebox.showinfo("Cancelled", self._describe_stopped(
+                    "Pipeline cancelled by user.", payload))
+            else:
+                self._status.config(text="Failed")
+                messagebox.showerror("Error", self._describe_stopped(str(payload), payload))
         finally:
             self._app.finish_run()
             self._run_btn.config(state="normal")
+
+    @staticmethod
+    def _describe(result):
+        """Counts per category, the errors, and where the produced files are."""
+        lines = [f"Result: {result.status}"]
+        for name, label in (("components", "Component workbooks"), ("pipes", "Pipes"),
+                            ("time_series", "Time-series files")):
+            c = getattr(result, name)
+            if c.requested:
+                line = f"{label}: {c.written} of {c.requested} written"
+                for word, number in (("failed", c.failed), ("skipped", c.skipped),
+                                     ("not processed", c.unprocessed)):
+                    if number:
+                        line += f", {number} {word}"
+                lines.append(line)
+        lines.extend(result.errors)
+        if result.failed_xlsx:
+            lines.append(f"Failure report: {result.failed_xlsx}")
+        if result.summary_json:
+            lines.append(f"Summary: {result.summary_json}")
+        return "\n".join(lines)
+
+    @classmethod
+    def _describe_stopped(cls, headline, exc):
+        """The exception's own message first, then the run result it carries, if any."""
+        result = getattr(exc, "run_result", None)
+        return headline if result is None else f"{headline}\n\n{cls._describe(result)}"
+
+    @classmethod
+    def _show_result(cls, result) -> None:
+        text = cls._describe(result)
+        if result.status == "successful":
+            messagebox.showinfo("Done", text)
+        else:
+            messagebox.showwarning("Finished with problems", text)
 
     def _set_ts_mode(self, mode: str) -> None:
         for var in (self._ts_all, self._ts_eol, self._ts_bol, self._ts_bol100, self._ts_eol100):

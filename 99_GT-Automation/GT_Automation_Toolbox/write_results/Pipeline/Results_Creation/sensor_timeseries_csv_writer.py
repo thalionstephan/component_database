@@ -4,6 +4,8 @@ from __future__ import annotations
 from typing import Dict, Any
 from pathlib import Path
 import csv
+from dataclasses import dataclass, field
+from typing import List
 
 
 def sanitize_filename(text: str) -> str:
@@ -32,6 +34,19 @@ def sanitize_filename(text: str) -> str:
     return text.strip()
 
 
+@dataclass
+class ExportOutcome:
+    """What the export actually did, file by file.
+
+    written  files that were opened and fully written
+    skipped  series with no time or no value data, which the export leaves out
+    failed   one message per file that could not be written
+    """
+    written: int = 0
+    skipped: int = 0
+    failed: List[str] = field(default_factory=list)
+
+
 def write_sensor_timeseries_csvs(
     timeseries_data: Dict[str, Any],
     *,
@@ -57,6 +72,8 @@ def write_sensor_timeseries_csvs(
         exist_ok=True
     )
 
+    skipped = 0
+    failures = []
     total_files = 0
     total_failed = 0
 
@@ -101,6 +118,7 @@ def write_sensor_timeseries_csvs(
                 y_vals = data.get("y", [])
 
                 if not x_vals or not y_vals:
+                    skipped += 1
                     continue
 
                 safe_signal = sanitize_filename(
@@ -144,6 +162,7 @@ def write_sensor_timeseries_csvs(
                 except Exception as e:
 
                     total_failed += 1
+                    failures.append(f"{case_name}/{filename}: {type(e).__name__}: {e}")
 
                     print(
                         f"[TS-CSV] Failed: "
@@ -169,3 +188,5 @@ def write_sensor_timeseries_csvs(
         f"[TS-CSV] Files failed: "
         f"{total_failed}"
     )
+
+    return ExportOutcome(written=total_files, skipped=skipped, failed=failures)

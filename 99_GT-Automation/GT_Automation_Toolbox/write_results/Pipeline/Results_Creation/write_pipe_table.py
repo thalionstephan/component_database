@@ -6,6 +6,42 @@ import pandas as pd
 
 from toolbox import excel_cache
 
+# Columns of the pipe list that the fill writes: DN, diameter and the six results.
+FILLED_COLUMNS = (4, 5, 11, 12, 13, 14, 15, 16)
+
+
+def filled_path(out_dir, source_excel):
+    """Where write_pipe_table() saves the filled copy of the pipe list."""
+    return Path(out_dir) / (Path(source_excel).stem + "_filled.xlsx")
+
+
+def confirm_filled_rows(filled_file, pipe_names):
+    """
+    The pipes that actually have a populated row in the SAVED filled pipe list.
+
+    Reopens the file from disk and applies the same row-to-pipe matching the
+    fill uses (first pipe whose name the row starts with), so a pipe counts as
+    written only if a row was matched to it and holds a value in one of the
+    filled columns. Having extracted values for a pipe is not enough: no row may
+    match it, and a matched row may have received nothing. The matching rule is
+    the fill's own, not a decision about pipe identity.
+    """
+    saved = pd.read_excel(filled_file, header=0)
+    names = {str(p).upper().strip(): p for p in pipe_names}
+    confirmed = set()
+
+    for i in range(len(saved)):
+        row_name = str(saved.iloc[i, 0]).upper().strip()
+        for key, original in names.items():
+            if row_name.startswith(key):
+                if any(pd.notna(saved.iloc[i, c]) and str(saved.iloc[i, c]).strip() != ""
+                       for c in FILLED_COLUMNS if c < saved.shape[1]):
+                    confirmed.add(original)
+                break
+
+    return confirmed
+
+
 def write_pipe_table(pipes, out_dir, source_excel):
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -88,7 +124,7 @@ def write_pipe_table(pipes, out_dir, source_excel):
 
                 break
 
-    filled_file = out_dir / (source_excel.stem + "_filled.xlsx")
+    filled_file = filled_path(out_dir, source_excel)
     df_pipe.to_excel(filled_file, index=False)
 
     print("✅ Pipe List filled:", filled_file)

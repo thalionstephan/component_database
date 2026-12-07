@@ -17,12 +17,19 @@ from write_results.Pipeline.config import (
 )
 
 from toolbox import excel_cache
+from toolbox.progress import OperationCancelled
+from write_results.Pipeline.run_result import (
+    CANCELLED, FAILED, SUCCESSFUL, Counts, RunResult, classify, reconciliation_errors,
+)
+from write_results.Pipeline.lifecycle_merge import merge_glx_data, merge_lifecycles  # noqa: F401
 from write_results.Pipeline.Results_Extraction.data_loader import load_components_and_templates
 from write_results.Pipeline.Results_Extraction.glx_runner import run_extraction
 from write_results.Pipeline.Results_Creation.summary_writer import SummaryWriter
 from write_results.Pipeline.Population.template_populator import populate_templates_from_memory
 from write_results.Pipeline.Results_Extraction.excel_io import read_piping_from_excel
-from write_results.Pipeline.Results_Creation.write_pipe_table import write_pipe_table
+from write_results.Pipeline.Results_Creation.write_pipe_table import (
+    confirm_filled_rows, filled_path, write_pipe_table,
+)
 from write_results.Pipeline.Results_Extraction.glx_sensor_timeseries_extractor import extract_sensor_timeseries
 from write_results.Pipeline.Results_Creation.sensor_timeseries_csv_writer import write_sensor_timeseries_csvs
 from write_results.Pipeline.Population.sensor_populator import sensor_prefix, SENSOR_RESULTS
@@ -34,16 +41,22 @@ logger = logging.getLogger(__name__)
 # Helpers
 # ---------------------------------------------------------------------------
 
-def merge_glx_data(*sources):
-    """Merge GLX result dicts from multiple documents (BoL + EoL)."""
-    merged = {}
-    for src in sources:
-        for res_key, block in (src or {}).items():
-            if res_key not in merged:
-                merged[res_key] = {"cases": {}}
-            for case, data in (block.get("cases") or {}).items():
-                merged[res_key]["cases"][case] = data
-    return merged
+def _with_identity(block, component, short, long_name):
+    """The block with the component's identity taken from the component list.
+
+    The component list is the authority for what a component is: its type decides
+    which populator runs (a name substring can misfire), and the long and short
+    names are what the filled workbook is named and labelled by.
+    """
+    meta = dict(block.get("meta") or {})
+    meta.update({
+        "name_short": short,
+        "component_long": long_name,
+        "component_type": component.component_type,
+        "raw_type": component.extra.get("raw_type", ""),
+        "pid": component.extra.get("pid", ""),
+    })
+    return {**block, "meta": meta}
 
 
 def _detect_sensors(components):
@@ -99,30 +112,57 @@ def _close_gt_post_session(post_app) -> None:
 def _run_component_phase(
     doc_bol, doc_eol, glx_eol, components,
     project, pid_revision, pid_number,
-    summary, prog_step,
+    summary, prog_step, counts=None, glx_bol=None, errors=None,
 ):
-    """Extract GLX results for every component and write populated templates."""
+    """Extract GLX results for every component and write populated templates.
+
+    Fills `counts` as it goes, not at the end, so a run that is cancelled or
+    fails halfway still reports the workbooks it had already saved; whatever it
+    never reached is closed out as unprocessed by the caller. Every component is
+    either written or failed (nothing is skipped by design yet; that policy is
+    still pending). Cases excluded by the lifecycle rule and metadata the two
+    files disagree on are appended to `errors`, so a run that dropped something
+    cannot read as successful. Returns `counts`.
+    """
+    counts = counts if counts is not None else Counts()
+    counts.requested = len(components)
+    failed_before = len(summary.failed_rows)
+
+    def sync_failed():
+        counts.failed = len(summary.failed_rows) - failed_before
 
     prog_step("GLX extraction (BoL)")
     logger.info("Running GLX extraction (BoL)...")
-    glx_bol_data = run_extraction(doc=doc_bol, components=components)
+    glx_bol_data = run_extraction(doc=doc_bol, components=components, source_file=glx_bol)
     logger.info("GLX BoL extraction done — %d blocks.", len(glx_bol_data))
 
     prog_step("GLX extraction (EoL)")
     if glx_eol and doc_eol is not None:
         logger.info("Running GLX extraction (EoL)...")
-        glx_eol_data = run_extraction(doc=doc_eol, components=components)
+        glx_eol_data = run_extraction(doc=doc_eol, components=components, source_file=glx_eol)
         logger.info("GLX EoL extraction done — %d blocks.", len(glx_eol_data))
     else:
         glx_eol_data = {}
 
-    merged_glx = merge_glx_data(glx_bol_data, glx_eol_data)
-    logger.info("Merged GLX blocks: %d", len(merged_glx))
+    two_files = bool(glx_eol and doc_eol is not None)
+    merged_glx, lifecycle = merge_lifecycles(
+        glx_bol_data, glx_eol_data, two_files=two_files, bol_file=glx_bol, eol_file=glx_eol)
+    logger.info("Merged GLX blocks: %d (%s)", len(merged_glx),
+                "BoL and EoL file" if two_files else "one file, every case used")
+    if errors is not None:
+        errors.extend(lifecycle.errors())
 
     fluid_name_map = {
         cc.name: FLUID_CODE_MAP.get((cc.extra.get("fluid_code") or "").strip(), "-")
         for cc in components
     }
+
+    # Unit problems: a dataset whose unit does not fit its plot name (found at extraction)
+    # and a template header whose unit does not fit its signal (found at population). In
+    # both cases the value is not written; the run reports it.
+    unit_issues = [(key, "unit|" + problem)
+                   for key, block in merged_glx.items()
+                   for problem in (block.get("meta") or {}).get("unit_issues", [])]
 
     for c in components:
         long_name = c.name.strip()
@@ -134,6 +174,7 @@ def _run_component_phase(
         # cancellation — with a single "Writing components" call, Cancel stayed
         # unresponsive for the entire loop. Placed before the `continue` guards
         # below so the bar advances for every component, skipped or not.
+        sync_failed()          # the previous component's outcome, before a cancel can fire
         prog_step(f"Writing {short or long_name}")
 
         logger.debug("Component: %s  |  short: %s  |  key: %s", long_name, short, comp_key)
@@ -160,7 +201,7 @@ def _run_component_phase(
             )
             continue
 
-        block = merged_glx[comp_key]
+        block = _with_identity(merged_glx[comp_key], c, short, long_name)
         cases = block.get("cases", {}) or {}
 
         if not any(isinstance(v, dict) and v for v in cases.values()):
@@ -195,6 +236,7 @@ def _run_component_phase(
                 fluid_code_map_override=FLUID_CODE_MAP,
                 type_map_override=TYPE_MAP,
                 diag=True,
+                issues=unit_issues,
             )
         except Exception as exc:
             # A single component's population must not abort the whole run —
@@ -214,11 +256,79 @@ def _run_component_phase(
             )
             continue
 
+        counts.written += 1
 
-def _run_pipe_phase(doc_bol, prog_step):
+    if errors is not None:
+        errors.extend(population_issue_messages(unit_issues))
+    sync_failed()
+    return counts
+
+
+ISSUE_KINDS = {
+    "unit": "unit mismatch, no value written",
+    "soc": "state-of-charge rows held back",
+    "unresolved": "left unresolved",
+    "collision": "signal collision, no value written",
+}
+
+
+def population_issue_messages(issues, limit=5):
+    """One message per distinct reason, naming a few of the components it applies to. A reason
+    starts with its kind (`unit|`, `soc|`, `unresolved|`, `collision|`)."""
+    by_reason = {}
+    for component, reason in issues:
+        by_reason.setdefault(reason, []).append(component)
+    messages = []
+    for reason, components in by_reason.items():
+        kind, _, text = reason.partition("|")
+        if kind not in ISSUE_KINDS:
+            kind, text = "", reason
+        names = sorted(set(components))
+        prefix = f"{ISSUE_KINDS[kind]}: " if kind else ""
+        messages.append(f"{prefix}{text} ({len(names)} component(s): {', '.join(names[:3])}"
+                        f"{', ...' if len(names) > 3 else ''})")
+    return _summarise(messages, limit)
+
+
+def _pipe_counts(pipes, confirmed_pipes):
+    """A requested pipe is written only if the saved pipe list holds a populated
+    row for it (see `confirm_filled_rows`); every other requested pipe failed."""
+    written = len(set(confirmed_pipes) & set(pipes))
+    return Counts(requested=len(pipes), written=written, skipped=0,
+                  failed=len(pipes) - written)
+
+
+def _series_in(ts_data):
+    """Every (case, sensor, signal) series the extraction returned."""
+    return [(case, sensor, signal)
+            for case, sensors in (ts_data or {}).items()
+            for sensor, signals in sensors.items()
+            for signal in signals]
+
+
+def _sensors_with_data(ts_data):
+    names = set()
+    for sensors in (ts_data or {}).values():
+        for sensor, signals in sensors.items():
+            if any(d.get("x") and d.get("y") for d in signals.values()):
+                names.add(sensor)
+    return names
+
+
+def _summarise(messages, limit=5):
+    """The first few messages, then a count of the rest."""
+    shown = list(messages[:limit])
+    if len(messages) > limit:
+        shown.append(f"... and {len(messages) - limit} more")
+    return shown
+
+
+def _run_pipe_phase(doc_bol, prog_step, counts=None):
     """Extract pipe results and write the pipe table.
 
-    Returns (pipes, pipes_extracted, written_pipes, pipe_table_path).
+    Returns (pipes, pipes_extracted, written_pipes, pipe_table_path), where
+    `written_pipes` are the pipes with a populated row in the SAVED pipe list.
+    `counts.requested` is set as soon as the pipe list has been read.
     """
 
     logger.info("=" * 40)
@@ -228,6 +338,8 @@ def _run_pipe_phase(doc_bol, prog_step):
     prog_step("Loading pipes")
     pipes = read_piping_from_excel(PIPING_EXCEL)
     logger.info("Loaded %d pipes.", len(pipes))
+    if counts is not None:
+        counts.requested = len(pipes)
 
     pipes_extracted = {}
     if GLX_FILE_BoL:
@@ -246,10 +358,9 @@ def _run_pipe_phase(doc_bol, prog_step):
         source_excel=PIPING_EXCEL,
     )
 
-    written_pipes = [
-        name for name, pdata in pipes_extracted.items()
-        if any(v not in ("", None) for v in pdata.values())
-    ]
+    # Confirmed from the file on disk, not from what was extracted.
+    written_pipes = sorted(confirm_filled_rows(
+        filled_path(OUTPUT_PIPES_DIR, PIPING_EXCEL), pipes_extracted.keys()))
 
     return pipes, pipes_extracted, written_pipes, pipe_table_path
 
@@ -257,11 +368,17 @@ def _run_pipe_phase(doc_bol, prog_step):
 def _run_timeseries_phase(doc_bol, components, ts_case_mode):
     """Extract and write sensor time series.
 
-    Exceptions are caught and logged here exactly as before, so a failure
-    in this phase never aborts the rest of the pipeline.
+    Returns (counts, errors). The unit is the CSV file: `requested` is every
+    series the extraction returned, `written` the files that were fully written,
+    `skipped` the series with no data, `failed` the files that could not be
+    written. Per-file failures and sensors with no data at all are returned as
+    errors, so a run with missing exports cannot read as successful. An
+    exception in this phase is caught here, as before, so it never aborts the
+    rest of the run; the number of files is then unknown and is not guessed.
     """
 
     logger.info("Sensor time series extraction enabled.")
+    sensor_list = []
     try:
         sensor_list = _detect_sensors(components)
         logger.info("Sensors detected: %d", len(sensor_list))
@@ -277,11 +394,26 @@ def _run_timeseries_phase(doc_bol, components, ts_case_mode):
                 case_mode=ts_case_mode,
             )
             OUTPUT_TIME_SERIES.mkdir(parents=True, exist_ok=True)
-            write_sensor_timeseries_csvs(ts_data, base_dir=OUTPUT_TIME_SERIES)
+            outcome = write_sensor_timeseries_csvs(ts_data, base_dir=OUTPUT_TIME_SERIES)
             logger.info("Sensor time series export finished.")
+            written = getattr(outcome, "written", 0)
+            skipped = getattr(outcome, "skipped", 0)
+            file_failures = list(getattr(outcome, "failed", []) or [])
+            counts = Counts(requested=len(_series_in(ts_data)), written=written,
+                            skipped=skipped, failed=len(file_failures))
+            errors = [f"time series file not written: {m}" for m in _summarise(file_failures)]
+            missing = sorted(set(sensor_list) - _sensors_with_data(ts_data))
+            errors += [f"no time series data for sensor {name}" for name in _summarise(missing)]
+            return counts, errors
 
-    except Exception:
+    except OperationCancelled:
+        raise
+
+    except Exception as exc:
         logger.error("Time series extraction failed:\n%s", traceback.format_exc())
+        return Counts(), [f"time series extraction failed: {type(exc).__name__}: {exc}"]
+
+    return Counts(), []
 
 
 # ---------------------------------------------------------------------------
@@ -310,6 +442,16 @@ def run_pipeline(
     summary = SummaryWriter(SUMMARY_JSON, FAILED_XLSX, DIAG_TXT)
     t0 = time()
 
+    counts = {"components": Counts(), "pipes": Counts(), "time_series": Counts()}
+    errors = []
+    outcome = FAILED          # until the run reaches its end
+    fatal = None
+    raised = None
+    post_app = None
+    final_status = FAILED
+    final_errors = []
+    produced = {}
+
     # Start cold: the PID list / templates / pipe list may have been edited
     # since the last run in this long-lived GUI session.
     excel_cache.clear()
@@ -322,34 +464,32 @@ def run_pipeline(
     logger.info("PIPELINE START")
     logger.info("=" * 60)
 
-    # ------------------------------------------------------------------
-    # GT POST session
-    # ------------------------------------------------------------------
-    port_post = port_post or DEFAULT_PORT_POST
-    logger.info("Initializing GT POST session on port %s...", port_post)
-    # The extractor modules used to put gtsuite.jar on sys.path as an import
-    # side effect; they are imported lazily now, so do it before the first
-    # vendor import.
-    gtihome = os.environ.get("GTIHOME")
-    if not gtihome:
-        raise EnvironmentError("GTIHOME must be set for GT-POST API access.")
-    jar_path = os.path.join(gtihome, "v2026", "GTsuite", "ext", "gtsuite.jar")
-    if jar_path not in sys.path:
-        sys.path.append(jar_path)
-    from gtisoft.core.application import Application
-    post_app = Application.get_instance(application_type="gtpost", port=port_post)
+    # Everything from the GT POST session start to the last phase sits inside one
+    # try. A failure before any document is opened (missing GTIHOME, session
+    # start) is a failed run too and has to reach the summary, and the summary
+    # and the GT cleanup must run on every path, success, error and cancel.
     try:
-        post_app.set_visible(False)
-    except Exception:
-        pass
+        # ------------------------------------------------------------------
+        # GT POST session
+        # ------------------------------------------------------------------
+        port_post = port_post or DEFAULT_PORT_POST
+        logger.info("Initializing GT POST session on port %s...", port_post)
+        # The extractor modules used to put gtsuite.jar on sys.path as an import
+        # side effect; they are imported lazily now, so do it before the first
+        # vendor import.
+        gtihome = os.environ.get("GTIHOME")
+        if not gtihome:
+            raise EnvironmentError("GTIHOME must be set for GT-POST API access.")
+        jar_path = os.path.join(gtihome, "v2026", "GTsuite", "ext", "gtsuite.jar")
+        if jar_path not in sys.path:
+            sys.path.append(jar_path)
+        from gtisoft.core.application import Application
+        post_app = Application.get_instance(application_type="gtpost", port=port_post)
+        try:
+            post_app.set_visible(False)
+        except Exception:
+            pass
 
-    # ------------------------------------------------------------------
-    # Everything below must run inside try/finally: any exception raised
-    # while loading, extracting, or writing must still close the GT POST
-    # documents and terminate the session — otherwise the headless GT POST
-    # process is orphaned and keeps the port occupied.
-    # ------------------------------------------------------------------
-    try:
         # --------------------------------------------------------------
         # Config resolution
         # --------------------------------------------------------------
@@ -411,6 +551,9 @@ def run_pipeline(
         # --------------------------------------------------------------
         if do_components:
             _run_component_phase(
+                counts=counts["components"],
+                errors=errors,
+                glx_bol=glx_bol,
                 doc_bol=doc_bol,
                 doc_eol=doc_eol,
                 glx_eol=glx_eol,
@@ -429,41 +572,130 @@ def run_pipeline(
             pipes, pipes_extracted, written_pipes, pipe_table_path = _run_pipe_phase(
                 doc_bol=doc_bol,
                 prog_step=prog_step,
+                counts=counts["pipes"],
             )
+            counts["pipes"] = _pipe_counts(pipes, written_pipes)
 
         # --------------------------------------------------------------
         # Sensor time-series (optional)
         # --------------------------------------------------------------
         if extract_time_series:
-            _run_timeseries_phase(
+            counts["time_series"], ts_errors = _run_timeseries_phase(
                 doc_bol=doc_bol,
                 components=components,
                 ts_case_mode=ts_case_mode,
             )
+            errors.extend(ts_errors)
         else:
             logger.debug("Sensor time series extraction skipped (disabled).")
 
-        # --------------------------------------------------------------
-        # Summary
-        # --------------------------------------------------------------
-        summary.add_summary_field("duration_sec", round(time() - t0, 2))
+        errors.extend(reconciliation_errors(counts))
+        outcome = classify(counts, errors)
+
+    except OperationCancelled as exc:
+        outcome = CANCELLED
+        fatal = "cancelled by user"
+        raised = exc
+        raise
+
+    except Exception as exc:
+        outcome = FAILED
+        fatal = f"{type(exc).__name__}: {exc}"
+        raised = exc
+        raise
+
+    finally:
+        # ----------------------------------------------------------------
+        # Always runs, on success, error and cancel. Neither step may raise:
+        # a reporting problem is recorded as a secondary error and must not
+        # replace the original exception or stop the GT cleanup.
+        # ----------------------------------------------------------------
+        if outcome in (FAILED, CANCELLED):
+            for c in counts.values():
+                c.close_out()           # what the run never got to is unprocessed
+
+        final_status, final_errors, produced = _finalize_summary(
+            summary, outcome=outcome, fatal=fatal, counts=counts, errors=errors,
+            elapsed=time() - t0, components=components, pipes=pipes,
+            written_pipes=written_pipes, pipe_table_path=pipe_table_path)
+
+        if raised is not None:
+            # The original exception stays as it is; the full result rides along
+            # so the caller can show counts and secondary reporting errors too.
+            try:
+                raised.run_result = _build_result(final_status, counts, final_errors, produced)
+            except Exception:
+                logger.warning("Could not attach the run result to the exception.")
+
+        if post_app is not None:
+            _close_gt_post_session(post_app)
+
+    # Reached only when nothing was raised: the run got to its end.
+    result = _build_result(final_status, counts, final_errors, produced)
+
+    logger.info("=" * 60)
+    logger.info("PIPELINE %s", result.status.upper())
+    logger.info("  Components : %s", counts["components"].as_dict())
+    logger.info("  Pipes      : %s", counts["pipes"].as_dict())
+    logger.info("  Time series: %s", counts["time_series"].as_dict())
+    logger.info("  Output directory : %s", OUTPUT_DIR)
+    for message in final_errors:
+        logger.warning("  %s", message)
+    logger.info("=" * 60)
+
+    return result
+
+
+def _build_result(status, counts, errors, produced):
+    """`produced` are the files this run wrote successfully (from the summary
+    writer), never a path that merely exists: a previous run's file does too."""
+    return RunResult(
+        status=status, components=counts["components"], pipes=counts["pipes"],
+        time_series=counts["time_series"], errors=list(errors),
+        summary_json=produced.get("summary_json"), failed_xlsx=produced.get("failed_xlsx"),
+    )
+
+
+def _finalize_summary(summary, *, outcome, fatal, counts, errors, elapsed,
+                      components, pipes, written_pipes, pipe_table_path):
+    """Write the summary files with the run's result. Never raises.
+
+    Returns (status, errors, produced), `produced` being the files this run wrote
+    successfully. The status and the error list are settled BEFORE
+    the summary file is written, so the file and the returned result say the same
+    thing: a failed failure report or diagnostics file makes a successful run
+    partial in both. Only an error writing the summary file itself cannot be in
+    that file; it is added to the returned errors.
+    """
+    all_errors = list(errors)
+    try:
+        report_errors = summary.write_reports()
+        all_errors += report_errors
+        if fatal:
+            all_errors.append(fatal)
+
+        status = classify(counts, all_errors) if outcome == SUCCESSFUL else outcome
+
+        summary.add_summary_field("duration_sec", round(elapsed, 2))
         summary.add_summary_field("components_total", len(components))
         summary.add_summary_field("pipes_total", len(pipes))
         summary.add_summary_field("pipes_written", len(written_pipes))
         summary.add_summary_field("pipe_table_path", str(pipe_table_path))
-        summary.finalize()
+        summary.add_summary_field("status", status)
+        summary.add_summary_field("counts", {n: c.as_dict() for n, c in counts.items()})
+        summary.add_summary_field("errors", list(all_errors))
+        if report_errors:
+            summary.add_summary_field("write_errors", list(report_errors))
 
-        logger.info("=" * 60)
-        logger.info("PIPELINE COMPLETE")
-        logger.info("  Components total : %d", len(components))
-        logger.info("  Pipes total      : %d", len(pipes))
-        logger.info("  Pipes written    : %d", len(written_pipes))
-        logger.info("  Output directory : %s", OUTPUT_DIR)
-        logger.info("=" * 60)
-
-    finally:
-        # ----------------------------------------------------------------
-        # Cleanup — always runs, on success AND on error, so the GT POST
-        # session never lingers as an orphaned headless process.
-        # ----------------------------------------------------------------
-        _close_gt_post_session(post_app)
+        summary_error = summary.write_summary()
+        if summary_error:
+            all_errors.append(summary_error)
+            if status == SUCCESSFUL:
+                status = classify(counts, all_errors)
+        return status, all_errors, dict(summary.produced)
+    except Exception as exc:
+        logger.error("Writing the run summary failed:\n%s", traceback.format_exc())
+        all_errors.append(f"summary could not be written: {type(exc).__name__}: {exc}")
+        produced = dict(getattr(summary, "produced", None) or {})
+        return ((classify(counts, all_errors) if outcome == SUCCESSFUL else outcome),
+                all_errors, produced)

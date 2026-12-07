@@ -48,6 +48,7 @@ TYPE_MAP = {
     'PV': 'Proportional valve',
     'SV': 'Switch valve',
     'OTV': 'Feedback',
+    'O': 'Feedback',      # OPV, OBV, OSV, OCO all resolve to type O (excel_io.normalize_type); O.xlsx
     'OPV': 'Feedback',
     'OBV': 'Feedback',
     'CO': 'Compressor',
@@ -122,14 +123,9 @@ BOILING_TABLE_METHANOL = {
 }
 
 # ------------------------------------------------------------
-# SOC Mapping for HE-Populator
+# State-of-charge cases: the one assignment lives in Pipeline/soc.py (register I-26). The
+# unused mapping table that used to be here contradicted the live code and was removed.
 # ------------------------------------------------------------
-SOC_MAP = {
-    ("BoL", "SOC-LP"): "BoL_-1",
-    ("BoL", "SOC-HP"): "BoL_-2",
-    ("EoL", "SOC-LP"): "EoL_-1",
-    ("EoL", "SOC-HP"): "EoL_-2",
-}
 
 # ------------------------------------------------------------
 # Prefix definitions (Hot/Cold)

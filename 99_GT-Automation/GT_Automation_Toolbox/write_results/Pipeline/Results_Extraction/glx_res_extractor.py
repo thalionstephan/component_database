@@ -36,13 +36,22 @@ from write_results.Pipeline.Results_Extraction.valve_matching import (
 
 logger = logging.getLogger(__name__)
 
+from write_results.Pipeline.Population.units import unit_problem
+from write_results.Pipeline import soc
+
 # ---------- helpers ----------
+def _source_meta(source_file):
+    """meta entries naming the GLX file a block came from; empty when unknown."""
+    if not source_file:
+        return {}
+    return {"source_file": Path(str(source_file)).name, "source_path": str(source_file)}
+
 def _now() -> str:
     return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
 
 _UNIT_SUFFIX_MAP = {
     'w':'W','kw':'kW','mw':'MW',
-    'c':'Â°C','degc':'Â°C','Â°c':'Â°C','k':'K',
+    'c':'°C','degc':'°C','°c':'°C','k':'K',
     'kgh':'kg/h','kg_h':'kg/h','kgs':'kg/s','kg_s':'kg/s',
     'kgm3':'kg/m^3','kg/m3':'kg/m^3',
     'm3h':'m^3/h','m3/h':'m^3/h','m3s':'m^3/s','m3/s':'m^3/s',
@@ -102,13 +111,13 @@ def _position_from_label(label: Optional[str]) -> Optional[str]:
 PARAM_BY_UNIT = {
     'w':'heat','kw':'heat','mw':'heat',
     'bar':'pressure','pa':'pressure','kpa':'pressure','mpa':'pressure',
-    'Â°c':'temperature','c':'temperature','k':'temperature',
+    '°c':'temperature','c':'temperature','k':'temperature',
     'kg/h':'mass','kg/s':'mass',
     'm^3/h':'volumetric','m^3/s':'volumetric',
     'kg/m^3':'density',
     'j/(kgk)': 'specific_heat',
     'j/kgk': 'specific_heat',
-    'j/kgÂ·k': 'specific_heat',
+    'j/kg·k': 'specific_heat',
     'kj/(kgk)': 'specific_heat',
     'j/kg-k': 'specific_heat',
 }
@@ -132,6 +141,7 @@ def extract_res_results(
     diagnostics_txt: Optional[str] = None,
     dump_all_json: Optional[str] = None,
     dump_all_jsonl: Optional[str] = None,
+    source_file: Optional[str] = None,
 ) -> Dict[str, Any]:
 
 
@@ -155,8 +165,7 @@ def extract_res_results(
     def map_case_label(x):
         """
         Enhanced case label mapping:
-        -1  â†’ SoC-HP
-        -2  â†’ SoC-LP
+        -1 / -2 -> named by write_results/Pipeline/soc.py (undecided today)
         Everything else remains unchanged.
         """
 
@@ -169,11 +178,11 @@ def extract_res_results(
         except:
             return s  # leave unchanged if something weird
 
-        # Special handling for -1 and -2
-        if i == -1:
-            return "SoC-HP"
-        if i == -2:
-            return "SoC-LP"
+        # State-of-charge cases are named by the one assignment in Pipeline/soc.py, which is
+        # undecided today: nothing is guessed, the plain number is kept.
+        label = soc.extraction_label(i)
+        if label:
+            return label
 
         # Default: numeric map or numeric case label
         if s.isdigit() and int(s) in case_map:
@@ -245,7 +254,9 @@ def extract_res_results(
         block_meta = block["meta"]
         block_meta.update({
             "created": _now(),
-            "source_file": doc,
+            # A file name and path, never the GT document object: meta is written into
+            # workbooks and merged between files, so it must hold plain strings.
+            **_source_meta(source_file),
             "group": group_name,
             "folder": folder_name,
             "component": part_name,
@@ -362,6 +373,16 @@ def extract_res_results(
             # ====== END SPECIES extraction ======
 
             param_key = _param_from_unit(unit)
+
+            # The unit the dataset is in has to be the one its plot name implies
+            # (`PressureInlet_bar` in bar). If not, the values are withheld and the
+            # mismatch recorded; a conversion belongs to WP-4, not to a guess here.
+            unit_problem_text = unit_problem(plot_label, unit) if raw_unit else None
+            if unit_problem_text:
+                issues = block_meta.setdefault("unit_issues", [])
+                if unit_problem_text not in issues:
+                    issues.append(unit_problem_text)
+                y_vals = [None] * len(y_vals)
 
             for x_i, y_i in zip(x_cases, y_vals):
                 case_key_raw = map_case_label(x_i)

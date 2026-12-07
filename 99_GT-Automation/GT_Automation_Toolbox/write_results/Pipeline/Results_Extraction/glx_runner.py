@@ -19,7 +19,7 @@ def _collect_parts(components):
     return list(dict.fromkeys(parts)), list(dict.fromkeys(valve_long)), res_to_long
 
 
-def run_extraction(doc, components):
+def run_extraction(doc, components, source_file=None):
 
     # Imported here: the extractor needs GTIHOME at import time, and the GUI must
     # start without GT-SUITE.
@@ -32,6 +32,7 @@ def run_extraction(doc, components):
         parts=parts,
         valve_parts_long=valve_long,
         res_to_long=res_to_long,
+        source_file=source_file,
     )
 
     return result.get("data", {})

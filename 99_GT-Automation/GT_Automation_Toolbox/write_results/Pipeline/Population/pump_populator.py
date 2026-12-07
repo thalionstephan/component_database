@@ -5,7 +5,7 @@
 from __future__ import annotations
 from typing import Dict, Any, Optional
 
-ABS_TO_GAUGE_OFFSET = 1.01325
+from write_results.Pipeline.Population.pressure import gauge_if_absolute, to_barg
 
 
 def is_pump(component_obj: Dict[str, Any]) -> bool:
@@ -20,17 +20,6 @@ def is_pump(component_obj: Dict[str, Any]) -> bool:
     return ("PU" in name_short) or ("PU" in component_long)
 
 
-def to_barg(p_abs: Optional[float]) -> Optional[float]:
-    """
-    Convert absolute pressure [bar(a)] → gauge pressure [bar(g)].
-    """
-    if p_abs is None:
-        return None
-    try:
-        return float(p_abs) - ABS_TO_GAUGE_OFFSET
-    except Exception:
-        return None
-    
 # ======================================================================
 # BLOCK B — Pump OperatingPoints Extractor
 # ======================================================================
@@ -216,11 +205,10 @@ def write_pump_operating_points(
         for entry in rows:
             if entry["State"] == state and str(entry["OP"]) == str(op):
 
-                for label, col in header_map.items():
+                for col, label in header_map.items():
                     val = entry.get(label)
 
-                    if label.endswith("_bar") and val is not None:
-                        val = to_barg(val)
+                    val = gauge_if_absolute(label, val)      # a pressure drop is never offset
 
                     if val is not None:
                         ws.cell(r, col, val)

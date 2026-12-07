@@ -18,6 +18,9 @@ from write_results.Pipeline.Population.sensor_populator import populate_sensor
 from write_results.Pipeline.Population.he_populator import is_he_component, populate_he
 from write_results.Pipeline.Population.reactor_populator import is_reactor
 from write_results.Pipeline.Population.heater_populator import populate_heater, is_heater
+from write_results.Pipeline.Population.sheet_helpers import write_number
+from write_results.Pipeline.Population.units import header_problem
+from write_results.Pipeline import soc
 from write_results.Pipeline.Population.compressor_populator import populate_compressor, is_compressor
 
 logger = logging.getLogger(__name__)
@@ -78,6 +81,15 @@ VAR_TO_LABEL: Dict[str, str] = {
 
     "cp inlet": "cpInlet_JkgK",
 
+    # Wordings of the real heater and compressor templates (WP-2b, read 2026-11-02).
+    "temperature at inlet": "TemperatureInlet_C",
+    "temperature at outlet": "TemperatureOutlet_C",
+    "density at inlet": "DensityInlet_kgm3",
+    "cp at inlet": "cpInlet_JkgK",
+    "coolant temperature at inlet": "Coolant_TemperatureInlet_C",
+    "coolant pressure at inlet": "Coolant_PressureInlet_bar",
+    "coolant mass flow": "Coolant_MassFlow_kgh",
+
     "mixture inlet": "MixtureInlet_molf",
     "mixture outlet": "MixtureOutlet_molf",
     "mixture": "MixtureInlet_molf",
@@ -104,8 +116,11 @@ def parse_case_label(case_key: str) -> Tuple[str, int]:
     state, op_raw = s.split("_", 1)
     op = op_raw.strip().lower()
 
-    if op == "soc":
-        return (state, -1)
+    if soc.is_soc_label(op_raw):
+        # One assignment for everybody (Pipeline/soc.py). Undecided today: the label is
+        # returned as a non-number, so no writer can take it for an operating point.
+        number = soc.case_number(op_raw)
+        return (state, soc.UNASSIGNED if number is None else number)
 
     try:
         return (state, int(op_raw))
@@ -118,7 +133,13 @@ def parse_case_label(case_key: str) -> Tuple[str, int]:
 # Map horizontal OP headers
 #   (NOTE: Populators will NOT call this directly; helpers wraps it)
 # ===============================================================
-def map_horizontal_headers(ws, plot_labels: List[str], *, diag=False):
+def map_horizontal_headers(ws, plot_labels: List[str], *, diag=False, issues=None):
+    """{column: canonical label} for the headers that name a signal in `plot_labels`.
+
+    A header whose unit does not fit the signal (`cp inlet [W/(mK)]` for a specific heat,
+    `[bara]` for a gauge pressure) is NOT matched: no value is written under it, and the
+    reason is appended to `issues` when the caller keeps one.
+    """
     if diag:
         dbg("Scanning OP header row...")
 
@@ -138,6 +159,12 @@ def map_horizontal_headers(ws, plot_labels: List[str], *, diag=False):
         chosen = None
 
         if mapped and (mapped in pl_set or mapped in PSEUDO_OK):
+            problem = header_problem(mapped, hdr)
+            if problem:
+                if issues is not None:
+                    issues.append("unit|" + problem)
+                c += 1
+                continue
             chosen = mapped
 
         elif isinstance(hdr, str) and hdr.strip() in pl_set:
@@ -263,13 +290,7 @@ def write_first_page(ws, triples: List[Tuple[str, Any, str]], *, diag=False):
                 dbg(f"[MISS] First page label not found: {label}")
             continue
 
-        if isinstance(val, (int, float)):
-            try:
-                val = round(float(val), 1)
-            except Exception:
-                pass
-
-        ws.cell(row=r, column=2, value=val)
+        write_number(ws, r, 2, val)               # full precision, one decimal shown
         ws.cell(row=r, column=3, value=unit)
 
 
@@ -296,6 +317,7 @@ def populate_templates_from_memory(
     fluid_code_map_override: Optional[Dict[str, str]] = None,
     type_map_override: Optional[Dict[str, str]] = None,
     diag: Optional[bool] = True,
+    issues: Optional[List[Tuple[str, str]]] = None,
 ) -> Dict[str, str]:
 
     Path(out_dir).mkdir(parents=True, exist_ok=True)
@@ -310,14 +332,20 @@ def populate_templates_from_memory(
         traceback.print_stack()
         raise FileNotFoundError(f"Template file not found: {template_xlsx}")
 
+    # Unit problems met while populating ONE component: (component, reason) pairs go to
+    # `issues` for the caller to report. The list in `current` is the component being
+    # populated; the helpers below append to it.
+    current = {"list": []}
+
     helpers = {
         "normalize_header": normalize_header,
         "normalize_op_var": normalize_op_var,
+        "issues": current,
     
         # ✅ FIX: match populator contract exactly
         "map_horizontal_headers": (
             lambda ws, labels, *, diag=False:
-                map_horizontal_headers(ws, labels, diag=diag)
+                map_horizontal_headers(ws, labels, diag=diag, issues=current["list"])
         ),
     
         "parse_case_label": parse_case_label,
@@ -333,6 +361,7 @@ def populate_templates_from_memory(
         meta = comp_obj.get("meta") or {}
         comp_long = str(meta.get("component_long") or comp_key).strip()
 
+        current["list"] = []
         dbg(f"\n===== COMPONENT BEGIN: {comp_long} =====")
         dbg(f"Template: {template_xlsx}")
 
@@ -350,21 +379,39 @@ def populate_templates_from_memory(
         # TYPE DETECTION
         # -----------------------------
 
-        is_he = is_he_component(comp_obj)
-        is_rx = (not is_he) and is_reactor(comp_obj)
-        is_co = (not is_he) and (not is_rx) and is_compressor(comp_obj)
-        is_ht = (not is_he) and (not is_rx) and (not is_co) and is_heater(comp_obj)
-        is_pu = (not is_he) and (not is_rx) and (not is_co) and (not is_ht) and is_pump(comp_obj)
+        # The component's TYPE decides the populator. The orchestrator puts the type
+        # from the component list into meta ("component_type": PV, PU, HE, O, ...).
+        # Name substrings are only the fallback for a caller that supplies none: they
+        # misfire ("CO" is in every component of functional unit CO and in OCO, "PU" is
+        # in OPU), which is why the type is used whenever it is known.
+        ctype = str(meta.get("component_type") or "").strip().upper()
+        name_short = str(meta.get("name_short") or "").strip().upper()
+        legacy_prefix = name_short.split("_")[0] if "_" in name_short else name_short
+        prefix = ctype or legacy_prefix
 
+        if ctype:
+            is_he = ctype == "HE"
+            is_rx = ctype == "CR"
+            is_co = ctype == "CO"
+            is_ht = ctype == "HT"
+            is_pu = ctype == "PU"
+        else:
+            is_he = is_he_component(comp_obj)
+            is_rx = (not is_he) and is_reactor(comp_obj)
+            is_co = (not is_he) and (not is_rx) and is_compressor(comp_obj)
+            is_ht = (not is_he) and (not is_rx) and (not is_co) and is_heater(comp_obj)
+            is_pu = (not is_he) and (not is_rx) and (not is_co) and (not is_ht) and is_pump(comp_obj)
 
         # Sensors
         sensor_prefixes = ("FT", "T", "P", "H", "G", "S", "B", "L")
-        name_short = str(meta.get("name_short") or "").strip().upper()
-        prefix = name_short.split("_")[0] if "_" in name_short else name_short
         is_sensor = prefix in sensor_prefixes
 
         # Valves
         is_valve = prefix in ("BV", "CV", "RV", "PV", "SV", "VV", "PC", "TV")
+
+        # Feedback components resolve to type "O" (excel_io.normalize_type) and are
+        # filled from O.xlsx by the generic populator (decision D-WR-2). The raw
+        # prefixes only matter for a caller that supplies no type.
         is_feedback_valve = prefix in ("OPV", "OTV", "OBV")
 
         # -----------------------------
@@ -380,6 +427,9 @@ def populate_templates_from_memory(
                 helpers=helpers,
                 var_to_label=VAR_TO_LABEL,
                 diag=_diag,
+                project=project,
+                pid_revision=pid_revision,
+                pid_number=pid_number,
             )
 
         elif is_rx:
@@ -501,6 +551,8 @@ def populate_templates_from_memory(
             raise
 
         out_paths[comp_key] = str(out_path)
+        if issues is not None:
+            issues.extend((comp_long, problem) for problem in dict.fromkeys(current["list"]))
 
     dbg("ALL COMPONENTS DONE.")
     return out_paths
