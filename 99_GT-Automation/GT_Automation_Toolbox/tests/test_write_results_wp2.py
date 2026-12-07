@@ -513,7 +513,8 @@ class TestFeedbackTypeO:
 
 
 class TestDeferredDecisionsAreExplicit:
-    """Behaviour that is deliberately unchanged because the decision is still open."""
+    """Behaviour pinned on purpose: OPU reported as missing_template is the group B ruling
+    (2026-12-07, "report them"); the EoL time series from the BoL document is WP-6, not done yet."""
 
     def test_opu_stays_a_missing_template_failure_group_b(self, fb_world):
         result = run(fb_world)

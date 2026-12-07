@@ -1,6 +1,6 @@
 # Write Results — decision register and work packages
 
-Status: 2026-11-02. Scope: the GLX → Excel path in `write_results/` (extraction, merge, template population, pipe table, time-series CSV, run reporting).
+Status: 2026-11-02, rulings updated 2026-12-07 (groups A, B, E). Scope: the GLX → Excel path in `write_results/` (extraction, merge, template population, pipe table, time-series CSV, run reporting).
 Code base: toolbox commit `4f9a767`. The review itself changed nothing; the work packages WP-1 to WP-3 (below) have since changed `write_results/Pipeline` and are not committed.
 
 This is a local register. The Nazara master documents are not in this tree, so nothing here is recorded in them yet.
@@ -11,7 +11,9 @@ Status words: **RULED** (owner's words, no open point), **PROVISIONAL** (owner a
 
 ## 1. Decision register
 
-### D-WR-1 — Lifecycle (BoL / EoL) handling — PROVISIONAL (the owner's rule is literal; the implementation is PROPOSED, not approved)
+### D-WR-1 — Lifecycle (BoL / EoL) handling — RULED (2026-12-07: the proposed implementation is approved)
+
+Owner, 2026-12-07, on the proposed behaviour of group A: "A sounds proper". Every row marked PROPOSED in the table below is thereby owner-confirmed; the table keeps the original status words for the record.
 
 Owner, 2026-11-02, verbatim: "If a file contains EoL_100 and BoL_100 e.g. then use both according ot the selected EoL or BoL or if even both are selected use both. If still there is a EoL file and a BoL file use only those according to the file definition os BoL or EoL neglect the not matching. If there is only one file selected then use everything in there."
 
@@ -44,13 +46,15 @@ The implementation is `Pipeline/lifecycle_merge.py` with tests `test_write_resul
 
 Limits that remain, stated so they are not mistaken for done: (a) only the generic populator writes the SoC rows; the others compare the number with the template text `SOC-HP` and skip them, as before, without crashing; (b) in one-file mode the SoC cases keep their extracted names and still reach no row; (c) the time-series export still reads the BoL document (WP-6); (d) no real GLX was opened: the `BoL_`/`EoL_` naming is the code's own convention, and a file that names its cases differently would have them treated as unlabelled (renamed with the file's lifecycle in two-file mode), which WP-7 has to check on real data.
 
-Still open: every PROPOSED row above, and the three reading points of section 3, group A.
+Closed 2026-12-07: the PROPOSED rows and the three reading points of group A are approved (Owner, 2026-12-07). The limits (a) to (d) above remain as work (I-32, WP-6, WP-7), not as open decisions.
 
-### D-WR-2 — Feedback components — RULED for type `O`; PENDING for the rest
+### D-WR-2 — Feedback components — RULED
 
 Owner, 2026-11-02: option b, "Fill them from `O.xlsx`"; note empty.
 
-Scope of the ruling: the components whose type resolves to `O` (OPV, OBV, OSV, OCO): 48 in the current P&ID list (E-1). It is not extended to `OPU` (5), `S` (2), `B` (1) or the blank row (1); those stay pending.
+Scope of the ruling: the components whose type resolves to `O` (OPV, OBV, OSV, OCO): 48 in the current P&ID list (E-1). It is not extended to `OPU` (5), `S` (2), `B` (1) or the blank row (1).
+
+Owner, 2026-12-07, on those remaining types: "report the[m]". They get no output file and stay reported as failures with reason `missing_template` in the failure report and the summary, so a run containing them is `partial`. This is the existing behaviour (pinned by `test_opu_stays_a_missing_template_failure_group_b`); no code change.
 
 Constraint: one explicit dispatch path for feedback components (the generic populator), so no valve-populator skip has to be removed. `O.xlsx` having compatible sheets (E-4) does not show that the right cells get filled; that needs a saved-workbook test (WP-2).
 
@@ -68,11 +72,19 @@ Reading: a pipe is `<two letters><three digits>` (for example `MX508`). The text
 
 Design constraints: validate the complete identifier with a pattern before extracting the key (no blind five-character cut); match output rows to pipes exactly; report non-matching rows; when rows of one pipe disagree (E-2: `MX508`, fluid `MEL` vs `MES`) report the conflict and do not pick a row.
 
-### D-WR-5 — Pipe baseline and maxima — PENDING
+### D-WR-5 — Pipe baseline and maxima — RULED (2026-12-07)
 
 Owner, 2026-11-02, verbatim: "Yes BoL and keep the maximum over the time trace, neglect outliers."
 
-Not enough to implement. Open: which BoL case supplies the baseline columns; the scope (case and time window) of the maximum; a spike rule with explicit parameters. Before any new time-series extraction is considered, inspect what the existing `Max…` datasets represent (WP-5, needs a GT-POST session). A trimmed maximum (for example "ignore the top 0.1 %") can discard a valid sustained peak and is not a neutral outlier rule.
+The 2026-11-02 answer was not enough to implement (which BoL case, the scope of the maximum, a spike rule with parameters).
+
+Owner, 2026-12-07: baseline "BoL 100 %"; spike rule "follow your suggestion" (the suggestion put to the owner the same day, after the request to exclude solver-related peaks). Ruled:
+- *Baseline columns:* the case `BoL_100`. If it is missing, the baseline stays empty and is reported (never another case taken in its place).
+- *Maximum:* computed from the time trace of each case as the highest value the signal holds for at least **T_hold = 0.2 s** (minimum-duration rule), ignoring the first **t_start = 1.0 s** of the case (start-up window). Both are settings, not constants in code.
+- Every excluded peak is reported (pipe, case, time, value) so it can be checked.
+- Not used: percentile/trimmed maximum (cuts real short peaks, depends on trace length).
+
+Still to establish before implementing (WP-5, needs a GT-POST session): whether the existing `Max…` datasets are GT's maximum over every solver step (then solver peaks are inside and the trace must be used instead), and the stored trace interval (a spike shorter than it is not in the trace). Reading point, default unless the owner says otherwise: the "maximum" columns take the largest filtered maximum over all cases of the selected files, each case filtered on its own.
 
 ### D-WR-6 — Source of `Position Feedback` — PENDING (investigated 2026-11-02, nothing changed)
 
@@ -149,17 +161,17 @@ Case names inside the real GLX files were not read (needs a GT-POST session); wh
 
 ---
 
-## 3. Open decisions (four groups)
+## 3. Decisions by group (A to E ruled 2026-12-07)
 
-**A — Lifecycle (D-WR-1).** PROPOSED and implemented provisionally on 2026-11-02, NOT approved; the owner still has to confirm: (1) in two-file mode a case that disagrees with its file is reported, then excluded (implemented: a run error, status `partial`); (2) SoC cases are kept with their source lifecycle (implemented in two-file mode; `SoC-HP` becomes `BoL_SoC-HP` / `EoL_SoC-HP`); (3) whether the component tables should obey the GUI export mode (default: no, nothing changed). If the owner answers differently, the change is in `Pipeline/lifecycle_merge.py` only.
+**A — Lifecycle (D-WR-1).** RULED 2026-12-07 (Owner, 2026-12-07: "A sounds proper"), approving what was implemented on 2026-11-02: (1) in two-file mode a case that disagrees with its file is reported, then excluded (implemented: a run error, status `partial`); (2) SoC cases are kept with their source lifecycle (implemented in two-file mode; `SoC-HP` becomes `BoL_SoC-HP` / `EoL_SoC-HP`); (3) whether the component tables should obey the GUI export mode (default: no, nothing changed). If the owner answers differently, the change is in `Pipeline/lifecycle_merge.py` only.
 
-**B — Feedback types (D-WR-2).** Confirm exactly which types use `O.xlsx` (default: those resolving to `O`, 48 components). Define treatment of `OPU` (5), `S` (2), `B` (1) and the blank row (1): fill, skip by design, or report.
+**B — Feedback types (D-WR-2).** RULED 2026-12-07: the types resolving to `O` use `O.xlsx`; `OPU` (5), `S` (2), `B` (1) and the blank row (1) are reported as `missing_template` failures (existing behaviour).
 
-**C — Pipe baseline (D-WR-5, part 1).** Which BoL case supplies the single baseline columns, or how several BoL cases should appear.
+**C — Pipe baseline (D-WR-5, part 1).** RULED 2026-12-07: `BoL_100`; missing → empty and reported.
 
-**D — Pipe maxima (D-WR-5, part 2).** The case and time scope of the maximum, and a spike rule with explicit parameters (duration or threshold).
+**D — Pipe maxima (D-WR-5, part 2).** The case and time scope of the maximum, and a spike rule with explicit parameters (duration or threshold). Owner, 2026-12-07: the rule must exclude solver-related peaks; RULED the same day: maximum held for at least 0.2 s, first 1.0 s ignored, both as settings, excluded peaks reported (see D-WR-5).
 
-**E — CSV export format (new, D-WR-6, PENDING).** The time-series CSV currently uses a comma delimiter and a dot decimal. Which format is wanted (for example semicolon and decimal comma for a German-locale Excel, or the current format)? Until this is answered the CSV format is not changed.
+**E — CSV export format.** RULED 2026-12-07 (Owner, 2026-12-07: "keep comma and decimal point"). The time-series CSV keeps the comma delimiter and the dot decimal; no change. WP-6 no longer waits on this.
 
 D-WR-4's one remaining point defaults to "report a conflict": it does not need a first-or-last choice.
 
@@ -354,13 +366,13 @@ Not changed here (still open): the compressor writer still expresses `Coolant_Pr
 Acceptance: reordering candidate valves or datasets cannot change a result; calculated examples match saved values.
 Depends on: WP-2.
 
-**WP-5 — Pipes.** Pattern-validated pipe identifier `^[A-Z]{2}\d{3}$` applied to the complete identifier before the key is taken, exact output matching, conflict report, reporting of the 19 rejected rows. Baseline and maxima only after groups C and D are answered and the `Max…` datasets have been inspected in a GT-POST session.
+**WP-5 — Pipes.** Pattern-validated pipe identifier `^[A-Z]{2}\d{3}$` applied to the complete identifier before the key is taken, exact output matching, conflict report, reporting of the 19 rejected rows. Baseline and maxima as ruled in D-WR-5 (2026-12-07), once the `Max…` datasets have been inspected in a GT-POST session.
 Acceptance, with valid identifiers: `AX201` and `AX210` stay distinct; repeated rows of `AX201` collapse to one pipe; `MX508` is reported as a fluid conflict; malformed identifiers (`x (969)`, ` ()`, `AX2010`, `ax201`) are counted in the summary and never populate any pipe; output rows are matched exactly, so a rejected row can never fill a valid pipe.
 Depends on: WP-0; groups C and D for the baseline and maxima part.
 
 *Recorded for WP-5 (2026-11-02): pandas 3 and the nominal-diameter column.* `write_pipe_table()` assigns the DN text into column 4 of the pipe list. If that column holds no text yet, pandas reads it as float64 and pandas 3 refuses the assignment (`TypeError: Invalid value 'DN40' for dtype 'float64'`). The real pipe list does not trigger it today because that column is already populated (checked with `write_results/tools/evidence_checks.py`), so this is a robustness gap, not a current failure. Focused reproducer: `test_the_pipe_fill_handles_a_nominal_diameter_column_with_no_text_yet` in `tests/test_write_results_acceptance.py`, `xfail(strict=True, raises=TypeError)`.
 
-**WP-6 — Time series.** Route EoL requests to the EoL document, keep provenance, put units in headers. The CSV delimiter and decimal format changes only after group E is answered.
+**WP-6 — Time series.** Route EoL requests to the EoL document, keep provenance, put units in headers. The CSV keeps the comma delimiter and dot decimal (group E, ruled 2026-12-07).
 Acceptance: deliberately different BoL and EoL inputs export correctly; headers name time and value units.
 Depends on: WP-2 (lifecycle rules); group E for the format.
 
