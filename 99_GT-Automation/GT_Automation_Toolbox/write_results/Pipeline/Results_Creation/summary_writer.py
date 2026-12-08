@@ -20,14 +20,25 @@ import os
 # ===============================================================
 # Debug helper
 # ===============================================================
+def _safe_print(text: str) -> None:
+    """print() that never raises on text the stdout encoding cannot represent
+    (e.g. an arrow on a cp1252 stream): unencodable characters are replaced."""
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        import sys
+        enc = getattr(sys.stdout, "encoding", None) or "ascii"
+        print(text.encode(enc, errors="replace").decode(enc, errors="replace"))
+
+
 def dbg(msg: str):
-    print(f"[SUMMARY] {msg}")
+    _safe_print(f"[SUMMARY] {msg}")
 
 
 def banner(msg: str):
-    print("\n" + "=" * 65)
-    print(f"[SUMMARY] {msg}")
-    print("=" * 65 + "\n")
+    _safe_print("\n" + "=" * 65)
+    _safe_print(f"[SUMMARY] {msg}")
+    _safe_print("=" * 65 + "\n")
 
 
 # ===============================================================
@@ -57,6 +68,9 @@ class SummaryWriter:
         self.failed_rows: List[Dict[str, Any]] = []
         self.empty_parts: List[str] = []
         self.extra_summary: Dict[str, Any] = {}
+        # [{"file","sensor","reason","detail"}]; shown as its own section in the
+        # diagnostics file and counted in the summary JSON.
+        self.missing_sensors: List[Dict[str, Any]] = []
 
     # ----------------------------------------------------------
     # Failure & diagnostic collection
@@ -158,6 +172,11 @@ class SummaryWriter:
                 for p in self.empty_parts:
                     dbg(f" - Empty: {p}")
                     f.write(p + "\n")
+            if self.missing_sensors:
+                f.write(f"\n# Missing sensors ({len(self.missing_sensors)}):\n")
+                for m in self.missing_sensors:
+                    f.write(f"{m.get('sensor','')} [{m.get('file','')}] "
+                            f"{m.get('reason','')}: {m.get('detail','')}\n")
 
         size = out_path.stat().st_size
         dbg(f"DIAGNOSTICS TXT written (size={size} bytes)")
@@ -168,6 +187,10 @@ class SummaryWriter:
         out_path = self.summary_json
         parent = out_path.parent
         parent.mkdir(parents=True, exist_ok=True)
+
+        if self.missing_sensors:
+            self.extra_summary["missing_sensors"] = list(self.missing_sensors)
+            self.extra_summary["missing_sensors_count"] = len(self.missing_sensors)
 
         dbg(f"Writing JSON: {out_path}")
         dbg(f"Contents: {self.extra_summary}")

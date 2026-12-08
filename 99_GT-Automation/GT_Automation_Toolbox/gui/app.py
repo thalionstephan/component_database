@@ -11,11 +11,14 @@ from toolbox.config_loader import load_settings
 from toolbox.logging_setup import setup_logging
 from toolbox.progress import ProgressReporter, UiQueue
 
+from gui import style
 from gui.tabs.component_tab import ComponentTab
 from gui.tabs.version_tab import VersionTab
 from gui.tabs.results_tab import ResultsTab
 from gui.tabs.delete_tab import DeleteTab
 from gui.tabs.piping_tab import PipingTab
+from gui.tabs.visualization_tab import VisualizationTab
+from gui.tabs.model_viewer_tab import ModelViewerTab
 
 
 class App:
@@ -24,6 +27,7 @@ class App:
         self.root = root
         root.title("GT Automation Tool")
         root.geometry("1050x820")
+        style.apply_theme(root)   # one look for every tab (GUI review, finding 7)
 
         self._settings = load_settings()
         self._cancel_ref: list = [False]
@@ -41,36 +45,39 @@ class App:
         results_tab = ResultsTab(notebook, self)
         delete_tab  = DeleteTab(notebook, self)
         piping_tab  = PipingTab(notebook, self)
+        vis_tab     = VisualizationTab(notebook, self)
+        mv_tab      = ModelViewerTab(notebook, self)
 
         notebook.add(comp_tab,    text="Component Creation")
         notebook.add(version_tab, text="Version Update")
         notebook.add(results_tab, text="Write Results")
         notebook.add(delete_tab,  text="Delete Files")
         notebook.add(piping_tab,  text="Piping Creation")
+        notebook.add(vis_tab,     text="Visualization")
+        notebook.add(mv_tab,      text="Model Viewer")
 
-        notebook.pack(expand=1, fill="both")
-
-        # Shared log panel — visible across all tabs
+        # Shared log panel — visible across all tabs. Packed at the bottom BEFORE the
+        # notebook so it keeps its height: packed after it, a tab that asks for more
+        # height than the window has squeezed the log to nothing (GUI review, finding 1).
         log_frame = tk.LabelFrame(root, text=" Log ", padx=4, pady=2)
-        log_frame.pack(fill="both", padx=8, pady=(0, 6))
+        log_frame.pack(side="bottom", fill="x", padx=8, pady=(0, 6))
 
         self._log_panel = ScrolledText(
             log_frame,
             height=7,
             state="disabled",
-            bg="#0D1520",
-            fg="#D8E4F0",
+            bg=style.PANEL_BG,        # the colour scheme: neutral, no dark console
+            fg=style.TEXT_FG,
             font=("Consolas", 9),
             relief="flat",
             wrap="word",
         )
         self._log_panel.pack(fill="both", expand=True)
 
-        tk.Button(
-            log_frame, text="Clear Log",
-            command=self._clear_log,
-            font=("Segoe UI", 8),
-        ).pack(anchor="e", padx=2, pady=2)
+        style.secondary_button(log_frame, "Clear log", self._clear_log).pack(
+            anchor="e", padx=2, pady=2)
+
+        notebook.pack(expand=1, fill="both")
 
         setup_logging(log_widget=self._log_panel, ui_queue=self.ui)
 

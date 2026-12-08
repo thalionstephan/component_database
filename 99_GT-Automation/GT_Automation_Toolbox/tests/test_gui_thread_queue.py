@@ -189,6 +189,12 @@ class TestResultsTabWithRealTk:
         after_calls.clear()
         yield tab, state, dialogs, after_calls
         tab.destroy()
+        # tkinter widgets are cyclic (master <-> children), so the destroyed tab and its
+        # Tk variables are freed only by the cyclic collector. Run it here, on the main
+        # thread: left to chance it runs inside a later test's worker thread, where a
+        # Tk variable's __del__ is a Tk call from a non-Tk thread.
+        import gc
+        gc.collect()
 
     def test_the_whole_run_touches_tk_on_the_main_thread_only(self, root, setup):
         tab, state, dialogs, after_calls = setup

@@ -31,7 +31,7 @@ def test_run_pipeline_bootstraps_the_vendor_path(tmp_path, monkeypatch):
     monkeypatch.setattr(orch, "SummaryWriter", lambda *a, **k: None)
 
     with pytest.raises(RuntimeError, match="reached the vendor import"):
-        orch.run_pipeline()
+        orch.run_pipeline(backend="gtpost")
 
     for name in ("gtisoft", "gtisoft.core", "gtisoft.core.application"):
         sys.modules.pop(name, None)
@@ -43,4 +43,4 @@ def test_run_pipeline_names_the_missing_gtihome(monkeypatch):
     monkeypatch.setattr(orch, "SummaryWriter", lambda *a, **k: None)
 
     with pytest.raises(EnvironmentError, match="GTIHOME"):
-        orch.run_pipeline()
+        orch.run_pipeline(backend="gtpost")

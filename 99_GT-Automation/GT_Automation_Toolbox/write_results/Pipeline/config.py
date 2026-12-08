@@ -30,6 +30,19 @@ OUTPUT_PIPES_DIR   = BASE_DIR / "05_Filled_Pipe_Table"
 GLX_FILE_BoL       = Path(_s.glx_bol) if _s.glx_bol else Path("")
 GLX_FILE_EoL       = _s.glx_eol  # empty string means no EoL file
 
+# Unpacked GLX result database (WP-9). Empty dir = %LOCALAPPDATA%/GT_Automation_Toolbox/glx_cache,
+# resolved by glx_sqlite when it is used. Keep = leave the unpacked db for the next run.
+GLX_CACHE_DIR  = _s.glx_cache_dir
+GLX_CACHE_KEEP = _s.glx_cache_keep
+
+# "sqlite" (default) or "gtpost"; run_pipeline(backend=...) overrides it.
+EXTRACTION_BACKEND = _s.extraction_backend
+
+# Pipe table "Max ..." columns (owner rule D-WR-5), seconds: ignore everything before
+# PIPE_MAX_IGNORE_FIRST_S; a maximum counts only if held for at least PIPE_MAX_MIN_HOLD_S.
+PIPE_MAX_MIN_HOLD_S = _s.pipe_max_min_hold_s
+PIPE_MAX_IGNORE_FIRST_S = _s.pipe_max_ignore_first_s
+
 SUMMARY_JSON = BASE_DIR / "99_Process_Summary/pipeline_summary.json"
 FAILED_XLSX  = BASE_DIR / "99_Process_Summary/failed_components_summary.xlsx"
 DIAG_TXT     = BASE_DIR / "99_Process_Summary/case_rlt_available_partnames.txt"

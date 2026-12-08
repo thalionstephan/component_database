@@ -5,6 +5,8 @@ from tkinter import ttk, filedialog, messagebox
 from version_updated.core.model_update_core import run_model_update
 from component_creation.config import DEFAULT_ROOT, DEFAULT_PORT_ISE
 from toolbox.progress import OperationCancelled
+from gui.style import (PAD_X, PAD_Y, SECTION_PAD, action_bar, form_row,
+                       primary_button, secondary_button, section, status_row)
 
 
 class VersionTab(ttk.Frame):
@@ -15,28 +17,27 @@ class VersionTab(ttk.Frame):
         self._build()
 
     def _build(self):
-        tk.Label(self, text="Root Folder").grid(row=0, column=0)
-        self._root_entry = tk.Entry(self, width=70)
+        self.columnconfigure(0, weight=1)
+        form = section(self, "Version update")
+        form.grid(row=0, column=0, sticky="ew", padx=SECTION_PAD, pady=SECTION_PAD)
+
+        self._root_entry = form_row(
+            form, 0, "Root folder",
+            browse=lambda: self._browse_folder(self._root_entry))
         self._root_entry.insert(0, DEFAULT_ROOT)
-        self._root_entry.grid(row=0, column=1)
-        tk.Button(self, text="Browse",
-                  command=lambda: self._browse_folder(self._root_entry)).grid(row=0, column=2)
 
-        tk.Label(self, text="Port").grid(row=1, column=0)
-        self._port = tk.Entry(self)
+        self._port = form_row(form, 1, "Port", ttk.Entry(form, width=8))
+        self._port.grid_configure(sticky="w")
         self._port.insert(0, DEFAULT_PORT_ISE)
-        self._port.grid(row=1, column=1)
 
-        self._progress = ttk.Progressbar(self, length=600)
-        self._progress.grid(row=5, column=0, columnspan=3, pady=5)
+        status_frame, self._progress, self._status = status_row(self)
+        status_frame.grid(row=1, column=0, sticky="ew", padx=PAD_X,
+                          pady=PAD_Y * 2)
 
-        self._status = tk.Label(self, text="Idle")
-        self._status.grid(row=6, column=0, columnspan=3)
-
-        self._run_btn = tk.Button(self, text="Run Update", command=self._start)
-        self._run_btn.grid(row=7, column=1)
-        tk.Button(self, text="Cancel",
-                  command=self._app.cancel).grid(row=7, column=2)
+        self._run_btn = primary_button(self, "Run update", self._start)
+        cancel_btn = secondary_button(self, "Cancel", self._app.cancel)
+        bar = action_bar(self, self._run_btn, cancel_btn)
+        bar.grid(row=2, column=0, sticky="w", padx=PAD_X, pady=PAD_Y)
 
     def _start(self):
         if self._app.is_running():

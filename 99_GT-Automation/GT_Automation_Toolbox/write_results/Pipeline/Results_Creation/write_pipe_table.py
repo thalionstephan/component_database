@@ -95,7 +95,10 @@ def write_pipe_table(pipes, out_dir, source_excel):
     # FILL EXISTING FILE
     # ---------------------------
     # sheet_name=0 / header=0 / inferred engine — matches the original defaults.
-    df_pipe = excel_cache.read_sheet(source_excel, 0)
+    # object dtype: pandas 3 infers `str` (or float64 for an empty column) and then
+    # rejects the numbers/text written below; object keeps each value as it is, so
+    # numbers stay numbers in the saved workbook.
+    df_pipe = excel_cache.read_sheet(source_excel, 0).astype(object)
 
     def norm(x):
         return str(x).upper().strip()

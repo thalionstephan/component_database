@@ -5,9 +5,10 @@ from tkinter import ttk, filedialog, messagebox
 from write_results.Pipeline.orchestrator import run_pipeline
 from write_results.Pipeline.config import (
     PROJECT, PID_REVISION, PID_NUMBER,
-    GLX_FILE_BoL, GLX_FILE_EoL, DEFAULT_PORT_POST,
+    GLX_FILE_BoL, GLX_FILE_EoL, DEFAULT_PORT_POST, EXTRACTION_BACKEND,
 )
 from toolbox.progress import OperationCancelled
+from gui import style
 
 
 class ResultsTab(ttk.Frame):
@@ -18,86 +19,89 @@ class ResultsTab(ttk.Frame):
         self._build()
 
     def _build(self):
-        tk.Label(self, text="Project").grid(row=0, column=0)
-        self._project = tk.Entry(self, width=65)
+        self.columnconfigure(0, weight=1)
+
+        # Project
+        sec = style.section(self, "Project")
+        sec.grid(row=0, column=0, sticky="ew", padx=style.PAD_X, pady=(style.PAD_X, 0))
+        self._project = style.form_row(sec, 0, "Project", ttk.Entry(sec))
         self._project.insert(0, PROJECT)
-        self._project.grid(row=0, column=1)
-
-        tk.Label(self, text="PID Revision").grid(row=1, column=0)
-        self._pid_rev = tk.Entry(self)
+        self._pid_rev = style.form_row(sec, 1, "PID revision", ttk.Entry(sec))
         self._pid_rev.insert(0, PID_REVISION)
-        self._pid_rev.grid(row=1, column=1)
-
-        tk.Label(self, text="PID Number").grid(row=2, column=0)
-        self._pid_num = tk.Entry(self)
+        self._pid_num = style.form_row(sec, 2, "PID number", ttk.Entry(sec))
         self._pid_num.insert(0, PID_NUMBER)
-        self._pid_num.grid(row=2, column=1)
 
-        tk.Label(self, text="GLX BoL").grid(row=3, column=0)
-        self._glx_bol = tk.Entry(self, width=65)
+        # Result files
+        sec = style.section(self, "Result files")
+        sec.grid(row=1, column=0, sticky="ew", padx=style.PAD_X, pady=(style.PAD_X, 0))
+        self._glx_bol = style.form_row(
+            sec, 0, "GLX BoL", ttk.Entry(sec),
+            browse=lambda: self._browse_file(self._glx_bol))
         self._glx_bol.insert(0, str(GLX_FILE_BoL))
-        self._glx_bol.grid(row=3, column=1)
-        tk.Button(self, text="Browse",
-                  command=lambda: self._browse_file(self._glx_bol)).grid(row=3, column=2)
-
-        tk.Label(self, text="GLX EoL").grid(row=4, column=0)
-        self._glx_eol = tk.Entry(self, width=65)
+        self._glx_eol = style.form_row(
+            sec, 1, "GLX EoL", ttk.Entry(sec),
+            browse=lambda: self._browse_file(self._glx_eol))
         self._glx_eol.insert(0, str(GLX_FILE_EoL))
-        self._glx_eol.grid(row=4, column=1)
-        tk.Button(self, text="Browse",
-                  command=lambda: self._browse_file(self._glx_eol)).grid(row=4, column=2)
 
-        tk.Label(self, text="POST Port").grid(row=5, column=0)
-        self._port_post = tk.Entry(self)
+        # Extraction
+        sec = style.section(self, "Extraction")
+        sec.grid(row=2, column=0, sticky="ew", padx=style.PAD_X, pady=(style.PAD_X, 0))
+        default = str(EXTRACTION_BACKEND or "sqlite").strip().lower()
+        self._backend = tk.StringVar(value="gtpost" if default == "gtpost" else "sqlite")
+        ttk.Radiobutton(sec, text="Database (no GT licence)", value="sqlite",
+                        variable=self._backend, command=self._update_states
+                        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=style.PAD_Y)
+        ttk.Radiobutton(sec, text="GT-POST", value="gtpost",
+                        variable=self._backend, command=self._update_states
+                        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=style.PAD_Y)
+        self._port_post = style.form_row(sec, 2, "POST port", ttk.Entry(sec))
         self._port_post.insert(0, DEFAULT_PORT_POST)
-        self._port_post.grid(row=5, column=1, sticky="w")
 
+        # Outputs
+        sec = style.section(self, "Outputs")
+        sec.grid(row=3, column=0, sticky="ew", padx=style.PAD_X, pady=(style.PAD_X, 0))
         self._do_components = tk.BooleanVar(value=True)
         self._do_pipes      = tk.BooleanVar(value=True)
         self._do_ts         = tk.BooleanVar(value=False)
-        self._ts_all        = tk.BooleanVar(value=True)
-        self._ts_eol        = tk.BooleanVar(value=False)
-        self._ts_bol        = tk.BooleanVar(value=False)
-        self._ts_bol100     = tk.BooleanVar(value=False)
-        self._ts_eol100     = tk.BooleanVar(value=False)
+        self._ts_mode       = tk.StringVar(value="all")
+        ttk.Checkbutton(sec, text="Write components",
+                        variable=self._do_components).grid(row=0, column=0, columnspan=3, sticky="w", pady=style.PAD_Y)
+        ttk.Checkbutton(sec, text="Write pipe tables",
+                        variable=self._do_pipes).grid(row=1, column=0, columnspan=3, sticky="w", pady=style.PAD_Y)
+        ttk.Checkbutton(sec, text="Extract sensor time series", variable=self._do_ts,
+                        command=self._update_states).grid(row=2, column=0, columnspan=3, sticky="w", pady=style.PAD_Y)
+        ts_frame = ttk.Frame(sec)
+        ts_frame.grid(row=3, column=0, columnspan=3, sticky="w", padx=(24, 0))
+        self._ts_buttons = []
+        for text, mode in [("All", "all"), ("EoL", "eol"), ("BoL", "bol"),
+                           ("BoL100", "bol100"), ("EoL100", "eol100")]:
+            rb = ttk.Radiobutton(ts_frame, text=text, value=mode, variable=self._ts_mode)
+            rb.pack(side="left", padx=(0, style.PAD_X))
+            self._ts_buttons.append(rb)
 
-        tk.Checkbutton(self, text="Write Components",
-                       variable=self._do_components).grid(row=6, column=1, sticky="w")
-        tk.Checkbutton(self, text="Write Pipe Tables",
-                       variable=self._do_pipes).grid(row=7, column=1, sticky="w")
+        # Progress and actions
+        frame, self._progress, self._status = style.status_row(self)
+        frame.grid(row=4, column=0, sticky="ew", padx=style.PAD_X, pady=(style.PAD_X, 0))
+        self._run_btn = style.primary_button(self, "Write results", self._start)
+        cancel = style.secondary_button(self, "Cancel", self._app.cancel)
+        bar = style.action_bar(self, self._run_btn, cancel)
+        bar.grid(row=5, column=0, sticky="w", padx=style.PAD_X, pady=style.PAD_X)
+        self._update_states()
 
-        ts_frame = tk.Frame(self)
-        ts_frame.grid(row=8, column=1, sticky="w")
-        tk.Checkbutton(ts_frame, text="Extract Sensor Time Series",
-                       variable=self._do_ts).pack(side="left")
-        for text, var, mode in [
-            ("All",    self._ts_all,    "all"),
-            ("EoL",    self._ts_eol,    "eol"),
-            ("BoL",    self._ts_bol,    "bol"),
-            ("BoL100", self._ts_bol100, "bol100"),
-            ("EoL100", self._ts_eol100, "eol100"),
-        ]:
-            tk.Checkbutton(ts_frame, text=text, variable=var,
-                           command=lambda m=mode: self._set_ts_mode(m)
-                           ).pack(side="left", padx=(15 if text == "All" else 0, 0))
-
-        self._progress = ttk.Progressbar(self, length=600)
-        self._progress.grid(row=9, column=0, columnspan=3, pady=10)
-
-        self._status = tk.Label(self, text="Idle")
-        self._status.grid(row=10, column=0, columnspan=3)
-
-        btn_frame = tk.Frame(self)
-        btn_frame.grid(row=11, column=0, columnspan=3, pady=10)
-        self._run_btn = tk.Button(btn_frame, text="Run Pipeline",
-                                  bg="blue", fg="white", command=self._start)
-        self._run_btn.pack(side="left", padx=10)
-        tk.Button(btn_frame, text="Cancel",
-                  command=self._app.cancel).pack(side="left", padx=10)
+    def _update_states(self):
+        """Grey out what does not apply: the port outside GT-POST, the time-series
+        modes without the time-series tick."""
+        self._port_post.config(
+            state="normal" if self._backend.get() == "gtpost" else "disabled")
+        mode_state = "normal" if self._do_ts.get() else "disabled"
+        for rb in self._ts_buttons:
+            rb.config(state=mode_state)
 
     def _collect_params(self):
         """Read the form. These are Tk calls, so this runs on the main thread only;
         the worker is handed the values and reads no widget."""
+        var = getattr(self, "_backend", None)
+        backend = var.get() if var is not None else None
         return dict(
             project=self._project.get(),
             pid_revision=self._pid_rev.get(),
@@ -108,8 +112,18 @@ class ResultsTab(ttk.Frame):
             do_pipes=self._do_pipes.get(),
             extract_time_series=self._do_ts.get(),
             ts_case_mode=self._get_ts_mode(),
-            port_post=int(self._port_post.get()),
+            port_post=self._read_port(backend),
+            backend=backend,
         )
+
+    def _read_port(self, backend):
+        text = str(self._port_post.get()).strip()
+        try:
+            return int(text)
+        except ValueError:
+            if backend == "gtpost":
+                raise
+        return int(DEFAULT_PORT_POST)
 
     def _start(self):
         if self._app.is_running():
@@ -195,22 +209,12 @@ class ResultsTab(ttk.Frame):
             messagebox.showwarning("Finished with problems", text)
 
     def _set_ts_mode(self, mode: str) -> None:
-        for var in (self._ts_all, self._ts_eol, self._ts_bol, self._ts_bol100, self._ts_eol100):
-            var.set(False)
-        {
-            "all":    self._ts_all,
-            "eol":    self._ts_eol,
-            "bol":    self._ts_bol,
-            "bol100": self._ts_bol100,
-            "eol100": self._ts_eol100,
-        }.get(mode, self._ts_all).set(True)
+        valid = ("all", "eol", "bol", "bol100", "eol100")
+        self._ts_mode.set(mode if mode in valid else "all")
 
     def _get_ts_mode(self) -> str:
-        if self._ts_eol.get():    return "eol"
-        if self._ts_bol.get():    return "bol"
-        if self._ts_bol100.get(): return "bol100"
-        if self._ts_eol100.get(): return "eol100"
-        return "all"
+        mode = self._ts_mode.get()
+        return mode if mode in ("eol", "bol", "bol100", "eol100") else "all"
 
     def _browse_file(self, entry):
         path = filedialog.askopenfilename()

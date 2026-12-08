@@ -1,6 +1,6 @@
 # Write Results — decision register and work packages
 
-Status: 2026-11-02, rulings updated 2026-12-07 (groups A, B, E). Scope: the GLX → Excel path in `write_results/` (extraction, merge, template population, pipe table, time-series CSV, run reporting).
+Status: 2026-11-02, rulings updated 2026-12-07 (groups A, B, E) and 2026-12-08 (D-WR-7: sensors, pipes and `Res-` parts; WP-10 and WP-11 added, not committed). Scope: the GLX → Excel path in `write_results/` (extraction, merge, template population, pipe table, time-series CSV, run reporting).
 Code base: toolbox commit `4f9a767`. The review itself changed nothing; the work packages WP-1 to WP-3 (below) have since changed `write_results/Pipeline` and are not committed.
 
 This is a local register. The Nazara master documents are not in this tree, so nothing here is recorded in them yet.
@@ -84,7 +84,7 @@ Owner, 2026-12-07: baseline "BoL 100 %"; spike rule "follow your suggestion" (th
 - Every excluded peak is reported (pipe, case, time, value) so it can be checked.
 - Not used: percentile/trimmed maximum (cuts real short peaks, depends on trace length).
 
-Still to establish before implementing (WP-5, needs a GT-POST session): whether the existing `Max…` datasets are GT's maximum over every solver step (then solver peaks are inside and the trace must be used instead), and the stored trace interval (a spike shorter than it is not in the trace). Reading point, default unless the owner says otherwise: the "maximum" columns take the largest filtered maximum over all cases of the selected files, each case filtered on its own.
+Settled 2026-12-08 (was: "still to establish, needs a GT-POST session"): whether the existing `Max…` datasets include solver peaks no longer matters. With the owner's ruling of 2026-12-08 (D-WR-7) the pipe table no longer reads `Res-` parts at all; maxima are computed from the stored time traces (WP-10 step A, settings `pipe_max_min_hold_s`, `pipe_max_ignore_first_s`), never from the `Res-` maximum datasets. What remains true: a spike shorter than the stored trace interval is not in the trace. Reading point, default unless the owner says otherwise: the "maximum" columns take the largest filtered maximum over all cases of the selected files, each case filtered on its own.
 
 ### D-WR-6 — Source of `Position Feedback` — PENDING (investigated 2026-11-02, nothing changed)
 
@@ -111,6 +111,36 @@ Sub-questions: do BV, CV, RV, VV and PC get a `Position Feedback` row (the 3 pai
 Owner requirement, 2026-11-02 (follow-up message): the source cannot be established from the evidence given, an explicit column populated from tag pairing is "a reasonable proposal", but "28 matches out of 46 does not authorize treating the other 18 as No. Preserve an unknown/unresolved state and report ambiguous or missing associations." So whatever source is chosen, the cell has three states, Yes, No and unresolved; "No" may only be written where the absence of a feedback is established, never as the default for a valve whose pairing is unknown, and ambiguous or missing associations are reported in the run. Implemented 2026-11-02: the cell is `Yes` where a feedback is established and `unresolved` otherwise, never `No` (`valve_populator.position_feedback_text`), and every valve left unresolved is reported in the run (`left unresolved: Position Feedback ...`, status `partial`). The text `unresolved` is the review's choice (the owner allowed it or a blank cell); `No` will be written only where the absence of a feedback is established. The authoritative source of the pairing stays pending.
 
 My proposal, not a ruling: (b), pre-filled from (a) so the owner confirms the 28 pairs and rules on the 18 unpaired indicators once, with every valve that has no confirmed answer left unresolved. No acceptance test is written until the source is ruled; writing one now would only freeze a guess.
+
+### D-WR-7 — Sensors, pipes and `Res-` parts — RULED (2026-12-08)
+
+Owner, 2026-12-08 (verbatim intent):
+- Missing sensor: "If a sensor is missing please throw a warning and list it in the final report."
+- Sensors: track the `SN_` blocks and the `SensorConn` to the part it reads (pipe, general flow split, T-split, thermal node, catalyst brick, orifice).
+- Pipe values: "You don't need to interpolate: take for the pipe the averaged mass flow and the temperature, pressure, density etc. at the inlet." This SUPERSEDES the 2026-12-07 ruling "mean of the two pipe ends" for secondary values (WP-9) and closes the mid-pipe-vs-mean question (WP-8).
+- Only sensors and pipes lose their `Res-` RLTCreator blocks. Components (valves, pumps, compressors) keep them, possibly inside a `.gtc`/`.gtsub`. "The code needs to search actively for the pipe names and find the pipe and extract the values from there."
+- A new toolbox part and tab for visualization of measurement data versus GT results, based on `D:\D\Toolbox\02_Python\05_MeasurmentData_Tool` (WP-11).
+
+Implemented by WP-10 (sensors and pipes, component `Res-` locator, missing-sensor warning) and WP-11 (visualization). Consequence for earlier text: WP-8 "the owner will delete the `Res-` parts" and "No fallback to `Res-` parts" now hold for sensors and pipes only; the future work package "`Res-` parts for pipes and non-sensor components" is no longer planned (pipes done, components keep theirs).
+
+### D-WR-8 — Excluded-peak reporting threshold — PENDING (2026-12-08)
+
+Why: the pipe maximum (D-WR-5) reports every excluded peak. On the `PipeDiams` run that gave 2532 notes over 84 pipes, of which only 36 differ from the kept value by more than 1 %; the rest are noise in the report.
+Options: (a) report a peak only when raw and kept maximum differ by more than 1 % (recommended); (b) another threshold; (c) report all, as now.
+D-WR-5's "every excluded peak is reported" stays in force until this is answered.
+
+### D-WR-9 — Actuator detection in the visualization — PENDING (2026-12-08)
+
+Why: the visualization must tell actuator channels from sensor channels. The old tool matches a substring; a substring also hits names that merely contain the letters.
+Options: (a) substring match as in the old tool; (b) token match on the underscore-separated name (for example `_co_`), stricter, may miss a differently named actuator.
+
+### D-WR-10 — Real .mf4 sample — PENDING (2026-12-08, needs a file from the owner)
+
+Why: pairing of measurement channel names to GT result names (WP-11) was built without a real measurement file; it cannot be verified until one is supplied.
+
+### D-WR-11 — Gas species values (G sensors) — PENDING (open since 2026-12-07, extended 2026-12-08)
+
+Wire each channel to its own `SN_<name>-<channel>` SignalNode, or keep the two `Res-` parts (`Res-F2_G_801`, `Res-FX_G_801`) (see WP-8, WP-9). New since the ruling of 2026-12-08: sensors lose their `Res-` blocks, so the species values (`Hydrogen_Mass%`, `Water(l)_Mass%`, `Water(g)_Mass%`) of the G sensors disappear from the output until channel nodes exist in the model.
 
 ---
 
@@ -366,7 +396,7 @@ Not changed here (still open): the compressor writer still expresses `Coolant_Pr
 Acceptance: reordering candidate valves or datasets cannot change a result; calculated examples match saved values.
 Depends on: WP-2.
 
-**WP-5 — Pipes.** Pattern-validated pipe identifier `^[A-Z]{2}\d{3}$` applied to the complete identifier before the key is taken, exact output matching, conflict report, reporting of the 19 rejected rows. Baseline and maxima as ruled in D-WR-5 (2026-12-07), once the `Max…` datasets have been inspected in a GT-POST session.
+**WP-5 — Pipes.** Pattern-validated pipe identifier `^[A-Z]{2}\d{3}$` applied to the complete identifier before the key is taken, exact output matching, conflict report, reporting of the 19 rejected rows. Baseline and maxima as ruled in D-WR-5 (2026-12-07). The `Max…`-dataset inspection that this waited for is no longer needed: maxima come from the stored traces (WP-10, 2026-12-08).
 Acceptance, with valid identifiers: `AX201` and `AX210` stay distinct; repeated rows of `AX201` collapse to one pipe; `MX508` is reported as a fluid conflict; malformed identifiers (`x (969)`, ` ()`, `AX2010`, `ax201`) are counted in the summary and never populate any pipe; output rows are matched exactly, so a rejected row can never fill a valid pipe.
 Depends on: WP-0; groups C and D for the baseline and maxima part.
 
@@ -378,6 +408,80 @@ Depends on: WP-2 (lifecycle rules); group E for the format.
 
 **WP-7 — Acceptance on real data.** GT-POST run with the real templates and GLX files; selected valve, pump, sensor and pipe values traced from source dataset to saved cell, including EoL, SoC and converted units; every requested item reconciles to written, skipped or failed.
 Acceptance: no open critical or major finding; every minor finding has a documented disposition (fixed, deferred with reason, or refused with reason).
+
+**WP-8 — Sensor values from the traced connection, not from `Res-` parts.** Owner, 2026-12-07: "use the search and track down path rather than the Res Creator block"; the owner will delete the `Res-` parts. A sensor is found by name and its values are taken from the part it is connected to in the model.
+
+Evidence (2026-12-07, `PipeDiams.dat`, the flattened model GT writes next to the GLX, Cp1252):
+- A sensor appears as a `SignalNode` named `SN_<name>` and/or as a `SensorConn` named `<name>` or `<name>-<channel>` (the gas sensors have one per species, e.g. `AT_F2_G_801-H2`). `<name>` is the component's long name; its type is the second-last token (`PT_RX_P_601` → `P`).
+- Line formats: part `<id> <12 digits> <Template> <Object> <Name> {n} attrs`; connection `<id> <12 digits> <...Conn> <Object> <from>.<port> <to>.<port> <Name> {n} attrs`. A `SensorConn` names the sensed part and its signal number (`<id>.<signal>`), `SENSLOC=` the position and `unitDef1=` the GT unit id (25 bar, 32 K, 79 kg/s, 264 %, 265 fraction).
+- `.gtc` and `.gtsub` contents are flattened into the same file: parts of an external subassembly carry an `<instance>%` prefix, links across a subassembly border are ordinary `PhantomControlConn` lines (e.g. `SN_LS_WX_L_401` ← `FillingLevel-1` inside `PWTank`).
+- 132 sensor-named parts of types P/T/F/H/G/L/S/B: 119 fed directly by a `SensorConn`, 11 through control parts, 2 are the physical part itself (accumulators `LT_CX_L_301`, `LT_CX_L_901`). Two level sensors are calculated from four pipe signals in a `MathEquation`. Flow sensors read a `PressureLossConn` that joins two pipes.
+
+Phase 1 (no GT needed): `Results_Extraction/sensor_topology.py` builds the sensor map from the `.dat` with the GLX's stem — per sensor the name, type, how it was found (direct, through control parts, calculated, the part itself) and the sensed part(s) with signal, position and unit — and reports sensors with no source, conflicting sources, duplicate names, and differences against the component list. Tested on `.dat` excerpts, including a sensor inside a `%`-prefixed instance.
+
+Phase 1 status: DONE 2026-12-07, not committed. `sensor_topology.py` + `tests/test_sensor_topology.py` (29 tests; full suite 1182 collected, 0 failures, 15 skipped). Beyond the plan, after review: a suffixed node `<name>-<n>` is an alias of `<name>` (conflict reported if it reads something else); type/unit plausibility (`unit_mismatch`: P bar, T K, F kg/s, H %, G fraction); `feed_part` = the part feeding a calculated sensor, where phase 2 must read its value. Not yet used by the run. On `PipeDiams.dat`: 127 sensors (direct 119, calculated 2, self 2, named SensorConn only 4), problems for the owner to check in the model:
+- `PT_RX_P_502`: `SN_PT_RX_P_502` reads pipe `RX502`, its copy `SN_PT_RX_P_502-1` reads `RX_CR_101-Catalys-DistributorPart` (conflict).
+- `TT_F2_T_802`, `TT_FX_T_802`: named temperature, read pressure (signal 1, bar) of `RET-Di20-7` / `FX807`.
+- `TT_WX_T_607`, `TT_WX_T_608`: named temperature, read species mass flow (`h2o-vap` / `h2o`, kg/s) of part 864.
+
+Phase 2 (needs one GT-POST session, blocked 2026-12-07 by "ALL LICENSES IN USE"): establish which case results the GLX stores for a `PipeRound`, a `PressureLossConn`, an `Accumulator` and a `MathEquation`, and their names and units. Only then: read the values the sensor populator already defines (`SENSOR_RESULTS`) from the traced part, wire the map into the run in place of `Res-<short>` for sensors, and route the sensor time series the same way. No fallback to `Res-` parts (owner, 2026-12-07).
+
+Phase 2 is unblocked without GT (see WP-9): the sensor node's own case result `actvar` is the measured value at its position (`SN_PT_RX_P_601` actvar = `Res-RX_P_601` userrlt01; T sensors in °C = pipe `tinst` − 273.15; P at SENSLOC 0.5 lies between the pipe's `pinstl`/`pinstr`). The other quantities come from the sensed pipe's case results: `pavl/pavr` bar(abs), `tavl/tavr` K, `rhavl/rhavr` kg/m³, `favl/favr` g/s (`l`/`r` = the two pipe ends; verified against `Res-RX_T_501`). ~~Open for the owner: which end (or the mean) to use for the secondary values~~ SUPERSEDED 2026-12-08 (D-WR-7): take the averaged mass flow and the values at the inlet; no interpolation, no mean. Still open: time-averaged (`…av…`) vs end-of-case (`…inst…`) values.
+
+Phase 2 status: DONE 2026-12-07, not committed (`sensor_values.py`, wired into the run by WP-9 S3/S4). Tests: full suite 1307/0/15 (collected / failures / skipped), measured before the separate defect fixes D1 (pandas-3 pipe table) and D2 (cp1252 diagnostics), which are not part of this work package.
+
+Open owner decisions after the parity run on `PipeDiams` (2026-12-07):
+- Gas species (G sensors): wire each channel to its own `SN_<name>-<channel>` SignalNode, or keep the two `Res-` parts (`Res-F2_G_801`, `Res-FX_G_801`). STILL OPEN 2026-12-08, now D-WR-11: the ruling that sensors lose their `Res-` blocks removes the G sensors' species values until channel nodes exist.
+- Model wiring inconsistencies found by the parity run, to be corrected in the model: `RE_RX_P_103`, `RE_RX_P_502`, `RE_RX_P_802` and `WS_WX_P_602` take their temperature from another node; `CW_CX_P_902` reads another pipe; `FC_FX_P_801` has its pressure stored as MassFlow; the copy of `PT_RX_P_502` reads another pipe; `TT_F2_T_802` and `TT_FX_T_802` read pressure; `TT_WX_T_607` and `TT_WX_T_608` read species flow.
+- ~~Mid-pipe value vs mean of the two ends: 31 small differences against the `Res-` values; keep the ruled mean or switch to the mid-pipe value.~~ SUPERSEDED 2026-12-08 (D-WR-7): neither; the inlet value is used.
+- ~~`Res-` parts for pipes and non-sensor components: replacing them is a future work package; until then they must not be deleted.~~ SUPERSEDED 2026-12-08 (D-WR-7, WP-10): pipes and sensors no longer need their `Res-` parts (done); components (valves, pumps, compressors) keep theirs.
+
+Not in scope (as written 2026-12-07; the pipe table part was done by WP-10 on 2026-12-08): non-sensor components still read `Res-` parts, and by the 2026-12-08 ruling they keep them.
+Acceptance: every sensor of the component list is either mapped to a source or reported; phase 2 values for sampled sensors equal GT-POST's own values for the traced part.
+
+**WP-9 — Extraction without GT-POST (no licence).** Owner, 2026-12-07: extract from the database and the `.dat` only, no GT licence. Evidence (2026-12-07, `PipeDiams.glx`): the GLX is a ZIP holding `<stem>.db` (SQLite, 11.4 GB unpacked, 31 s to extract), `<stem>.gtm` and `metadata.txt`. Read with stdlib `zipfile` + `sqlite3`, read-only:
+- `tblgpcase` (case_number, label): case labels (`BoL_100`, `EoL_-2`, …; case 0 is a duplicate `EoL_-2` row of type `end`, to be checked).
+- `tblcaserlt` (name, partid, casenumber, unitid, value): every case result of every part, including the `Res-` parts (`userrltNN`).
+- `tblgprlt_name_overrides` (part_name, rlt_short_name, override_rlt_description, override_rlt_unitid): the labels of the `Res-` values (`userrlt01` → `MassFlow_kgh`, unit 81), 315 `Res-` parts — the same labels the GT-POST path reads as plot names.
+- `tbltimerlt` (name, partid, casenumber, unitid, vector, col, min, max): time series; `vector` is a Java-serialised `float[]` (header `ac ed 00 05 … [F … xp`, int32 count, big-endian float32). Time axes are `time` rows per circuit (`GLOBAL`, `PW`, …); part → circuit via `tblpartcircuitmap*`. Decoding and the time-axis mapping still to be verified.
+Plan: one reader module returning the same block structure as `extract_res_results` (so the populators stay unchanged), then sensors via WP-8, then time series and pipe table; the GT-POST path stays until a comparison on the same GLX shows equal values, then it is removed.
+
+Owner rulings 2026-12-07: (1) secondary sensor values = **mean of the two pipe ends** (`…l`, `…r`) [SUPERSEDED 2026-12-08, D-WR-7: values at the pipe inlet, averaged mass flow]; (2) "use case rlt as well as time as we want to extract both": template values from the case results (the time-averaged `…av…` ones), time series from the time results; (3) unpacked database in a cache folder set in `settings.toml`, reused while the GLX is unchanged, optionally deleted after the run.
+
+Further evidence (2026-12-07):
+- Case 0 (`EoL_-2`, type `end`) has no rows in `tblcaserlt`/`tbltimerlt`; the cases with data are those in `tblsimulationcase` (1–12).
+- Time axis: part → `tblpartcircuitmappart.value` (part id) → `tblpartcircuitmapparent` (casenumber, part, variable, circuit_number) → `tblcircuitinfo.part` (circuit name) → `tbltimerlt` row `name='time'`, `partid=<circuit name>`; its length equals the part's vector (9993 for `SN_PT_RX_P_601`, control circuit; 1000 for pipes). `variable` refers to `tblpartcircuitmapvariable` (1 = default).
+- Stored units: `Res-` values have unit id 0 and are already in the label's unit; physical parts carry their unit id (25 bar, 32 K, 34 °C, 66 kg/m³, 80 g/s, 81 kg/h, 3 mm, 74 L/s, 79 kg/s; names from GT's `units.json`).
+- Valve geometry (today GT-POST folder `Cd - Geometry`, "Adjacent Upstream/Downstream Diameter"): the connection's case results `dia1`/`dia2` (mm). Verified on 32 of 32 orifices with unequal neighbours: `dia1` = upstream (from-side) pipe end diameter, `dia2` = downstream.
+- Sensor node `actvar` is stored with unit id 0 but is in the SensorConn's **user unit** `unitUsr1` (checked on all 119 direct sensors: P 25 bar, T 34 °C, F 81 kg/h — `FT_AX_F_201` 349.98 kg/h = `AX_F_201` `mflav` 97.216 g/s —, H 264 %, G 265 fraction).
+- Labels the `Res-` parts give per sensor type today (the populators expect these): P `Pressure_bar, Temperature_C, Density_kgm3, MassFlow_kg/h`; T the same; H `Humidity_%` + those four; G `Hydrogen_Mass%, Water(l)_Mass%, Water(g)_Mass%, TemperatureIn_C, PressureIn_bar, DensityIn_kgm3`; F `MassFlow_kgh, TemperatureInlet_C, DensityInlet_kgm3, PressureInlet_bar, PressureOutlet_bar, PressureDrop_bar/PressureLoss_bar`. F goes to the generic populator, P/T/H/G to the sensor populator.
+- Gas sensors (G): the `SN_` node measures one species only (`SN_AT_F2_G_801` ← SensorConn `BURNSPEC=N2`); the channels `AT_F2_G_801-H2`, `-H2Ol-1`, `-N2` (signal 15, mass fraction) end at `ign` and are only captured by `Res-F2_G_801` (`Hydrogen_Mass%`, `Water(l)_Mass%`, `Water(g)_Mass%`). SensorConn parts store only counters (`cntcn`, `cntscn`), and the pipe stores no species case results. Without the `Res-` part these values are not in the results at all. Owner decision needed before deleting `Res-F2_G_801`/`Res-FX_G_801`: wire each channel to its own `SN_<name>-<channel>` SignalNode (then `actvar` holds it), or keep these two `Res-` parts.
+- Pipe diameter (today GT-POST "init" folder "pipe diameter"): pipe case result `dp_il`/`dp_ir` (mm; `Exh-DN125-1` 131.7 = `D1` in the `.dat`).
+
+Implementation steps (each its own agent, reviewed before the next):
+- S1 `Results_Extraction/glx_sqlite.py`: GLX → cached `.db` (atomic extract, cache key = GLX size + mtime), read-only access; cases, case results, `Res-` labels, time series with their time axis, unit names; settings `glx_cache_dir`, `glx_cache_keep`.
+- S2 `Results_Extraction/sqlite_res_extractor.py`: same output as `extract_res_results` (labels, positions, species, unit check, SoC labels, valve geometry), proven equal on the same fake data.
+- S3 sensor values from the WP-8 map: measured value = node `actvar`, secondary values = mean of the pipe ends (superseded 2026-12-08: inlet values, see D-WR-7 and WP-10); sensor time series; no `Res-` fallback.
+- S4 orchestrator: backend `sqlite` (default) or `gtpost`; component, pipe and time-series phases on the database; no GT session for `sqlite`.
+
+Status S1–S4: DONE 2026-12-07, not committed. Tests: full suite 1307/0/15 (collected / failures / skipped) before the defect fixes D1 (pandas-3 pipe table) and D2 (cp1252 diagnostics), which are separate. The `gtpost` path is still in place; its removal waits for the owner decisions listed under WP-8.
+
+**WP-10 — Sensors and pipes without `Res-` parts.** Owner ruling 2026-12-08, D-WR-7. Status: DONE, not committed (2026-12-08).
+- Step A: values read directly from the pipe or the sensed part, by the inlet rule (averaged mass flow; temperature, pressure, density and the rest at the inlet; no interpolation). Pipe table: baseline `BoL_100` plus Max, with the D-WR-5 rule; settings `pipe_max_min_hold_s` and `pipe_max_ignore_first_s`.
+- Step B: a component `Res-` locator that searches actively by name (also `<instance>%Res-<short>` inside a `.gtc`/`.gtsub`); an ambiguous match is withheld, not guessed. A missing sensor raises a warning, is listed in a "# Missing sensors (N):" section of the diagnostics, in the summary JSON and as an error line of the run.
+
+Evidence (`PipeDiams`):
+- 92 of 169 pipes found; 77 have no part of that name (unchanged from before).
+- BoL values against the old `Res-` values: 252 compared, 234 within 1e-6, 17 within 1e-3, 1 larger (FX806 temperature 25.547 against 26.272 degC: inlet instead of mid-pipe, expected under the ruling).
+- 2532 excluded-peak notes over 84 pipes, 36 of them more than 1 % apart (see D-WR-8).
+- Suite: 1368 passed, 14 xfailed, 0 failed.
+
+Open: D-WR-8, D-WR-11. Not changed: component populators and the `Res-` parts of components.
+
+**WP-11 — Visualization tab (measurement data versus GT results).** Owner ruling 2026-12-08, D-WR-7; based on `D:\D\Toolbox\02_Python\05_MeasurmentData_Tool`. Status: implemented; a review finding (the export is downsampled) is being corrected; not committed.
+- New folder `visualization/core/`, new tab `gui/tabs/visualization_tab.py`, wired in `gui/app.py`.
+- Dependencies added to `requirements.txt`: matplotlib 3.11.2, asammdf 8.8.35, mplcursors 0.7.1.
+- Open: D-WR-9 (actuator detection), D-WR-10 (no real .mf4 sample, so the name pairing is unverified).
 
 ---
 

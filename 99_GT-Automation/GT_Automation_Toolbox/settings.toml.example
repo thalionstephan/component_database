@@ -44,3 +44,23 @@ fluid_lib      = ""
 
 # GT-SUITE port for piping automation (default 25125)
 port_piping    = 25125
+
+[write_results]
+# Folder where a GLX result file is unpacked once (its SQLite database is up to
+# ~11 GB) and reused while the GLX is unchanged (cache key = size + mtime).
+# Leave empty for %LOCALAPPDATA%/GT_Automation_Toolbox/glx_cache.
+glx_cache_dir  = ""
+
+# true = keep the unpacked database for the next run, false = delete it after the run
+glx_cache_keep = true
+
+# How results are read: "sqlite" = from the GLX database and the .dat (no GT-SUITE, no
+# licence), "gtpost" = through a GT-POST session (needs GTIHOME and a licence)
+extraction_backend = "sqlite"
+
+# Pipe table "Max Temperature / Pressure / Massflow" (read from the time traces):
+# samples before pipe_max_ignore_first_s seconds are ignored (start-up transient), and a
+# maximum only counts when it is held for at least pipe_max_min_hold_s seconds (a shorter
+# spike is excluded and listed in the notes).
+pipe_max_min_hold_s     = 0.2
+pipe_max_ignore_first_s = 1.0

@@ -52,6 +52,16 @@ class Settings:
     piping_component_lib:  str = ""
     piping_fluid_lib:      str = ""
     piping_port:           int = _PIPING_PORT
+    # write_results: where a GLX's unpacked result database is cached (WP-9). Empty means
+    # %LOCALAPPDATA%/GT_Automation_Toolbox/glx_cache, resolved when it is used.
+    glx_cache_dir:         str = ""
+    glx_cache_keep:        bool = True
+    # write_results: "sqlite" (read the GLX database, no GT licence) or "gtpost" (GT-POST session)
+    extraction_backend:    str = "sqlite"
+    # write_results pipe table "Max ..." columns (owner rule D-WR-5): samples before
+    # pipe_max_ignore_first_s are ignored, a maximum must be held for pipe_max_min_hold_s.
+    pipe_max_min_hold_s:     float = 0.2
+    pipe_max_ignore_first_s: float = 1.0
 
 
 def _find_toml() -> Path | None:
@@ -74,6 +84,15 @@ def _load_toml(path: Path) -> dict:
         return {}
 
 
+def _seconds(value, default: float) -> float:
+    """A non-negative number of seconds; anything else (text, negative, NaN) -> default."""
+    try:
+        x = float(value)
+    except (TypeError, ValueError):
+        return default
+    return x if x >= 0.0 and x == x and x != float("inf") else default
+
+
 def load_settings(path: Path | str | None = None) -> Settings:
     """
     Load settings from *path* (defaults to settings.toml next to this package).
@@ -92,6 +111,7 @@ def load_settings(path: Path | str | None = None) -> Settings:
     gt = data.get("gt_suite", {})
     pr = data.get("project",  {})
     pp = data.get("piping",   {})
+    wr = data.get("write_results", {})
 
     return Settings(
         root_dir              = p.get("root_dir",    _ROOT_DIR),
@@ -110,4 +130,9 @@ def load_settings(path: Path | str | None = None) -> Settings:
         piping_component_lib  = pp.get("component_lib",  ""),
         piping_fluid_lib      = pp.get("fluid_lib",      ""),
         piping_port           = int(pp.get("port_piping", _PIPING_PORT)),
+        glx_cache_dir         = str(wr.get("glx_cache_dir", "")),
+        glx_cache_keep        = bool(wr.get("glx_cache_keep", True)),
+        extraction_backend    = str(wr.get("extraction_backend", "sqlite")).strip().lower(),
+        pipe_max_min_hold_s     = _seconds(wr.get("pipe_max_min_hold_s", 0.2), 0.2),
+        pipe_max_ignore_first_s = _seconds(wr.get("pipe_max_ignore_first_s", 1.0), 1.0),
     )

@@ -18,6 +18,8 @@
    - [Tab 3 — Write Results](#tab-3--write-results)
    - [Tab 4 — Delete Files](#tab-4--delete-files)
    - [Tab 5 — Piping Creation](#tab-5--piping-creation)
+   - [Tab 6 — Visualization](#tab-6--visualization)
+   - [Tab 7 — Model Viewer](#tab-7--model-viewer)
 7. [Piping Creation — Deep Dive](#7-piping-creation--deep-dive)
    - [Workflow Modes](#workflow-modes)
    - [Phase 1 — Build: SolidWorks → YAML](#phase-1--build-solidworks--yaml)
@@ -33,7 +35,7 @@
 
 ## 1. Overview
 
-The GT Automation Toolbox is a Python desktop application (Tkinter GUI) that automates repetitive tasks in GT-SUITE simulation workflows. Five tools are available as tabs in a single window.
+The GT Automation Toolbox is a Python desktop application (Tkinter GUI) that automates repetitive tasks in GT-SUITE simulation workflows. Seven tools are available as tabs in a single window.
 
 | Tab | Purpose |
 |-----|---------|
@@ -42,6 +44,8 @@ The GT Automation Toolbox is a Python desktop application (Tkinter GUI) that aut
 | Write Results | Extract scalar and time-series simulation results into Excel templates |
 | Delete Files | Clean up simulation output files by extension |
 | **Piping Creation** | Build GT-SUITE piping sub-assemblies from SolidWorks assembly models |
+| **Visualization** | Plot measurement data (`.mf4`/`.mdf`) next to GT results and compare them |
+| **Model Viewer** | Show a GT model map from its `.dat` and the results of its `.glx`, without GT-SUITE or a licence (WP-MV1) |
 
 **System requirements:**
 - Python 3.11+ (`tomllib` used from stdlib; `tomli` as fallback on older versions)
@@ -50,7 +54,7 @@ The GT Automation Toolbox is a Python desktop application (Tkinter GUI) that aut
 - `GTIHOME` environment variable pointing to the GT-SUITE installation root
 - Windows (SolidWorks COM automation is Windows-only)
 
-**Python dependencies:** `pywin32`, `numpy`, `pandas`, `openpyxl`, `pyyaml`, `py4j`  
+**Python dependencies:** `pywin32`, `numpy`, `pandas`, `openpyxl`, `pyyaml`, `py4j`, and for the Visualization tab `matplotlib`, `asammdf`, `mplcursors` (all pinned in `requirements.txt`; `mplcursors` is optional at run time, it only adds the hover read-out)  
 All other dependencies (`tkinter`, `tomllib`, `re`, `threading`, `logging`) are stdlib.
 
 `py4j` must match the gateway jar shipped with the GT-SUITE install it talks to — for GT-SUITE 2026 that is `py4j-0.10.9.7.jar` (in `%GTIHOME%\v2026\GTsuite\ext\libs\`), so pin `py4j==0.10.9.7`. `gtisoft` is **not** a pip package: it is loaded out of `gtsuite.jar` via the `sys.path.append(...)` of `%GTIHOME%\v2026\GTsuite\ext\gtsuite.jar` that each backend does before importing it, so it only requires a valid `GTIHOME` — never `pip install`.
@@ -100,6 +104,13 @@ template_gtsub = ""   # Path to PipingAutomation.gtsub template
 component_lib  = ""   # Path to PipingComponentLibrary.gto
 fluid_lib      = ""   # Path to FluidProperties.gto
 port_piping    = 25125
+
+[write_results]
+glx_cache_dir           = ""     # unpacked GLX database; empty = %LOCALAPPDATA%/GT_Automation_Toolbox/glx_cache
+glx_cache_keep          = true   # keep the unpacked database for the next run
+extraction_backend      = "sqlite" # "sqlite" (no GT-SUITE) or "gtpost"
+pipe_max_ignore_first_s = 1.0    # pipe table Max values: samples before this time are ignored
+pipe_max_min_hold_s     = 0.2    # ... and a maximum must be held at least this long
 ```
 
 Settings are loaded via `toolbox/config_loader.py` which exposes a `Settings` dataclass. All downstream modules that need configuration import via `load_settings()`, never by reading the file directly.
@@ -123,7 +134,9 @@ GT_Automation_Toolbox/
 │       ├── version_tab.py         Tab 2 — Version Update
 │       ├── results_tab.py         Tab 3 — Write Results
 │       ├── delete_tab.py          Tab 4 — Delete Files
-│       └── piping_tab.py          Tab 5 — Piping Creation
+│       ├── piping_tab.py          Tab 5 — Piping Creation
+│       └── visualization_tab.py   Tab 6 — Visualization
+│       └── model_viewer_tab.py    Tab 7 — Model Viewer (model list, launcher)
 │
 ├── pytest.ini                     Test config (pythonpath, testpaths)
 ├── tests/                         Hermetic test suite — no GT-SUITE/SolidWorks
@@ -168,6 +181,20 @@ GT_Automation_Toolbox/
 ├── delete_files/
 │   └── core/
 │       └── delete_files_core.py
+│
+├── visualization/                 Visualization data layer (WP-11, no Tk)
+│   └── core/                      catalog, signals, states, mdf_source, gt_source, compare, export
+│
+├── model_viewer/                  GT model viewer (WP-MV1, licence-free; `python -m model_viewer`)
+│   ├── __main__.py                Standalone launcher: [file.dat|file.glx] [--cache-dir] [--no-keep]
+│   ├── README.md                  Developer notes: file formats, units, API, tests
+│   ├── core/                      No Tk
+│   │   ├── dat_layout.py          read_layout(): parts, connections, compounds, case inputs from the .dat
+│   │   ├── results.py             ModelResults: case results and time signals from the .glx; EXCLUDED_NAMES
+│   │   ├── discovery.py           find_models(), glx_for_dat(): .dat/.glx pairs below a folder
+│   │   └── gt_units.py            GT unit table (id -> unit name, category)
+│   └── gui/
+│       └── viewer_window.py       open_viewer(): map canvas, Info / Case results / Signals, worker thread
 │
 ├── piping_creation/               Piping automation (added 2026-07)
 │   ├── __init__.py
@@ -680,6 +707,49 @@ Previously the session was left running in two ways: (1) `Application.get_instan
 
 ---
 
+**Extraction without GT-SUITE (added 2026-12-07, WP-8 / WP-9; sensors and pipes reworked 2026-12-08, WP-10).** The setting `extraction_backend` in `[write_results]` of `settings.toml` chooses how results are read:
+
+| Backend | What it does |
+|---|---|
+| `sqlite` (default) | Reads the SQLite database inside the `.glx` and the `.dat` beside it. No GT-SUITE, no licence, no GT-POST session (the POST Port field is not used). |
+| `gtpost` | The old path through a GT-POST session (needs `GTIHOME` and a licence). Kept for comparison. |
+
+*Inputs for `sqlite`.* The `.glx` and its `.dat` with the same name in the same folder. GT writes the `.dat` on every run; it is the flattened model, including the contents of the `.gtc` and `.gtsub` files.
+
+*Cache.* A `.glx` is a ZIP; its database is unpacked once, about 5 times the size of the `.glx` (e.g. 11 GB for a 2.2 GB `.glx`). It goes to `glx_cache_dir` (empty = `%LOCALAPPDATA%/GT_Automation_Toolbox/glx_cache`) and is reused while the `.glx` is unchanged (key: size and modification time). `glx_cache_keep = false` deletes it after the run. If a `.glx` is edited, the folder of the old version stays until you delete it by hand. The `.glx` itself is never written to.
+
+*Sensors (reworked 2026-12-08, WP-10).* A sensor is found by its name in the `.dat`: a `SignalNode` `SN_<name>` and/or a `SensorConn` named `<name>` or `<name>-<channel>`. It is traced to the part it measures. Sensors and pipes no longer use any `Res-` part (owner rulings 2026-12-07 and 2026-12-08); the values come from the results of the parts themselves, with no interpolation (`Results_Extraction/sensor_values.py`).
+- The measured value (pressure, temperature, humidity, flow) is the `actvar` of the sensor's `SN_<name>` node, in the sensor's user unit (`unitUsr1` of its `SensorConn`). A sensor with no node or no `actvar` falls back to the sensed part and is reported `measured_from_part`.
+- The other values come from the sensed part, by its kind:
+  - pipe or catalyst brick: mass flow = mean(`favl`, `favr`); temperature, pressure and density at the INLET end. The inlet is the left end when the case-averaged mass flow is >= 0, else the right end (reported `inlet_is_right_end`). If there is no flow the value is omitted and reported `inlet_unknown`.
+  - flow split: `pav`, `tav`, `rhav`; no mass flow.
+  - thermal node: temperature only. Accumulator: pressure, temperature, density.
+  - orifice or pressure-loss connection: mass flow `mflav`; inlet and outlet values from the adjacent parts (pressure drop = inlet minus outlet).
+- The database unit id of each result is checked; an unexpected unit omits the value and is reported (`unit_unexpected`).
+- Nothing is invented. A quantity the part does not have is left empty and reported (`quantity_not_available`), as are: sensor not in the model, gas species (the node measures one species only), conflicting sources, and a unit that does not fit the sensor type.
+
+*Valves.* The geometry (upstream and downstream diameter) is found by a precise match of `<sub-unit>_<type>_<number>` in the connection name. A valve with no match or with several matches gets no geometry and is reported, never guessed. This differs from the `gtpost` path, whose similarity match can attach another valve's geometry.
+
+*Other components (valves, pumps, compressors, ...)* keep their `Res-<short>` blocks, now read from the database. A block is found at top level or inside a `.gtc`/`.gtsub` as `<instance>%Res-<short>` (also nested, `a%b%Res-<short>`; `GlxDb.parts_ending_with()`). If two candidates exist the block is withheld and reported (`res_problems`, "Res block withheld"). The `Res-` parts of these components must therefore NOT be deleted; the sensor and pipe `Res-` parts are no longer used.
+
+*Pipe table (reworked 2026-12-08, WP-10, `sqlite_pipe_extractor.py`).*
+- The pipe is found by its name in the database: an exact match (case-insensitive), else the single part whose name ends with it. A `Res-` part is never taken; more than one candidate means none is taken and the reason goes to the notes.
+- BoL values (temperature, pressure, mass flow) come from the case labelled `BoL_100` and are read like the sensor values above (inlet end, no interpolation). If there is no such case, or more than one, the BoL values stay empty and a note says so.
+- Max values (temperature, pressure, mass flow) come from the time traces, each case on its own, largest value over all cases, with the D-WR-5 rule: samples in the first `pipe_max_ignore_first_s` (default 1.0 s) are ignored, and a maximum only counts when it is held for at least `pipe_max_min_hold_s` (default 0.2 s). Every peak excluded by this rule is written to the notes (`excluded peak: ...`). Open owner decision: a threshold deciding which excluded peaks are reported; currently every one is noted.
+- The diameter is the part's `dp_il` result (mm) at the last case.
+
+*Missing sensors (WP-10).* A sensor that is not in the model, matches more than one sensor, or has no source (`not_in_model`, `ambiguous_match`, `no_source`) is reported by name: one warning in the log per file and sensor, a `# Missing sensors (N):` section in the diagnostics text next to the summary, `missing_sensors` and `missing_sensors_count` in the summary JSON, and an error line in the run (`missing sensors: N: ...`), so the run outcome is `partial`.
+
+*New settings in `[write_results]`:* `glx_cache_dir` (default empty), `glx_cache_keep` (`true`), `extraction_backend` (`"sqlite"`), `pipe_max_ignore_first_s` (`1.0`), `pipe_max_min_hold_s` (`0.2`).
+
+*Time series* come from the database as well and now include flow sensors (F).
+
+*Summary file.* For `sqlite` the summary JSON has extra sections: `backend`, `sensor_trace` (per sensor what was reported instead of filled), `valve_not_found` (valve and reason), `sensor_map_problems` (problems found in the model while building the sensor map), `res_problems` (a `Res-` block withheld because two candidates were found) and `pipe_notes` (e.g. a pipe diameter that could not be resolved, excluded peaks), plus `missing_sensors` and `missing_sensors_count` when a sensor is missing. The same items are counted as run errors, so such a run reads `partial`.
+
+Open owner decisions and the model wiring found by the first comparison are listed in `write_results/DECISIONS_AND_WORK_PACKAGES.md` (WP-8, WP-9, WP-10).
+
+---
+
 **Run outcome (added 2026-11-02).** A Write Results run ends in one of four results, defined in `write_results/Pipeline/run_result.py`:
 
 | Result | Meaning | How the caller gets it |
@@ -728,6 +798,76 @@ Select individual extensions using the checkboxes. The tool recurses into all su
 **Purpose:** Build a GT-SUITE piping sub-assembly (`.gtsub`) from a SolidWorks assembly model. The process runs in two phases that can be used independently or chained.
 
 See Section 7 for the full workflow description.
+
+---
+
+### Tab 6 — Visualization
+
+**Purpose:** Plot measurement data from `.mf4`/`.mdf` files next to GT simulation results, and compare a measured channel with its GT sensor (WP-11).
+
+**Where the code lives:** `visualization/core/` is the data layer without Tk (`catalog.py` media map, actuator prefixes and state tables; `signals.py` the `Trace` object, filters, time shift, downsampling; `states.py` state events; `mdf_source.py` measurement files; `gt_source.py` GT results; `compare.py` pairing, window statistics, difference; `export.py`). `gui/tabs/visualization_tab.py` holds only the GUI; it runs file and database work on a worker thread and draws on the main thread (same pattern as Tab 3).
+
+**Origin:** ported from the measurement data tool `05_MeasurmentData_Tool` (v3 tkinter GUI plus the v4b filters). The old tool's runtime `pip install` was dropped; the dependencies are pinned in `requirements.txt`.
+
+**Inputs:**
+- Measurement: one or more `.mf4`/`.mdf` files (read with `asammdf`, per channel on demand; a file that cannot be opened is listed and the others still load).
+- GT: a result `.glx`, read straight from its SQLite database and the `.dat` beside it, with no GT-SUITE and no licence. The unpacked database is cached in `glx_cache_dir` (`[write_results]`, see Tab 3). A sensor's GT trace is the `actvar` of its `SN_<name>` node, in the user unit of its `SensorConn`. The GLX field is pre-filled with `glx_bol`.
+- Legacy: a GT `.pkl` (dict of `{name: {time, value, unit}}` plus `state_machine`). Only open pickles you made yourself.
+
+**How to use:**
+1. Measurement sub-tab: add files, **Load**. The state events (MainState/SubState/StepState) are listed; tick the states whose time ranges should be used (no state selected = the whole trace).
+2. GT sub-tab: pick the `.glx`, **Load**, choose the case. The GT sensors appear with type and unit.
+3. Select channels and GT sensors (the search box filters the list).
+4. Choose the filter: None, Moving average or PT1 (window or time constant in seconds), and the GT time offset in seconds (shifts the GT time axis to align it with the measurement).
+5. **Plot selected** draws one subplot per unit with a shared time axis (measurement solid, GT dashed). More than 10000 points are downsampled for drawing only.
+6. **Suggest pairs** lists measurement channel / GT sensor pairs with the same type letter and number, scored higher when the GT subsystem code also appears in the channel name. Ties are marked and never picked automatically; you confirm the pair. **Plot pair** draws both traces and their difference (measurement minus GT, on the measurement time base, over the time overlap) with mean/min/max statistics.
+7. **Export plotted...** writes the plotted traces to `.xlsx` or `.csv`: one sheet, a time column and one column per trace.
+
+**New dependencies:** `matplotlib==3.11.2`, `asammdf==8.8.35`, `mplcursors==0.7.1`.
+
+**Known limits:**
+- Pairing assumes the type letter and number appear in the channel name (a token `p`/`t`/`f`/`h` followed by a number). It has not yet been checked against a real `.mf4`.
+- Actuator detection is a substring match on the prefixes in `catalog.ACTUATOR_PREFIXES`, as in the old tool (so `co` also hits `cooling`). Open owner question.
+- `GtResult` reads the `SN_<name>` node `actvar` only; a sensor without one is left out and noted.
+
+### Tab 7 — Model Viewer
+
+**Purpose:** Show the map of a GT model (parts, connections, compounds) redrawn from its `.dat`, and the results stored in its `.glx` when a part is clicked — all without GT-SUITE, GT-POST or a licence (WP-MV1).
+
+**Where the code lives:** `model_viewer/core/` is the data layer without Tk (`dat_layout.py` map, `results.py` results, `discovery.py` model search, `gt_units.py` unit table); `model_viewer/gui/viewer_window.py` is the viewer window; `gui/tabs/model_viewer_tab.py` is the tab (model list, launcher). File formats, module map and public API are described for developers in `model_viewer/README.md`.
+
+**How to use the tab:**
+1. **Root folder** is pre-filled from the settings root directory; **Browse...** changes it. Nothing is scanned automatically.
+2. **Scan** looks for models below the root: a `.dat` with a `.glx` of the same name beside it. It runs on a worker thread and **Cancel** stops it (the partial list is kept). The folders `.git`, `.venv`, `venv`, `__pycache__`, `node_modules` and `.claude` are skipped.
+3. The list shows Model, Folder (relative to the root), Results date and GLX size (MB). The **Filter** box narrows it live (substring of the relative path, case-insensitive).
+4. **Open** (or double-click a row) opens the viewer for the selected model. **Open file...** takes a `.dat` or a `.glx` and looks up its partner beside it; a `.dat` without `.glx` opens as a map only, a `.glx` without `.dat` is an error.
+
+**The viewer window:** the map appears at once from the `.dat`; the results open in the background (the status line says "Loading results ..." / "Results loaded: N case(s)"). A model without a `.glx` shows the map only ("no results file").
+- *Navigation:* mouse wheel zooms around the cursor; right or middle mouse button drag pans; **Fit** shows the whole map. A compound (a subassembly drawn as a dark-framed box) is entered by double-click; **Up** or a click on a name in the breadcrumb (Main > Sub ...) goes back out. **Find** (type a part name, Enter) jumps to the next part whose name contains the text, switching to its map level if needed; Enter again goes to the next match.
+- *Drawing:* parts are coloured by role (flow blue, boundaries green, control orange, mechanical grey); wires by kind (flow solid dark blue, mechanical solid grey, signal thin dashed orange). A part with no results has a grey label once the results are loaded. Labels are hidden when zoomed far out.
+- *Selecting:* a click on a part, a connection icon or a compound selects it (red outline); a click on empty map clears the selection. The right-hand notebook follows:
+  - **Info** — name, template, object, id, circuits, overrides, connected parts.
+  - **Case results** — one row per result: Name, Unit, Description, and one column per case (case label from the file, "Case N" if none).
+  - **Signals** — the time signals of the part with their units; select one or more, tick the cases, press **Plot**. One subplot per unit with a shared time axis [s], legend `signal [unit] – case label`, with the matplotlib navigation toolbar.
+- **Case setup** (toolbar) opens a table of the model's case inputs from the `.dat`: Parameter, Unit, Label and one column per case; the constants valid for every case are shaded.
+
+**Standalone:** `python -m model_viewer [file.dat|file.glx] [--cache-dir DIR] [--no-keep]` from the toolbox root. Without a path a file dialog asks for one. `--cache-dir` overrides the cache folder and `--no-keep` deletes the extracted database when the viewer closes; the defaults come from `settings.toml`.
+
+**Cache settings reused:** the viewer reads the `.glx` through the same reader as Write Results and uses `[write_results]` `glx_cache_dir` and `glx_cache_keep` (see Tab 3 and §3): the unpacked database is cached and reused while the `.glx` is unchanged. The tab passes both to the viewer.
+
+**Physical values only:** only parts named in the `.dat` are queried (this drops `GLOBAL`, the `Flow 1 (Column 1)` circuit rows and `PARAMETER`), and on those parts the solver and bookkeeping results are dropped: circuit bookkeeping (`circ`, `circ_phy`, ...), step and iteration counters, convergence monitors, run-time statistics and the time vectors. The list is the constant `EXCLUDED_NAMES` in `model_viewer/core/results.py`; change it there. Units come from the unit id: first the spelling of `glx_sqlite.UNIT_NAMES`, then the vendored `model_viewer/core/gt_units.py` (753 ids copied from GT 2026), else the id as a number. The GT install is never read at run time.
+
+**Symbols and legend (WP-MV2):** every part and connection icon is drawn as an engineering symbol chosen by its GT template (`model_viewer/gui/symbols.py`, own P&ID-style vector drawings; GT's icon artwork is not used). The main parts have dedicated symbols: pipe (flanged bar), orifice (circle, black outline, white inside), valve (bow-tie with actuator), check valve (one-way triangle against a stop bar), heat exchanger (ring with zig-zag); valves and orifices are GT *connections*, so their symbols sit on the wire. Further categories: boundary, compressor / fan, turbine, heat transfer, mechanical, sensor, actuator, control blocks (gain, Σ, f(x), PID, if/switch, lookup table, signal generator …), result, other. Style: small technical line drawings (dark slate outlines on white, muted blue for flow-path equipment, light grey for control blocks, red only for the selection), one stroke weight; a symbol keeps a readable screen size at any zoom (equipment 22–40 px, control blocks and sensors 18–30 px, connection icons 16–26 px, pipe bars 5–10 px thick) instead of filling its GT box, and clicks, the selection outline and wire ends follow the drawn symbol. No overlaps (`model_viewer/gui/declutter.py`): parts stay at their GT positions; colliding symbols shrink to their minimum size and connection icons slide along their own wire; each label takes the first free spot around its symbol (below, above, right, left, then the corners; main parts first) and is shown only in the hover tooltip when no spot is free. A test checks every level of every model in the database for zero overlaps. A legend in the top-left corner of the map (toolbar toggle **Legend**, click its header to collapse) lists only the categories and wire styles present on the current map level. Labels have a minimum size and a white backing; connection icons are labelled only in the hover tooltip; at low zoom only the main parts keep their label. The Info tab shows a model summary until something is selected; a selected part's wires are drawn red. To give a new GT template its symbol, add it to the matching rules in `symbols.py` (`symbol_for`) and to the expected-category table in `tests/test_model_viewer_symbols.py`.
+
+**Threading:** the Tk thread draws; the scan runs on its own worker thread and hands its result to Tk through `app.ui` (§5). Each viewer window starts one worker thread that opens the results, owns the SQLite connection (a connection belongs to the thread that created it) and answers every later request from a queue; the Tk thread polls the replies every 50 ms and never calls the results reader itself. The worker never touches Tk. Closing the window ends the worker; an open still running on a huge file finishes on its own and then closes.
+
+**Known limits (WP-MV1):**
+- Wires attach at the box edge, not at the exact GT port position (the `.dat` has no port positions).
+- The GEODATA scale is fitted from the wire bend points, not documented by GT: centre = digits × 20 px, size = digits × 10 px. Check a new model type by eye.
+- Labels can overlap in dense maps.
+- The first open of a large `.glx` extracts its database into the cache and can take minutes; the map is usable meanwhile. Later opens reuse the cache.
+- Result descriptions exist only for user result lists (`RLTCreator` / `Res` parts); other results show an empty Description.
+- `tblsimulationcase` may be empty in a `.glx` (as in 2032); the cases are then taken from the result tables, labelled from `tblgpcase` or "Case N".
 
 ---
 
@@ -1137,6 +1277,16 @@ rlts    = doc.get_case_rlts(case_index)
 ## 10. Change Log
 
 Per-change rationale lives inline in the sections above (search for the year-month tag, e.g. `fixed 2026-08`); this is the index.
+
+### 2026-12
+
+**Write Results — sensors and pipes read without `Res-` parts (WP-10, 2026-12-08)**
+
+Sensor values come from the `SN_<name>` node and the sensed part (inlet end of a pipe chosen by the flow sign, no interpolation); the pipe table reads BoL from `BoL_100` and Max from the time traces with the D-WR-5 hold rule; component `Res-<short>` blocks are found inside `.gtc`/`.gtsub` as `<instance>%Res-<short>`; missing sensors are warned, listed and make the run `partial`; new `[write_results]` keys `pipe_max_ignore_first_s`, `pipe_max_min_hold_s`. Details under Tab 3, "Extraction without GT-SUITE".
+
+**Visualization tab (WP-11, 2026-12-08)**
+
+New Tab 6: measurement data (`.mf4`/`.mdf`) next to GT results read from the `.glx` without a licence, filters, pairing, difference and export. Details under Tab 6. New pinned dependencies `matplotlib`, `asammdf`, `mplcursors`.
 
 ### 2026-11
 

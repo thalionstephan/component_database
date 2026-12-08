@@ -297,6 +297,7 @@ def run(world, **kwargs):
     kwargs.setdefault("glx_bol", BOL_PATH)
     kwargs.setdefault("glx_eol", EOL_PATH)
     kwargs.setdefault("do_pipes", False)
+    kwargs.setdefault("backend", "gtpost")      # these worlds fake GT-POST, not the database
     kwargs.setdefault("project", "TestProject")
     kwargs.setdefault("pid_revision", "R1")
     kwargs.setdefault("pid_number", "P1")

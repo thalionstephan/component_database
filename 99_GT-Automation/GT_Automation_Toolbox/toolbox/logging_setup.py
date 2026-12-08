@@ -30,11 +30,13 @@ _LEVEL_TAG: dict[int, str] = {
 
 # Tag configurations applied to the ScrolledText widget once
 TAG_CONFIG: dict[str, dict] = {
-    "debug":    {"foreground": "#6A84A0"},           # muted blue-grey
-    "info":     {"foreground": "#D8E4F0"},           # near-white
-    "warning":  {"foreground": "#F0A940"},           # amber
-    "error":    {"foreground": "#F06060"},           # red
-    "critical": {"foreground": "#FF4444", "font": ("Consolas", 10, "bold")},
+    # For the light log panel of the GUI colour scheme (gui/style.py: PANEL_BG white,
+    # TEXT_FG, HINT_FG, DANGER_BG); ratios on white, all >= 4.5:1.
+    "debug":    {"foreground": "#5F6368"},           # grey (HINT_FG), 6.0:1
+    "info":     {"foreground": "#212121"},           # body text (TEXT_FG), 16.1:1
+    "warning":  {"foreground": "#8A5300"},           # dark amber, 6.3:1
+    "error":    {"foreground": "#C62828"},           # red (DANGER_BG), 5.6:1
+    "critical": {"foreground": "#C62828", "font": ("Consolas", 10, "bold")},
 }
 
 LOG_FORMAT = "%(asctime)s  %(levelname)-8s  %(name)s — %(message)s"

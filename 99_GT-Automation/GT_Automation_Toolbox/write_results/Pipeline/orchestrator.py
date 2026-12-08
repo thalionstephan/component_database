@@ -14,6 +14,7 @@ from write_results.Pipeline.config import (
     GLX_FILE_BoL, GLX_FILE_EoL, SUMMARY_JSON, FAILED_XLSX, DIAG_TXT,
     TYPE_MAP, FLUID_CODE_MAP, OUTPUT_PIPES_DIR, PIPING_EXCEL,
     OUTPUT_TIME_SERIES, DEFAULT_PORT_POST,
+    EXTRACTION_BACKEND, GLX_CACHE_DIR, GLX_CACHE_KEEP,
 )
 
 from toolbox import excel_cache
@@ -33,6 +34,14 @@ from write_results.Pipeline.Results_Creation.write_pipe_table import (
 from write_results.Pipeline.Results_Extraction.glx_sensor_timeseries_extractor import extract_sensor_timeseries
 from write_results.Pipeline.Results_Creation.sensor_timeseries_csv_writer import write_sensor_timeseries_csvs
 from write_results.Pipeline.Population.sensor_populator import sensor_prefix, SENSOR_RESULTS
+# The database backend (WP-9) is pure stdlib: nothing here imports GT-SUITE.
+from write_results.Pipeline.Results_Extraction.glx_sqlite import open_glx
+from write_results.Pipeline.Results_Extraction.sensor_topology import build_sensor_map, dat_for_glx
+from write_results.Pipeline.Results_Extraction.sensor_values import sensor_blocks, sensor_timeseries
+from write_results.Pipeline.Results_Extraction.sqlite_pipe_extractor import extract_pipe_results_sqlite
+from write_results.Pipeline.Results_Extraction.sqlite_res_extractor import (
+    run_extraction_sqlite, _valve_type as _component_type,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +83,190 @@ def _detect_sensors(components):
     return sensor_list
 
 
+BACKENDS = ("sqlite", "gtpost")
+
+# Sensor types whose values come from the traced connection in the sqlite backend: P, T,
+# H, G go to the sensor populator, F to the generic one. L, S and B get no data today and
+# keep that behaviour.
+SENSOR_VALUE_TYPES = ("P", "T", "H", "G", "F")
+
+# Sensor-report kinds that mean data was lost or withheld: they make the run partial.
+# Sensor-report kinds that mean the sensor itself is missing (reported by name; the
+# warning, the summary list and the final report). `not_supported_type` is not missing.
+MISSING_SENSOR_KINDS = ("not_in_model", "ambiguous_match", "no_source")
+
+WITHHELD_KINDS = (
+    "not_in_model", "ambiguous_match", "no_source", "no_value", "species_unavailable",
+    "secondary_unavailable", "source_conflict", "unit_mismatch_passthrough",
+    "part_not_in_results", "time_axis_mismatch", "unit_unexpected",
+)
+
+
+def _resolve_backend(backend):
+    value = str(backend or EXTRACTION_BACKEND or "sqlite").strip().lower()
+    if value not in BACKENDS:
+        raise ValueError(f"Unknown extraction backend {value!r}; use one of {', '.join(BACKENDS)}.")
+    return value
+
+
+class _SqliteRun:
+    """The state of a run on the GLX database: the open databases (closed by the run on
+    every path), the sensor maps, and what the extraction reported."""
+
+    def __init__(self):
+        self.dbs = []
+        self.db_bol = self.db_eol = None
+        self.map_bol = self.map_eol = None
+        self.dat_bol = self.dat_eol = None
+        self.sensor_trace = []        # {"file", "phase", "sensor", "kind", "detail"}
+        self.valve_not_found = []     # {"file", "valve", "reason"}
+        self.map_problems = []        # {"file", "sensor", "kind", "detail"}
+        self.pipe_notes = []
+        self.res_problems = []        # {"file", "part", "reason", "candidates"}
+        self._warned_missing = set()
+
+    def open(self, glx_bol, glx_eol):
+        for which, path in (("BoL", glx_bol), ("EoL", glx_eol)):
+            if not path:
+                continue
+            dat = dat_for_glx(path)        # a missing .dat is a fatal, clearly worded error
+            logger.info("Opening GLX %s database: %s", which, path)
+            db = open_glx(path, GLX_CACHE_DIR, GLX_CACHE_KEEP)
+            self.dbs.append(db)
+            smap = build_sensor_map(dat)
+            self.map_problems += [{"file": which, "sensor": p.sensor, "kind": p.kind,
+                                   "detail": p.detail} for p in smap.problems]
+            setattr(self, f"db_{which.lower()}", db)
+            setattr(self, f"map_{which.lower()}", smap)
+            setattr(self, f"dat_{which.lower()}", dat)
+
+    def close(self):
+        for db in reversed(self.dbs):
+            try:
+                db.close()
+            except Exception:
+                logger.warning("Could not close a GLX database.")
+        self.dbs = []
+
+    def missing_sensors(self):
+        """`[{"file","sensor","reason","detail"}]`, one per file+sensor over the component
+        and time-series phases (first report wins)."""
+        out = {}
+        for e in self.sensor_trace:
+            if e.get("kind") in MISSING_SENSOR_KINDS:
+                out.setdefault((e.get("file", ""), e.get("sensor", "")), {
+                    "file": e.get("file", ""), "sensor": e.get("sensor", ""),
+                    "reason": e["kind"], "detail": e.get("detail", "")})
+        return list(out.values())
+
+    def warn_missing_sensors(self):
+        """One warning per missing sensor and file, however often it was reported."""
+        for m in self.missing_sensors():
+            key = (m["file"], m["sensor"])
+            if key not in self._warned_missing:
+                self._warned_missing.add(key)
+                logger.warning("Sensor %s not found in model (%s): %s",
+                               m["sensor"], m["file"], m["detail"])
+
+    def summary_extras(self):
+        return {"backend": "sqlite", "sensor_trace": list(self.sensor_trace),
+                "valve_not_found": list(self.valve_not_found),
+                "missing_sensors": self.missing_sensors(),
+                "res_problems": list(self.res_problems),
+                "sensor_map_problems": list(self.map_problems),
+                "pipe_notes": list(self.pipe_notes)}
+
+
+def _sqlite_sensor_names(components):
+    """Long names of the sensor components whose values the database backend reads (all
+    of P, T, H, G and F: the GT path skipped F because SENSOR_RESULTS has no F)."""
+    return [c.name.strip() for c in components
+            if (c.name or "").strip() and _component_type(c) in SENSOR_VALUE_TYPES]
+
+
+def _extract_sqlite(sq, which, components, source_file):
+    """The block dict for one file: every `Res-` block as today, then every sensor
+    component's block REPLACED by the one traced from the model (no `Res-` fallback)."""
+    db, dat, smap = getattr(sq, f"db_{which.lower()}"), getattr(sq, f"dat_{which.lower()}"), \
+        getattr(sq, f"map_{which.lower()}")
+    not_found = []
+    res_problems = []
+    data = run_extraction_sqlite(db, components, source_file=source_file, dat_path=dat,
+                                 valve_not_found=not_found, res_problems=res_problems)
+    sq.valve_not_found += [{"file": which, **e} for e in not_found]
+
+    sensor_keys = set()
+    for c in components:
+        short = (c.extra.get("name_short") or c.extra.get("pid") or "").strip()
+        if short and _component_type(c) in SENSOR_VALUE_TYPES:
+            sensor_keys.add(f"Res-{short}")
+    # A sensor never takes a `Res-` block, so an ambiguous one is not a problem.
+    sq.res_problems += [{"file": which, **e} for e in res_problems
+                        if e["part"] not in sensor_keys]
+    for key in sensor_keys:
+        data.pop(key, None)
+    blocks, report = sensor_blocks(db, smap, components, source_file=source_file)
+    for key, block in blocks.items():
+        if key in sensor_keys:
+            data[key] = block
+    sq.sensor_trace += [{"file": which, "phase": "components", **e} for e in report]
+    return data
+
+
+def _sensor_reasons(sq, components):
+    """Component long name -> why it has no sensor block, from the sensor report."""
+    reasons = {}
+    for c in components:
+        name = (c.name or "").strip()
+        if not name or _component_type(c) not in SENSOR_VALUE_TYPES:
+            continue
+        found = [f"{e['kind']}: {e['detail']}" for e in sq.sensor_trace
+                 if e.get("phase") == "components" and e.get("sensor") == name]
+        reasons[name] = "; ".join(dict.fromkeys(found)) or \
+            "no sensor block (not found in the model's sensor map)"
+    return reasons
+
+
+def _names(items, n=3):
+    items = sorted(set(items))
+    return ", ".join(items[:n]) + (", ..." if len(items) > n else "")
+
+
+def _sqlite_errors(sq):
+    """What the database extraction withheld or could not resolve, as run errors."""
+    messages = []
+    sq.warn_missing_sensors()
+    missing = sq.missing_sensors()
+    if missing:
+        messages.append(f"missing sensors: {len(missing)}: " + ", ".join(
+            f"{m['sensor']} ({m['file']}, {m['reason']})" for m in missing))
+    if sq.res_problems:
+        by_part = {e["part"]: e["reason"] for e in sq.res_problems}
+        messages.append(f"Res block withheld for {len(by_part)} component(s): " + "; ".join(
+            f"{p} ({by_part[p]})" for p in sorted(by_part)))
+    if sq.valve_not_found:
+        valves = {e["valve"]: e["reason"] for e in sq.valve_not_found}
+        shown = [f"{v} ({valves[v]})" for v in sorted(valves)[:3]]
+        messages.append(f"valve geometry not found for {len(valves)} valve(s): "
+                        f"{', '.join(shown)}{', ...' if len(valves) > 3 else ''}")
+    by_kind = {}
+    for e in sq.sensor_trace:
+        if e.get("kind") in WITHHELD_KINDS:
+            by_kind.setdefault(e["kind"], set()).add(e.get("sensor", ""))
+    for kind in WITHHELD_KINDS:
+        if kind in by_kind:
+            messages.append(f"sensor values withheld ({kind}): {len(by_kind[kind])} sensor(s): "
+                            f"{_names(by_kind[kind])}")
+    problems = {}
+    for e in sq.map_problems:
+        problems.setdefault(e["kind"], set()).add(e["sensor"])
+    for kind in sorted(problems):
+        messages.append(f"sensor map problem ({kind}): {len(problems[kind])} sensor(s): "
+                        f"{_names(problems[kind])}")
+    messages += [f"pipe table: {m}" for m in sq.pipe_notes]
+    return _summarise(messages, 10)
+
+
 def _close_gt_post_session(post_app) -> None:
     """
     Close every open document and terminate the GT POST session.
@@ -112,7 +305,7 @@ def _close_gt_post_session(post_app) -> None:
 def _run_component_phase(
     doc_bol, doc_eol, glx_eol, components,
     project, pid_revision, pid_number,
-    summary, prog_step, counts=None, glx_bol=None, errors=None,
+    summary, prog_step, counts=None, glx_bol=None, errors=None, sqlite=None,
 ):
     """Extract GLX results for every component and write populated templates.
 
@@ -131,20 +324,37 @@ def _run_component_phase(
     def sync_failed():
         counts.failed = len(summary.failed_rows) - failed_before
 
-    prog_step("GLX extraction (BoL)")
-    logger.info("Running GLX extraction (BoL)...")
-    glx_bol_data = run_extraction(doc=doc_bol, components=components, source_file=glx_bol)
-    logger.info("GLX BoL extraction done — %d blocks.", len(glx_bol_data))
+    sensor_reasons = None
+    if sqlite is None:
+        prog_step("GLX extraction (BoL)")
+        logger.info("Running GLX extraction (BoL)...")
+        glx_bol_data = run_extraction(doc=doc_bol, components=components, source_file=glx_bol)
+        logger.info("GLX BoL extraction done — %d blocks.", len(glx_bol_data))
 
-    prog_step("GLX extraction (EoL)")
-    if glx_eol and doc_eol is not None:
-        logger.info("Running GLX extraction (EoL)...")
-        glx_eol_data = run_extraction(doc=doc_eol, components=components, source_file=glx_eol)
-        logger.info("GLX EoL extraction done — %d blocks.", len(glx_eol_data))
+        prog_step("GLX extraction (EoL)")
+        if glx_eol and doc_eol is not None:
+            logger.info("Running GLX extraction (EoL)...")
+            glx_eol_data = run_extraction(doc=doc_eol, components=components, source_file=glx_eol)
+            logger.info("GLX EoL extraction done — %d blocks.", len(glx_eol_data))
+        else:
+            glx_eol_data = {}
+
+        two_files = bool(glx_eol and doc_eol is not None)
     else:
-        glx_eol_data = {}
+        prog_step("GLX extraction (BoL)")
+        logger.info("Running database extraction (BoL)...")
+        glx_bol_data = _extract_sqlite(sqlite, "BoL", components, glx_bol)
+        logger.info("Database BoL extraction done — %d blocks.", len(glx_bol_data))
 
-    two_files = bool(glx_eol and doc_eol is not None)
+        prog_step("GLX extraction (EoL)")
+        two_files = bool(glx_eol and sqlite.db_eol is not None)
+        if two_files:
+            logger.info("Running database extraction (EoL)...")
+            glx_eol_data = _extract_sqlite(sqlite, "EoL", components, glx_eol)
+            logger.info("Database EoL extraction done — %d blocks.", len(glx_eol_data))
+        else:
+            glx_eol_data = {}
+        sensor_reasons = _sensor_reasons(sqlite, components)
     merged_glx, lifecycle = merge_lifecycles(
         glx_bol_data, glx_eol_data, two_files=two_files, bol_file=glx_bol, eol_file=glx_eol)
     logger.info("Merged GLX blocks: %d (%s)", len(merged_glx),
@@ -197,7 +407,9 @@ def _run_component_phase(
                 comp_name_short=short,
                 pid=c.extra.get("pid", ""),
                 reason="no_glx_data",
-                details=f"No GLX entry {comp_key}",
+                details=(f"No GLX entry {comp_key}; {sensor_reasons[long_name]}"
+                         if sensor_reasons and long_name in sensor_reasons
+                         else f"No GLX entry {comp_key}"),
             )
             continue
 
@@ -323,7 +535,7 @@ def _summarise(messages, limit=5):
     return shown
 
 
-def _run_pipe_phase(doc_bol, prog_step, counts=None):
+def _run_pipe_phase(doc_bol, prog_step, counts=None, sqlite=None):
     """Extract pipe results and write the pipe table.
 
     Returns (pipes, pipes_extracted, written_pipes, pipe_table_path), where
@@ -342,7 +554,12 @@ def _run_pipe_phase(doc_bol, prog_step, counts=None):
         counts.requested = len(pipes)
 
     pipes_extracted = {}
-    if GLX_FILE_BoL:
+    if sqlite is not None:
+        pipe_result = extract_pipe_results_sqlite(
+            db=sqlite.db_bol, pipes=list(pipes.keys()), notes=sqlite.pipe_notes)
+        pipes_extracted = pipe_result.get("pipes", {})
+        logger.info("Extracted pipe results (database): %d", len(pipes_extracted))
+    elif GLX_FILE_BoL:
         # Imported here: needs GTIHOME at import time (see glx_runner).
         from write_results.Pipeline.Results_Extraction.glx_res_pipe_extractor import extract_pipe_results
         pipe_result = extract_pipe_results(doc=doc_bol, pipes=list(pipes.keys()))
@@ -365,7 +582,7 @@ def _run_pipe_phase(doc_bol, prog_step, counts=None):
     return pipes, pipes_extracted, written_pipes, pipe_table_path
 
 
-def _run_timeseries_phase(doc_bol, components, ts_case_mode):
+def _run_timeseries_phase(doc_bol, components, ts_case_mode, sqlite=None):
     """Extract and write sensor time series.
 
     Returns (counts, errors). The unit is the CSV file: `requested` is every
@@ -380,7 +597,7 @@ def _run_timeseries_phase(doc_bol, components, ts_case_mode):
     logger.info("Sensor time series extraction enabled.")
     sensor_list = []
     try:
-        sensor_list = _detect_sensors(components)
+        sensor_list = _detect_sensors(components) if sqlite is None else _sqlite_sensor_names(components)
         logger.info("Sensors detected: %d", len(sensor_list))
         for s in sensor_list[:20]:
             logger.debug("  Sensor: %s", s)
@@ -388,11 +605,17 @@ def _run_timeseries_phase(doc_bol, components, ts_case_mode):
         if not sensor_list:
             logger.warning("No sensors found — skipping time series extraction.")
         else:
-            ts_data = extract_sensor_timeseries(
-                doc=doc_bol,
-                sensor_names=sensor_list,
-                case_mode=ts_case_mode,
-            )
+            if sqlite is None:
+                ts_data = extract_sensor_timeseries(
+                    doc=doc_bol,
+                    sensor_names=sensor_list,
+                    case_mode=ts_case_mode,
+                )
+            else:
+                ts_data, ts_report = sensor_timeseries(
+                    sqlite.db_bol, sqlite.map_bol, components, case_mode=ts_case_mode)
+                sqlite.sensor_trace += [{"file": "BoL", "phase": "time_series", **e}
+                                        for e in ts_report]
             OUTPUT_TIME_SERIES.mkdir(parents=True, exist_ok=True)
             outcome = write_sensor_timeseries_csvs(ts_data, base_dir=OUTPUT_TIME_SERIES)
             logger.info("Sensor time series export finished.")
@@ -403,7 +626,7 @@ def _run_timeseries_phase(doc_bol, components, ts_case_mode):
                             skipped=skipped, failed=len(file_failures))
             errors = [f"time series file not written: {m}" for m in _summarise(file_failures)]
             missing = sorted(set(sensor_list) - _sensors_with_data(ts_data))
-            errors += [f"no time series data for sensor {name}" for name in _summarise(missing)]
+            errors += _summarise([f"no time series data for sensor {name}" for name in missing])
             return counts, errors
 
     except OperationCancelled:
@@ -432,6 +655,7 @@ def run_pipeline(
     ts_case_mode="all",
     progress_callback=None,
     port_post=None,
+    backend=None,
 ):
     components = []
     pipes = {}
@@ -448,6 +672,7 @@ def run_pipeline(
     fatal = None
     raised = None
     post_app = None
+    sq = None
     final_status = FAILED
     final_errors = []
     produced = {}
@@ -469,26 +694,30 @@ def run_pipeline(
     # start) is a failed run too and has to reach the summary, and the summary
     # and the GT cleanup must run on every path, success, error and cancel.
     try:
-        # ------------------------------------------------------------------
-        # GT POST session
-        # ------------------------------------------------------------------
-        port_post = port_post or DEFAULT_PORT_POST
-        logger.info("Initializing GT POST session on port %s...", port_post)
-        # The extractor modules used to put gtsuite.jar on sys.path as an import
-        # side effect; they are imported lazily now, so do it before the first
-        # vendor import.
-        gtihome = os.environ.get("GTIHOME")
-        if not gtihome:
-            raise EnvironmentError("GTIHOME must be set for GT-POST API access.")
-        jar_path = os.path.join(gtihome, "v2026", "GTsuite", "ext", "gtsuite.jar")
-        if jar_path not in sys.path:
-            sys.path.append(jar_path)
-        from gtisoft.core.application import Application
-        post_app = Application.get_instance(application_type="gtpost", port=port_post)
-        try:
-            post_app.set_visible(False)
-        except Exception:
-            pass
+        backend = _resolve_backend(backend)
+        logger.info("Extraction backend: %s", backend)
+
+        if backend == "gtpost":
+            # --------------------------------------------------------------
+            # GT POST session
+            # --------------------------------------------------------------
+            port_post = port_post or DEFAULT_PORT_POST
+            logger.info("Initializing GT POST session on port %s...", port_post)
+            # The extractor modules used to put gtsuite.jar on sys.path as an import
+            # side effect; they are imported lazily now, so do it before the first
+            # vendor import.
+            gtihome = os.environ.get("GTIHOME")
+            if not gtihome:
+                raise EnvironmentError("GTIHOME must be set for GT-POST API access.")
+            jar_path = os.path.join(gtihome, "v2026", "GTsuite", "ext", "gtsuite.jar")
+            if jar_path not in sys.path:
+                sys.path.append(jar_path)
+            from gtisoft.core.application import Application
+            post_app = Application.get_instance(application_type="gtpost", port=port_post)
+            try:
+                post_app.set_visible(False)
+            except Exception:
+                pass
 
         # --------------------------------------------------------------
         # Config resolution
@@ -500,18 +729,26 @@ def run_pipeline(
         if not glx_bol:
             raise RuntimeError("GLX BoL path is required but was not provided.")
 
-        logger.info("Opening GLX BoL: %s", glx_bol)
-        logger.debug("GLX BoL exists: %s", Path(glx_bol).exists())
-        doc_bol = post_app.documents.open_document(str(glx_bol))
-        logger.info("GLX BoL opened.")
+        if backend == "gtpost":
+            logger.info("Opening GLX BoL: %s", glx_bol)
+            logger.debug("GLX BoL exists: %s", Path(glx_bol).exists())
+            doc_bol = post_app.documents.open_document(str(glx_bol))
+            logger.info("GLX BoL opened.")
 
-        if glx_eol:
-            logger.info("Opening GLX EoL: %s", glx_eol)
-            doc_eol = post_app.documents.open_document(str(glx_eol))
-            logger.info("GLX EoL opened.")
+            if glx_eol:
+                logger.info("Opening GLX EoL: %s", glx_eol)
+                doc_eol = post_app.documents.open_document(str(glx_eol))
+                logger.info("GLX EoL opened.")
+            else:
+                doc_eol = None
+                logger.debug("No EoL GLX file provided — EoL extraction skipped.")
         else:
-            doc_eol = None
-            logger.debug("No EoL GLX file provided — EoL extraction skipped.")
+            # No GT session, no licence: the GLX databases and the .dat files only.
+            sq = _SqliteRun()
+            doc_bol = doc_eol = None
+            sq.open(glx_bol, glx_eol)
+            if not glx_eol:
+                logger.debug("No EoL GLX file provided — EoL extraction skipped.")
 
         logger.debug("CONFIG: PID_EXCEL=%s", PID_EXCEL)
         logger.debug("CONFIG: TEMPLATE_DIR=%s", TEMPLATE_DIR)
@@ -563,6 +800,7 @@ def run_pipeline(
                 pid_number=pid_number,
                 summary=summary,
                 prog_step=prog_step,
+                sqlite=sq,
             )
 
         # --------------------------------------------------------------
@@ -573,6 +811,7 @@ def run_pipeline(
                 doc_bol=doc_bol,
                 prog_step=prog_step,
                 counts=counts["pipes"],
+                sqlite=sq,
             )
             counts["pipes"] = _pipe_counts(pipes, written_pipes)
 
@@ -584,11 +823,14 @@ def run_pipeline(
                 doc_bol=doc_bol,
                 components=components,
                 ts_case_mode=ts_case_mode,
+                sqlite=sq,
             )
             errors.extend(ts_errors)
         else:
             logger.debug("Sensor time series extraction skipped (disabled).")
 
+        if sq is not None:
+            errors.extend(_sqlite_errors(sq))
         errors.extend(reconciliation_errors(counts))
         outcome = classify(counts, errors)
 
@@ -617,7 +859,8 @@ def run_pipeline(
         final_status, final_errors, produced = _finalize_summary(
             summary, outcome=outcome, fatal=fatal, counts=counts, errors=errors,
             elapsed=time() - t0, components=components, pipes=pipes,
-            written_pipes=written_pipes, pipe_table_path=pipe_table_path)
+            written_pipes=written_pipes, pipe_table_path=pipe_table_path,
+            extras=sq.summary_extras() if sq is not None else None)
 
         if raised is not None:
             # The original exception stays as it is; the full result rides along
@@ -626,6 +869,9 @@ def run_pipeline(
                 raised.run_result = _build_result(final_status, counts, final_errors, produced)
             except Exception:
                 logger.warning("Could not attach the run result to the exception.")
+
+        if sq is not None:
+            sq.close()                  # every database, on every path
 
         if post_app is not None:
             _close_gt_post_session(post_app)
@@ -657,7 +903,7 @@ def _build_result(status, counts, errors, produced):
 
 
 def _finalize_summary(summary, *, outcome, fatal, counts, errors, elapsed,
-                      components, pipes, written_pipes, pipe_table_path):
+                      components, pipes, written_pipes, pipe_table_path, extras=None):
     """Write the summary files with the run's result. Never raises.
 
     Returns (status, errors, produced), `produced` being the files this run wrote
@@ -669,6 +915,7 @@ def _finalize_summary(summary, *, outcome, fatal, counts, errors, elapsed,
     """
     all_errors = list(errors)
     try:
+        summary.missing_sensors = list((extras or {}).get("missing_sensors") or [])
         report_errors = summary.write_reports()
         all_errors += report_errors
         if fatal:
@@ -684,6 +931,8 @@ def _finalize_summary(summary, *, outcome, fatal, counts, errors, elapsed,
         summary.add_summary_field("status", status)
         summary.add_summary_field("counts", {n: c.as_dict() for n, c in counts.items()})
         summary.add_summary_field("errors", list(all_errors))
+        for key, value in (extras or {}).items():
+            summary.add_summary_field(key, value)
         if report_errors:
             summary.add_summary_field("write_errors", list(report_errors))
 

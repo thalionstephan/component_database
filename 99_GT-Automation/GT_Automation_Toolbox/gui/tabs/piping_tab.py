@@ -17,6 +17,8 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
+from gui import style
+
 logger = logging.getLogger(__name__)
 
 _FLUID_STATES = [
@@ -49,175 +51,130 @@ class PipingTab(ttk.Frame):
 
     def _build_ui(self) -> None:
         s = self._app._settings  # pre-fill from settings.toml
+        self.columnconfigure(0, weight=1)
 
         # ---- Workflow selection ----------------------------------------
-        wf = tk.LabelFrame(self, text=" Workflow ", padx=8, pady=6)
-        wf.grid(row=0, column=0, columnspan=3, sticky="ew", padx=10, pady=8)
+        wf = style.section(self, " Workflow ")
+        wf.grid(row=0, column=0, sticky="ew", padx=10, pady=8)
 
         self._do_build = tk.BooleanVar(value=True)
         self._do_auto  = tk.BooleanVar(value=False)
 
-        tk.Checkbutton(
+        ttk.Checkbutton(
             wf, text="Create pipe blueprint  (SolidWorks → YAML)",
             variable=self._do_build, command=self._update_state,
-        ).grid(row=0, column=0, sticky="w")
-        tk.Checkbutton(
+        ).grid(row=0, column=0, columnspan=3, sticky="w")
+        ttk.Checkbutton(
             wf, text="Create GT model from blueprint  (YAML → GTSUB)",
             variable=self._do_auto, command=self._update_state,
-        ).grid(row=1, column=0, sticky="w")
-        tk.Label(
-            wf,
-            text="Both checked → combined workflow: Build then Automation",
-            fg="#888888",
-        ).grid(row=2, column=0, sticky="w", pady=(2, 0))
+        ).grid(row=1, column=0, columnspan=3, sticky="w")
+        style.hint_label(
+            wf, "Both checked → combined workflow: Build then Automation",
+        ).grid(row=2, column=0, columnspan=3, sticky="w", pady=(2, 0))
 
         # ---- Build section --------------------------------------------
-        bf = tk.LabelFrame(self, text=" Build: SolidWorks → YAML ", padx=8, pady=6)
-        bf.grid(row=1, column=0, columnspan=3, sticky="ew", padx=10, pady=4)
-        self._build_widgets: list = []
+        bf = style.section(self, " Build: SolidWorks → YAML ")
+        bf.grid(row=1, column=0, sticky="ew", padx=10, pady=4)
 
-        tk.Label(bf, text="SolidWorks EXE", width=18, anchor="w").grid(
-            row=0, column=0, sticky="w"
-        )
-        self._sw_exe = tk.Entry(bf, width=68)
+        self._sw_exe = ttk.Entry(bf)
         self._sw_exe.insert(0, s.piping_sw_exe)
-        self._sw_exe.grid(row=0, column=1, padx=4, pady=2)
-        b_sw = tk.Button(
-            bf, text="Browse",
-            command=lambda: self._browse_file(
+        style.form_row(
+            bf, 0, "SolidWorks executable", self._sw_exe,
+            browse=lambda: self._browse_file(
                 self._sw_exe, [("Executable", "*.exe"), ("All", "*.*")]
             ),
         )
-        b_sw.grid(row=0, column=2, padx=4)
-        self._build_widgets.extend([self._sw_exe, b_sw])
 
-        tk.Label(bf, text="YAML output dir", width=18, anchor="w").grid(
-            row=1, column=0, sticky="w"
-        )
-        self._yaml_out_dir = tk.Entry(bf, width=68)
+        self._yaml_out_dir = ttk.Entry(bf)
         self._yaml_out_dir.insert(0, s.piping_output_dir)
-        self._yaml_out_dir.grid(row=1, column=1, padx=4, pady=2)
-        b_od = tk.Button(
-            bf, text="Browse",
-            command=lambda: self._browse_folder(self._yaml_out_dir),
+        style.form_row(
+            bf, 1, "YAML output dir", self._yaml_out_dir,
+            browse=lambda: self._browse_folder(self._yaml_out_dir),
         )
-        b_od.grid(row=1, column=2, padx=4)
-        self._build_widgets.extend([self._yaml_out_dir, b_od])
+        # Entries and Browse buttons that grey out with the section.
+        self._build_widgets: list = self._switchable(bf)
 
         # ---- Automation section ---------------------------------------
-        af = tk.LabelFrame(
-            self, text=" Automation: YAML → GT-SUITE GTSUB ", padx=8, pady=6
-        )
-        af.grid(row=2, column=0, columnspan=3, sticky="ew", padx=10, pady=4)
-        self._auto_widgets: list = []
+        af = style.section(self, " Automation: YAML → GT-SUITE GTSUB ")
+        af.grid(row=2, column=0, sticky="ew", padx=10, pady=4)
 
-        def _auto_row(row, label, widget, btn=None):
-            tk.Label(af, text=label, width=18, anchor="w").grid(
-                row=row, column=0, sticky="w"
+        def _entry(value=""):
+            e = ttk.Entry(af)
+            if value:
+                e.insert(0, value)
+            return e
+
+        def _file_row(row, label, entry, filetypes):
+            style.form_row(
+                af, row, label, entry,
+                browse=lambda: self._browse_file(entry, filetypes),
             )
-            widget.grid(row=row, column=1, padx=4, pady=2, sticky="w")
-            if btn:
-                btn.grid(row=row, column=2, padx=4)
-                self._auto_widgets.append(btn)
-            self._auto_widgets.append(widget)
 
-        # GT port
-        self._port = tk.Entry(af, width=10)
-        self._port.insert(0, str(s.piping_port))
-        _auto_row(0, "GT port", self._port)
+        # GT port (short field, does not stretch)
+        self._port = _entry(str(s.piping_port))
+        self._port.config(width=10)
+        style.form_row(af, 0, "GT port", self._port)
+        self._port.grid_configure(sticky="w")
 
-        # YAML file
-        self._yaml_file = tk.Entry(af, width=68)
-        self._yaml_file.insert(0, "")
-        b_yf = tk.Button(
-            af, text="Browse",
-            command=lambda: self._browse_file(
-                self._yaml_file, [("YAML", "*.yaml *.yml"), ("All", "*.*")]
-            ),
-        )
-        _auto_row(1, "YAML file", self._yaml_file, b_yf)
+        self._yaml_file = _entry()
+        _file_row(1, "YAML file", self._yaml_file,
+                  [("YAML", "*.yaml *.yml"), ("All", "*.*")])
 
-        # System prefix
-        self._prefix = tk.Entry(af, width=20)
-        _auto_row(2, "System prefix", self._prefix)
+        # System prefix (short field)
+        self._prefix = _entry()
+        self._prefix.config(width=20)
+        style.form_row(af, 2, "System prefix", self._prefix)
+        self._prefix.grid_configure(sticky="w")
 
-        # Fluid state (Combobox — excluded from _auto_widgets, managed separately)
-        tk.Label(af, text="Fluid state", width=18, anchor="w").grid(
-            row=3, column=0, sticky="w"
-        )
+        # Fluid state (Combobox: state managed separately in _update_state)
         self._fluid = ttk.Combobox(
             af, values=_FLUID_STATES, state="readonly", width=27
         )
         self._fluid.set(_FLUID_STATES[0])
-        self._fluid.grid(row=3, column=1, padx=4, pady=2, sticky="w")
+        style.form_row(af, 3, "Fluid state", self._fluid)
+        self._fluid.grid_configure(sticky="w")
 
-        # Template GTSUB
-        self._template_gtsub = tk.Entry(af, width=68)
-        self._template_gtsub.insert(0, s.piping_template_gtsub)
-        b_tg = tk.Button(
-            af, text="Browse",
-            command=lambda: self._browse_file(
-                self._template_gtsub, [("GTSUB", "*.gtsub"), ("All", "*.*")]
-            ),
-        )
-        _auto_row(4, "Template GTSUB", self._template_gtsub, b_tg)
+        self._template_gtsub = _entry(s.piping_template_gtsub)
+        _file_row(4, "Template GTSUB", self._template_gtsub,
+                  [("GTSUB", "*.gtsub"), ("All", "*.*")])
 
-        # Component library
-        self._component_lib = tk.Entry(af, width=68)
-        self._component_lib.insert(0, s.piping_component_lib)
-        b_cl = tk.Button(
-            af, text="Browse",
-            command=lambda: self._browse_file(
-                self._component_lib, [("GT Object", "*.gto"), ("All", "*.*")]
-            ),
-        )
-        _auto_row(5, "Component lib", self._component_lib, b_cl)
+        self._component_lib = _entry(s.piping_component_lib)
+        _file_row(5, "Component library", self._component_lib,
+                  [("GT Object", "*.gto"), ("All", "*.*")])
 
-        # Fluid library
-        self._fluid_lib = tk.Entry(af, width=68)
-        self._fluid_lib.insert(0, s.piping_fluid_lib)
-        b_fl = tk.Button(
-            af, text="Browse",
-            command=lambda: self._browse_file(
-                self._fluid_lib, [("GT Object", "*.gto"), ("All", "*.*")]
-            ),
-        )
-        _auto_row(6, "Fluid lib", self._fluid_lib, b_fl)
+        self._fluid_lib = _entry(s.piping_fluid_lib)
+        _file_row(6, "Fluid library", self._fluid_lib,
+                  [("GT Object", "*.gto"), ("All", "*.*")])
 
-        # Output GTSUB
-        self._output_gtsub = tk.Entry(af, width=68)
-        b_out = tk.Button(
-            af, text="Browse",
-            command=lambda: self._browse_save_file(
+        self._output_gtsub = _entry()
+        style.form_row(
+            af, 7, "Output GTSUB", self._output_gtsub,
+            browse=lambda: self._browse_save_file(
                 self._output_gtsub, [("GTSUB", "*.gtsub")]
             ),
         )
-        _auto_row(7, "Output GTSUB", self._output_gtsub, b_out)
+        self._auto_widgets: list = self._switchable(af)
 
         # ---- Progress + status ----------------------------------------
-        self._progress = ttk.Progressbar(self, length=720)
-        self._progress.grid(row=3, column=0, columnspan=3, pady=8, padx=10)
-
-        self._status = tk.Label(self, text="Idle")
-        self._status.grid(row=4, column=0, columnspan=3)
+        status_frame, self._progress, self._status = style.status_row(self)
+        status_frame.grid(row=3, column=0, sticky="ew", padx=10, pady=8)
 
         # ---- Buttons --------------------------------------------------
-        btn_frame = tk.Frame(self)
-        btn_frame.grid(row=5, column=0, columnspan=3, pady=8)
-
-        self._run_btn = tk.Button(
-            btn_frame, text="Run", width=12,
-            bg="#2E7D32", fg="white",
-            command=self._start,
-        )
-        self._run_btn.pack(side="left", padx=10)
-
-        tk.Button(
-            btn_frame, text="Cancel", width=10,
-            command=self._app.cancel,
-        ).pack(side="left", padx=10)
+        self._run_btn = style.primary_button(self, "Run", self._start)
+        cancel_btn = style.secondary_button(self, "Cancel", self._app.cancel)
+        bar = style.action_bar(self, self._run_btn, cancel_btn)
+        bar.grid(row=4, column=0, sticky="w", padx=10, pady=8)
 
         self._update_state()
+
+    @staticmethod
+    def _switchable(frame) -> list:
+        """Entries and buttons of a section (the combobox is handled apart)."""
+        return [
+            w for w in frame.winfo_children()
+            if isinstance(w, (ttk.Entry, ttk.Button))
+            and not isinstance(w, ttk.Combobox)
+        ]
 
     # ------------------------------------------------------------------
     # State management

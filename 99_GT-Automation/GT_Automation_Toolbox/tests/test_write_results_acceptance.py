@@ -71,8 +71,6 @@ def test_pressure_and_pressure_drop_are_both_kept(extractor):
 # WP-5: the pipe-list fill and pandas 3
 # ----------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, raises=TypeError,
-                   reason="WP-5: pandas 3 rejects text assigned into an all-empty column")
 def test_the_pipe_fill_handles_a_nominal_diameter_column_with_no_text_yet(tmp_path):
     """
     Focused reproducer. write_pipe_table() assigns the DN text into column 4 of the
