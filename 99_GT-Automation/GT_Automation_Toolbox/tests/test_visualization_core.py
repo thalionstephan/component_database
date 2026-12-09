@@ -72,6 +72,35 @@ class TestSignals:
         const = signals.moving_average(tr(np.arange(10.0), np.full(10, 5.0)), 4.0)
         assert const.values == pytest.approx(np.full(10, 5.0))   # no zero-padding sag at the ends
 
+    def test_moving_average_window_larger_than_trace(self):
+        t = tr([0, 1, 2], [1.0, 2.0, 6.0])
+        out = signals.moving_average(t, 10.0)      # kernel of 11 samples > 3
+        assert len(out) == 3
+        assert out.values == pytest.approx([3.0, 3.0, 3.0])
+        partial = signals.moving_average(tr(np.arange(5.0), [0, 1, 2, 3, 10]), 8.0)
+        assert len(partial) == 5 and partial.values == pytest.approx(np.full(5, 3.2))
+
+    def test_moving_average_window_equal_to_length(self):
+        t = tr(np.arange(5.0), [1, 2, 3, 4, 10])
+        out = signals.moving_average(t, 5.0)
+        assert len(out) == 5
+        assert out.values == pytest.approx([2.0, 2.5, 4.0, 4.75, 17 / 3])
+
+    def test_moving_average_matches_old_convolve_for_small_windows(self):
+        rng = np.random.default_rng(7)
+        for n, win in [(50, 3.0), (200, 9.0), (31, 15.0), (40, 4.0)]:
+            x = rng.normal(size=n)
+            t = tr(np.arange(n, dtype=float), x)
+            size = max(1, int(round(win)))
+            size += size % 2 == 0
+            k = np.ones(size)
+            old = np.convolve(x, k, mode="same") / np.convolve(np.ones(n), k, mode="same")
+            assert signals.moving_average(t, win).values == pytest.approx(old, abs=1e-12)
+
+    def test_moving_average_nan_spreads_over_its_window(self):
+        out = signals.moving_average(tr(np.arange(7.0), [1, 1, np.nan, 1, 1, 1, 1]), 3.0)
+        assert np.isnan(out.values).tolist() == [False, True, True, True, False, False, False]
+
     def test_pt1_step_response(self):
         t = tr(np.arange(6.0), [0, 1, 1, 1, 1, 1])
         out = signals.pt1(t, 1.0)                  # alpha = 0.5
@@ -282,6 +311,38 @@ class TestCompare:
         assert list(d.time) == [2, 3]                       # only where b exists
         assert d.values == pytest.approx([10 - 0.5, 10 - 1.5])
         assert d.source == "derived"
+
+    def test_difference_converts_kpa_to_bar_basis(self):
+        a = tr([0, 1], [100, 100], "m", unit="kPa")
+        b = tr([0, 1], [1, 1], "g", unit="bar", source="gt")
+        d = compare.difference(a, b)
+        assert d.values == pytest.approx([0, 0]) and d.unit == "kPa"
+
+    def test_difference_converts_mbar_and_degc_k(self):
+        d = compare.difference(tr([0], [2], unit="bar"), tr([0], [500], unit="mbar"))
+        assert d.values == pytest.approx([1.5])
+        d = compare.difference(tr([0], [20], unit="degC"), tr([0], [273.15], unit="K"))
+        assert d.values == pytest.approx([20.0])
+
+    def test_difference_same_canonical_spelling_is_plain(self):
+        d = compare.difference(tr([0], [5], unit="degC"), tr([0], [2], unit="°C"))
+        assert d.values == pytest.approx([3.0]) and d.unit == "degC"
+
+    def test_difference_incompatible_units_raise(self):
+        with pytest.raises(compare.UnitMismatch, match="kPa.*degC|degC.*kPa"):
+            compare.difference(tr([0], [1], "m", unit="kPa"), tr([0], [1], "g", unit="degC"))
+        assert issubclass(compare.UnitMismatch, ValueError)
+
+    def test_difference_gauge_vs_absolute_is_refused(self):
+        for ua, ub in (("barg", "bar"), ("bar", "bara"), ("barg", "bara")):
+            with pytest.raises(compare.UnitMismatch):
+                compare.difference(tr([0], [1], unit=ua), tr([0], [1], unit=ub))
+
+    def test_difference_unitless_side_unchanged(self):
+        d = compare.difference(tr([0], [5], unit="bar"), tr([0], [2]))
+        assert d.values == pytest.approx([3.0]) and d.unit == "bar"
+        d = compare.difference(tr([0], [5]), tr([0], [2], unit="kPa"))
+        assert d.values == pytest.approx([3.0])
 
     def test_difference_no_overlap(self):
         assert len(compare.difference(tr([0, 1], [1, 1]), tr([5, 6], [1, 1]))) == 0

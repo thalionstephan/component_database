@@ -34,6 +34,12 @@ def sanitize_filename(text: str) -> str:
     return text.strip()
 
 
+def header_label(name: str, unit: Any) -> str:
+    """`name [unit]`; the bare name when the unit is missing or empty."""
+    unit = "" if unit is None else str(unit).strip()
+    return f"{name} [{unit}]" if unit else name
+
+
 @dataclass
 class ExportOutcome:
     """What the export actually did, file by file.
@@ -61,7 +67,8 @@ def write_sensor_timeseries_csvs(
 
     CSV content:
 
-        time,value
+        time [<x_unit>],value [<y_unit>]
+        (a missing or empty unit leaves the bare `time` / `value`)
         ...
     """
 
@@ -146,7 +153,10 @@ def write_sensor_timeseries_csvs(
                         writer = csv.writer(f)
 
                         writer.writerow(
-                            ["time", "value"]
+                            [
+                                header_label("time", data.get("x_unit")),
+                                header_label("value", data.get("y_unit")),
+                            ]
                         )
 
                         for x, y in zip(

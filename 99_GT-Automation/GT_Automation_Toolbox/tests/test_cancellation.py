@@ -98,31 +98,32 @@ class TestExtractingDataPropagation:
     def prepared(self, ccc, glx_dir, tmp_path, monkeypatch):
         # simulation_result_excel is a bare relative filename.
         monkeypatch.chdir(tmp_path)
-        ccc.component_type_folder = "1_ProportionalValves"
-        ccc.supplier_name = "Buerkert"
-        return ccc, glx_dir
+        from component_creation.core.run_context import RunContext
+        run = RunContext(component_type_folder="1_ProportionalValves",
+                         supplier_name="Buerkert")
+        return ccc, glx_dir, run
 
     def test_cancellation_propagates(self, prepared):
-        ccc, glx_dir = prepared
+        ccc, glx_dir, run = prepared
 
         def cancel(current, total, message):
             raise OperationCancelled("User cancelled")
 
         with pytest.raises(OperationCancelled):
             ccc.extracting_data(
-                "007.001.0001", str(glx_dir), "irrelevant.xlsx", 25335, "PV",
+                run, "007.001.0001", str(glx_dir), "irrelevant.xlsx", 25335, "PV",
                 cancel, 1, 10,
             )
 
     def test_unrelated_error_is_still_swallowed(self, prepared):
         """Regression guard: per-component failures must stay non-fatal."""
-        ccc, glx_dir = prepared
+        ccc, glx_dir, run = prepared
 
         def boom(current, total, message):
             raise ValueError("unrelated extraction failure")
 
         ccc.extracting_data(
-            "007.001.0001", str(glx_dir), "irrelevant.xlsx", 25335, "PV",
+            run, "007.001.0001", str(glx_dir), "irrelevant.xlsx", 25335, "PV",
             boom, 1, 10,
         )   # must return normally
 

@@ -2,8 +2,6 @@
 Pipeline orchestrator — coordinates all Write Results steps.
 """
 import logging
-import os
-import sys
 from time import time
 from pathlib import Path
 import traceback
@@ -22,11 +20,13 @@ from toolbox.progress import OperationCancelled
 from write_results.Pipeline.run_result import (
     CANCELLED, FAILED, SUCCESSFUL, Counts, RunResult, classify, reconciliation_errors,
 )
-from write_results.Pipeline.lifecycle_merge import merge_glx_data, merge_lifecycles  # noqa: F401
+from write_results.Pipeline.lifecycle_merge import (  # noqa: F401
+    MergeReport, _only as _lifecycle_only, merge_glx_data, merge_lifecycles)
 from write_results.Pipeline.Results_Extraction.data_loader import load_components_and_templates
 from write_results.Pipeline.Results_Extraction.glx_runner import run_extraction
 from write_results.Pipeline.Results_Creation.summary_writer import SummaryWriter
 from write_results.Pipeline.Population.template_populator import populate_templates_from_memory
+from write_results.Pipeline.Results_Extraction.result_interpreter import fluid_info_for
 from write_results.Pipeline.Results_Extraction.excel_io import read_piping_from_excel
 from write_results.Pipeline.Results_Creation.write_pipe_table import (
     confirm_filled_rows, filled_path, write_pipe_table,
@@ -36,6 +36,7 @@ from write_results.Pipeline.Results_Creation.sensor_timeseries_csv_writer import
 from write_results.Pipeline.Population.sensor_populator import sensor_prefix, SENSOR_RESULTS
 # The database backend (WP-9) is pure stdlib: nothing here imports GT-SUITE.
 from write_results.Pipeline.Results_Extraction.glx_sqlite import open_glx
+from toolbox.gt_dat import DatModel
 from write_results.Pipeline.Results_Extraction.sensor_topology import build_sensor_map, dat_for_glx
 from write_results.Pipeline.Results_Extraction.sensor_values import sensor_blocks, sensor_timeseries
 from write_results.Pipeline.Results_Extraction.sqlite_pipe_extractor import extract_pipe_results_sqlite
@@ -117,7 +118,8 @@ class _SqliteRun:
         self.dbs = []
         self.db_bol = self.db_eol = None
         self.map_bol = self.map_eol = None
-        self.dat_bol = self.dat_eol = None
+        self.dat_bol = self.dat_eol = None        # the .dat paths
+        self.model_bol = self.model_eol = None    # the .dat parsed once (DatModel)
         self.sensor_trace = []        # {"file", "phase", "sensor", "kind", "detail"}
         self.valve_not_found = []     # {"file", "valve", "reason"}
         self.map_problems = []        # {"file", "sensor", "kind", "detail"}
@@ -133,12 +135,14 @@ class _SqliteRun:
             logger.info("Opening GLX %s database: %s", which, path)
             db = open_glx(path, GLX_CACHE_DIR, GLX_CACHE_KEEP)
             self.dbs.append(db)
-            smap = build_sensor_map(dat)
+            model = DatModel.load(dat)     # the one read of this .dat in the run
+            smap = build_sensor_map(model)
             self.map_problems += [{"file": which, "sensor": p.sensor, "kind": p.kind,
                                    "detail": p.detail} for p in smap.problems]
             setattr(self, f"db_{which.lower()}", db)
             setattr(self, f"map_{which.lower()}", smap)
             setattr(self, f"dat_{which.lower()}", dat)
+            setattr(self, f"model_{which.lower()}", model)
 
     def close(self):
         for db in reversed(self.dbs):
@@ -187,7 +191,7 @@ def _sqlite_sensor_names(components):
 def _extract_sqlite(sq, which, components, source_file):
     """The block dict for one file: every `Res-` block as today, then every sensor
     component's block REPLACED by the one traced from the model (no `Res-` fallback)."""
-    db, dat, smap = getattr(sq, f"db_{which.lower()}"), getattr(sq, f"dat_{which.lower()}"), \
+    db, dat, smap = getattr(sq, f"db_{which.lower()}"), getattr(sq, f"model_{which.lower()}"), \
         getattr(sq, f"map_{which.lower()}")
     not_found = []
     res_problems = []
@@ -444,7 +448,7 @@ def _run_component_phase(
                 fail_positions_map={},
                 fluid_name_map=fluid_name_map,
                 designation_map={},
-                fluid_info_by_component_and_case={},
+                fluid_info_by_component_and_case=fluid_info_for({comp_key: block}),
                 fluid_code_map_override=FLUID_CODE_MAP,
                 type_map_override=TYPE_MAP,
                 diag=True,
@@ -470,6 +474,7 @@ def _run_component_phase(
 
         counts.written += 1
 
+    summary.add_negative_pressure_drops(unit_issues)     # D-RF-3: listed, not an error
     if errors is not None:
         errors.extend(population_issue_messages(unit_issues))
     sync_failed()
@@ -486,9 +491,13 @@ ISSUE_KINDS = {
 
 def population_issue_messages(issues, limit=5):
     """One message per distinct reason, naming a few of the components it applies to. A reason
-    starts with its kind (`unit|`, `soc|`, `unresolved|`, `collision|`)."""
+    starts with its kind (`unit|`, `soc|`, `unresolved|`, `collision|`). A negative pressure
+    drop (`negdp|`) is not an error: it is written as it is and listed in the process summary
+    (D-RF-3), so it gives no message here and does not make the run partial."""
     by_reason = {}
     for component, reason in issues:
+        if str(reason).startswith("negdp|"):
+            continue
         by_reason.setdefault(reason, []).append(component)
     messages = []
     for reason, components in by_reason.items():
@@ -556,7 +565,8 @@ def _run_pipe_phase(doc_bol, prog_step, counts=None, sqlite=None):
     pipes_extracted = {}
     if sqlite is not None:
         pipe_result = extract_pipe_results_sqlite(
-            db=sqlite.db_bol, pipes=list(pipes.keys()), notes=sqlite.pipe_notes)
+            db=sqlite.db_bol, pipes=list(pipes.keys()), notes=sqlite.pipe_notes,
+            dat_path=sqlite.model_bol)        # S-5: the part types come from the model
         pipes_extracted = pipe_result.get("pipes", {})
         logger.info("Extracted pipe results (database): %d", len(pipes_extracted))
     elif GLX_FILE_BoL:
@@ -582,8 +592,42 @@ def _run_pipe_phase(doc_bol, prog_step, counts=None, sqlite=None):
     return pipes, pipes_extracted, written_pipes, pipe_table_path
 
 
-def _run_timeseries_phase(doc_bol, components, ts_case_mode, sqlite=None):
+def _timeseries_slots(ts_case_mode, two_files):
+    """Which lifecycle files an export mode reads: bol/bol100 the BoL one, eol/eol100
+    the EoL one, all both. With one file every mode reads that one (the BoL slot)."""
+    mode = str(ts_case_mode).lower()
+    if not two_files:
+        return ["BoL"]
+    if mode.startswith("eol"):
+        return ["EoL"]
+    if mode.startswith("bol"):
+        return ["BoL"]
+    return ["BoL", "EoL"]
+
+
+def _merge_timeseries(parts, glx_bol, glx_eol, errors):
+    """Combine the BoL and EoL series of mode `all` with the lifecycle convention of
+    the component phase (`lifecycle_merge`): each file keeps only the cases of its own
+    lifecycle, an unlabelled case takes its file's prefix, the excluded cases are
+    reported and no case name is overwritten. `parts` is {slot: {case: ...}}."""
+    report = MergeReport(two_files=True)
+    files = {"BoL": Path(str(glx_bol)).name if glx_bol else "",
+             "EoL": Path(str(glx_eol)).name if glx_eol else ""}
+    blocks = [_lifecycle_only({"time_series": {"cases": parts[slot]}}, slot, files[slot], report)
+              for slot in ("BoL", "EoL") if slot in parts]
+    merged = merge_glx_data(*blocks, report=report)
+    errors.extend(f"time series: {m}" for m in report.errors())
+    return (merged.get("time_series") or {}).get("cases", {})
+
+
+def _run_timeseries_phase(doc_bol, components, ts_case_mode, sqlite=None,
+                          doc_eol=None, glx_bol=None, glx_eol=None):
     """Extract and write sensor time series.
+
+    The export mode picks the file: bol/bol100 read the BoL result, eol/eol100 the
+    EoL result, all both (merged by the lifecycle rule). With no EoL file selected
+    every mode reads the one file. An EoL file that was selected but has no source
+    is an error, never a silent read of the BoL file.
 
     Returns (counts, errors). The unit is the CSV file: `requested` is every
     series the extraction returned, `written` the files that were fully written,
@@ -605,17 +649,36 @@ def _run_timeseries_phase(doc_bol, components, ts_case_mode, sqlite=None):
         if not sensor_list:
             logger.warning("No sensors found — skipping time series extraction.")
         else:
-            if sqlite is None:
-                ts_data = extract_sensor_timeseries(
-                    doc=doc_bol,
-                    sensor_names=sensor_list,
-                    case_mode=ts_case_mode,
-                )
+            two_files = bool(glx_eol)
+            slots = _timeseries_slots(ts_case_mode, two_files)
+            source_errors = []
+            parts = {}
+            for slot in slots:
+                if sqlite is None:
+                    doc = doc_bol if slot == "BoL" else doc_eol
+                    if doc is None:
+                        source_errors.append(f"time series ({slot}): no {slot} result file is open, "
+                                             f"nothing was read for mode {ts_case_mode}")
+                        continue
+                    parts[slot] = extract_sensor_timeseries(
+                        doc=doc, sensor_names=sensor_list, case_mode=ts_case_mode)
+                else:
+                    db = sqlite.db_bol if slot == "BoL" else sqlite.db_eol
+                    smap = sqlite.map_bol if slot == "BoL" else sqlite.map_eol
+                    if db is None:
+                        source_errors.append(f"time series ({slot}): no {slot} result database is open, "
+                                             f"nothing was read for mode {ts_case_mode}")
+                        continue
+                    parts[slot], ts_report = sensor_timeseries(
+                        db, smap, components, case_mode=ts_case_mode)
+                    sqlite.sensor_trace += [{"file": slot, "phase": "time_series", **e}
+                                            for e in ts_report]
+            if len(slots) == 2 and len(parts) == 2:
+                ts_data = _merge_timeseries(parts, glx_bol, glx_eol, source_errors)
             else:
-                ts_data, ts_report = sensor_timeseries(
-                    sqlite.db_bol, sqlite.map_bol, components, case_mode=ts_case_mode)
-                sqlite.sensor_trace += [{"file": "BoL", "phase": "time_series", **e}
-                                        for e in ts_report]
+                ts_data = next(iter(parts.values()), {})
+            if not parts:
+                return Counts(), source_errors
             OUTPUT_TIME_SERIES.mkdir(parents=True, exist_ok=True)
             outcome = write_sensor_timeseries_csvs(ts_data, base_dir=OUTPUT_TIME_SERIES)
             logger.info("Sensor time series export finished.")
@@ -624,7 +687,8 @@ def _run_timeseries_phase(doc_bol, components, ts_case_mode, sqlite=None):
             file_failures = list(getattr(outcome, "failed", []) or [])
             counts = Counts(requested=len(_series_in(ts_data)), written=written,
                             skipped=skipped, failed=len(file_failures))
-            errors = [f"time series file not written: {m}" for m in _summarise(file_failures)]
+            errors = source_errors + [f"time series file not written: {m}"
+                                      for m in _summarise(file_failures)]
             missing = sorted(set(sensor_list) - _sensors_with_data(ts_data))
             errors += _summarise([f"no time series data for sensor {name}" for name in missing])
             return counts, errors
@@ -703,16 +767,11 @@ def run_pipeline(
             # --------------------------------------------------------------
             port_post = port_post or DEFAULT_PORT_POST
             logger.info("Initializing GT POST session on port %s...", port_post)
-            # The extractor modules used to put gtsuite.jar on sys.path as an import
-            # side effect; they are imported lazily now, so do it before the first
-            # vendor import.
-            gtihome = os.environ.get("GTIHOME")
-            if not gtihome:
-                raise EnvironmentError("GTIHOME must be set for GT-POST API access.")
-            jar_path = os.path.join(gtihome, "v2026", "GTsuite", "ext", "gtsuite.jar")
-            if jar_path not in sys.path:
-                sys.path.append(jar_path)
-            from gtisoft.core.application import Application
+            # The extractor modules import gtisoft lazily, so the jar must be on sys.path
+            # before the first vendor import: the one loader, with the `gt_version`
+            # setting (no hardcoded version; EnvironmentError when GTIHOME is unset).
+            from toolbox.gt_session import load_gt_api
+            Application = load_gt_api()
             post_app = Application.get_instance(application_type="gtpost", port=port_post)
             try:
                 post_app.set_visible(False)
@@ -821,6 +880,9 @@ def run_pipeline(
         if extract_time_series:
             counts["time_series"], ts_errors = _run_timeseries_phase(
                 doc_bol=doc_bol,
+                doc_eol=doc_eol,
+                glx_bol=glx_bol,
+                glx_eol=glx_eol,
                 components=components,
                 ts_case_mode=ts_case_mode,
                 sqlite=sq,

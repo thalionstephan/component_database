@@ -104,6 +104,10 @@ FLUID_CODE_MAP = {
 WORST_CASE_TEMP_OFFSET = 30.0      # °C (added to max, subtracted from min)
 WORST_CASE_PRESSURE_OFFSET = 3.0   # bar (added to max, subtracted from min)
 
+# Sensor worst case (D-RF-4): the maximum temperature / gauge pressure plus these, the minimum as is.
+SENSOR_WORST_CASE_TEMP_OFFSET = 50.0       # degC (added to the maximum inlet temperature)
+SENSOR_WORST_CASE_PRESSURE_OFFSET = 5.0    # bar (added to the maximum inlet pressure, in barg)
+
 # ------------------------------------------------------------
 # Pressure conversion
 # ------------------------------------------------------------

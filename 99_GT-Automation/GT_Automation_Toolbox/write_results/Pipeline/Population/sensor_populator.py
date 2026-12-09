@@ -6,17 +6,18 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
 from typing import Any, Dict, List, Tuple
 
 logger = logging.getLogger(__name__)
 
-from write_results.Pipeline.Population.sheet_helpers import (canonical_columns, header_text_columns, label_rows, norm_label)
-from write_results.Pipeline.Population.pressure import gauge_if_absolute, is_absolute_pressure, to_barg
+from write_results.Pipeline.Population.sheet_helpers import (
+    GI_SHEET_NAMES, canonical_columns, find_sheet, op_row, op_row_index, report_negative_drop,
+    write_label_values)
+from write_results.Pipeline.Population.pressure import (
+    gauge_if_absolute, is_absolute_pressure, pressure_drop, to_barg)
 from write_results.Pipeline.config import (
-    PROJECT,
-    PID_REVISION,
-    PID_NUMBER,
+    SENSOR_WORST_CASE_PRESSURE_OFFSET,
+    SENSOR_WORST_CASE_TEMP_OFFSET,
 )
 
 # ======================================================================
@@ -101,37 +102,6 @@ def sensor_prefix(component_obj: Dict[str, Any]) -> str:
 # ======================================================================
 # GENERIC HELPERS SHARED BY ALL SENSOR BLOCKS
 # ======================================================================
-
-def get_header_map_for_sheet(ws, helpers, labels=()) -> Dict[str, int]:
-    """
-    Wrapper for excel_io helper helpers["map_horizontal_headers"].
-    Returns: {"Header Label": column_index, ...}
-    """
-    if helpers is None:
-        return {}
-
-    func = helpers.get("map_horizontal_headers")
-    if func is None:
-        return {}
-
-    return canonical_columns(ws, helpers, labels)
-
-
-def resolve_target_row(ws, state: str, op_point: str) -> int | None:
-    """
-    Locate row where:
-        Column A = state
-        Column B = op_point
-    (Option 2 dynamic row detection)
-    """
-    for r in range(1, ws.max_row + 1):
-        s_val = ws.cell(r, 1).value
-        o_val = ws.cell(r, 2).value
-
-        if s_val == state and str(o_val).strip() == str(op_point).strip():
-            return r
-
-    return None
 
 # ======================================================================
 # END OF BLOCK A
@@ -239,12 +209,10 @@ def extract_sensor_operating_points(
         if ("PressureDrop_bar" not in row and
             "PressureInlet_bar" in row and
             "PressureOutlet_bar" in row):
-            try:
-                fallback_dp = float(row["PressureInlet_bar"]) - float(row["PressureOutlet_bar"])
+            fallback_dp = pressure_drop(row["PressureInlet_bar"], row["PressureOutlet_bar"])
+            if fallback_dp is not None:
                 row["PressureDrop_bar"] = fallback_dp
                 dp_vals.append(fallback_dp)
-            except Exception:
-                pass
 
         rows.append(row)
         index_map[(state, op_point)] = case_key
@@ -462,16 +430,16 @@ def build_sensor_general_info_triples(
 
     # ------------------------------------------------------------
     # 9) Worst Case Logic (unchanged):
-    #    Temp: max + 50Â°C
-    #    Pressure: max + 5 bar (then convert to barg)
+    #    Temp: max + SENSOR_WORST_CASE_TEMP_OFFSET
+    #    Pressure: max (barg) + SENSOR_WORST_CASE_PRESSURE_OFFSET (D-RF-4)
     # ------------------------------------------------------------
     if sensor_stats.t_max is not None:
-        wc_max_temp = sensor_stats.t_max + 50.0
+        wc_max_temp = sensor_stats.t_max + SENSOR_WORST_CASE_TEMP_OFFSET
         triples.append(("Fluid inlet min worst case temperature", sensor_stats.t_min))
         triples.append(("Fluid inlet max worst case temperature", wc_max_temp))
 
     if sensor_stats.p_max_barg is not None:
-        wc_pressure = sensor_stats.p_max_barg + 5.0
+        wc_pressure = sensor_stats.p_max_barg + SENSOR_WORST_CASE_PRESSURE_OFFSET
         triples.append(("Fluid inlet max worst case pressure", wc_pressure))
 
     # ------------------------------------------------------------
@@ -520,7 +488,7 @@ def write_sensor_operating_points(
     # 1) Dynamische Spalten Ã¼ber excel_io ermitteln
     # ------------------------------------------------------------
     labels = sorted({k for entry in rows for k in entry if k not in ("State", "OperatingPoint")})
-    header_map = get_header_map_for_sheet(ws, helpers, labels)
+    header_map = canonical_columns(ws, helpers, labels)
 
     if not header_map:
         # Template hat keine erkennbaren OP-Header
@@ -529,12 +497,13 @@ def write_sensor_operating_points(
     # ------------------------------------------------------------
     # 2) Jede Operating-Point-Zeile dynamisch schreiben
     # ------------------------------------------------------------
+    op_rows = op_row_index(ws)
     for entry in rows:
         state = entry["State"]
         op    = entry["OperatingPoint"]
 
         # Zeile bestimmen (Option 2)
-        row_index = resolve_target_row(ws, state, op)
+        row_index = op_row(op_rows, state, op)
         if row_index is None:
             continue
 
@@ -555,6 +524,7 @@ def write_sensor_operating_points(
             value = gauge_if_absolute(sig, value)     # a pressure drop stays as it is
 
             ws.cell(row=row_index, column=col).value = value
+            report_negative_drop(helpers, sig, state, op, value)
 
     # fertig
     return
@@ -587,29 +557,7 @@ def write_sensor_general_information(
         - Missing labels in the template are silently ignored.
     """
 
-    # ------------------------------------------------------------
-    # 1) Dynamic header map via excel_io
-    # ------------------------------------------------------------
-    header_map = label_rows(ws_info)
-
-    if not header_map:
-        if diag:
-            logger.warning("No recognizable headers in GeneralInformation sheet.")
-        return
-
-    # ------------------------------------------------------------
-    # 2) Write only fields existing in template
-    # ------------------------------------------------------------
-    for label, value in triples:
-        label = norm_label(label)          # label_rows() keys are normalised
-        if label not in header_map:
-            # Template doesn't have this field â†’ skip cleanly
-            continue
-
-        row = header_map[label]
-
-        # Always column 2 in your template structure
-        ws_info.cell(row=row, column=2).value = value
+    write_label_values(ws_info, triples)
 
     if diag:
         logger.debug("GeneralInformation written dynamically.")
@@ -707,11 +655,7 @@ def populate_sensor(
     # ------------------------------------------------------------
     # 6. Write GeneralInformation (Block F)
     # ------------------------------------------------------------
-    gi_sheet = None
-    for name in ("GeneralInformation", "General", "Info"):
-        if name in wb.sheetnames:
-            gi_sheet = wb[name]
-            break
+    gi_sheet = find_sheet(wb, *GI_SHEET_NAMES)
 
     if gi_sheet is not None:
         write_sensor_general_information(

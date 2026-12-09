@@ -6,6 +6,7 @@ from __future__ import annotations
 from typing import Dict, Any, Optional
 
 from write_results.Pipeline.Population.pressure import gauge_if_absolute, to_barg
+from write_results.Pipeline.Population.sheet_helpers import op_row, op_row_index, write_label_values
 
 
 def is_pump(component_obj: Dict[str, Any]) -> bool:
@@ -198,20 +199,19 @@ def write_pump_operating_points(
     map_headers = helpers["map_horizontal_headers"]
     header_map = map_headers(ws, PUMP_OP_LABELS, diag=diag)
 
-    for r in range(2, ws.max_row + 1):
-        state = ws.cell(r, 1).value
-        op = ws.cell(r, 2).value
+    op_rows = op_row_index(ws)
+    for entry in rows:
+        r = op_row(op_rows, entry["State"], entry["OP"])
+        if r is None:
+            continue
 
-        for entry in rows:
-            if entry["State"] == state and str(entry["OP"]) == str(op):
+        for col, label in header_map.items():
+            val = entry.get(label)
 
-                for col, label in header_map.items():
-                    val = entry.get(label)
+            val = gauge_if_absolute(label, val)      # a pressure drop is never offset
 
-                    val = gauge_if_absolute(label, val)      # a pressure drop is never offset
-
-                    if val is not None:
-                        ws.cell(r, col, val)
+            if val is not None:
+                ws.cell(r, col, val)
                         
 # ======================================================================
 # BLOCK F — Mixtures
@@ -229,7 +229,7 @@ def write_pump_general_information(
     helpers,
     diag: bool = False,
 ):
-    helpers["write_first_page"](ws_info, triples, diag=diag)
+    write_label_values(ws_info, triples)
     
 # ======================================================================
 # BLOCK H — Main Orchestrator (populate_pump)

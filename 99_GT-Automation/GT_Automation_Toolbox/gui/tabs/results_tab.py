@@ -1,14 +1,13 @@
-import threading
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+from tkinter import ttk, messagebox
 
 from write_results.Pipeline.orchestrator import run_pipeline
 from write_results.Pipeline.config import (
     PROJECT, PID_REVISION, PID_NUMBER,
     GLX_FILE_BoL, GLX_FILE_EoL, DEFAULT_PORT_POST, EXTRACTION_BACKEND,
 )
-from toolbox.progress import OperationCancelled
 from gui import style
+from gui.runner import TaskRunner
 
 
 class ResultsTab(ttk.Frame):
@@ -23,29 +22,22 @@ class ResultsTab(ttk.Frame):
 
         # Project
         sec = style.section(self, "Project")
-        sec.grid(row=0, column=0, sticky="ew", padx=style.PAD_X, pady=(style.PAD_X, 0))
-        self._project = style.form_row(sec, 0, "Project", ttk.Entry(sec))
-        self._project.insert(0, PROJECT)
-        self._pid_rev = style.form_row(sec, 1, "PID revision", ttk.Entry(sec))
-        self._pid_rev.insert(0, PID_REVISION)
-        self._pid_num = style.form_row(sec, 2, "PID number", ttk.Entry(sec))
-        self._pid_num.insert(0, PID_NUMBER)
+        sec.grid(row=0, column=0, sticky="ew", padx=style.PAD_X, pady=(style.SECTION_PAD, 0))
+        self._project = style.form_row(sec, 0, "Project", default=PROJECT)
+        self._pid_rev = style.form_row(sec, 1, "PID revision", default=PID_REVISION)
+        self._pid_num = style.form_row(sec, 2, "PID number", default=PID_NUMBER)
 
         # Result files
         sec = style.section(self, "Result files")
-        sec.grid(row=1, column=0, sticky="ew", padx=style.PAD_X, pady=(style.PAD_X, 0))
+        sec.grid(row=1, column=0, sticky="ew", padx=style.PAD_X, pady=(style.SECTION_PAD, 0))
         self._glx_bol = style.form_row(
-            sec, 0, "GLX BoL", ttk.Entry(sec),
-            browse=lambda: self._browse_file(self._glx_bol))
-        self._glx_bol.insert(0, str(GLX_FILE_BoL))
+            sec, 0, "GLX BoL", browse="open", default=str(GLX_FILE_BoL))
         self._glx_eol = style.form_row(
-            sec, 1, "GLX EoL", ttk.Entry(sec),
-            browse=lambda: self._browse_file(self._glx_eol))
-        self._glx_eol.insert(0, str(GLX_FILE_EoL))
+            sec, 1, "GLX EoL", browse="open", default=str(GLX_FILE_EoL))
 
         # Extraction
         sec = style.section(self, "Extraction")
-        sec.grid(row=2, column=0, sticky="ew", padx=style.PAD_X, pady=(style.PAD_X, 0))
+        sec.grid(row=2, column=0, sticky="ew", padx=style.PAD_X, pady=(style.SECTION_PAD, 0))
         default = str(EXTRACTION_BACKEND or "sqlite").strip().lower()
         self._backend = tk.StringVar(value="gtpost" if default == "gtpost" else "sqlite")
         ttk.Radiobutton(sec, text="Database (no GT licence)", value="sqlite",
@@ -54,12 +46,11 @@ class ResultsTab(ttk.Frame):
         ttk.Radiobutton(sec, text="GT-POST", value="gtpost",
                         variable=self._backend, command=self._update_states
                         ).grid(row=1, column=0, columnspan=3, sticky="w", pady=style.PAD_Y)
-        self._port_post = style.form_row(sec, 2, "POST port", ttk.Entry(sec))
-        self._port_post.insert(0, DEFAULT_PORT_POST)
+        self._port_post = style.form_row(sec, 2, "POST port", default=DEFAULT_PORT_POST)
 
         # Outputs
         sec = style.section(self, "Outputs")
-        sec.grid(row=3, column=0, sticky="ew", padx=style.PAD_X, pady=(style.PAD_X, 0))
+        sec.grid(row=3, column=0, sticky="ew", padx=style.PAD_X, pady=(style.SECTION_PAD, 0))
         self._do_components = tk.BooleanVar(value=True)
         self._do_pipes      = tk.BooleanVar(value=True)
         self._do_ts         = tk.BooleanVar(value=False)
@@ -81,11 +72,13 @@ class ResultsTab(ttk.Frame):
 
         # Progress and actions
         frame, self._progress, self._status = style.status_row(self)
-        frame.grid(row=4, column=0, sticky="ew", padx=style.PAD_X, pady=(style.PAD_X, 0))
+        frame.grid(row=4, column=0, sticky="ew", padx=style.PAD_X, pady=(style.SECTION_PAD, 0))
         self._run_btn = style.primary_button(self, "Write results", self._start)
         cancel = style.secondary_button(self, "Cancel", self._app.cancel)
         bar = style.action_bar(self, self._run_btn, cancel)
-        bar.grid(row=5, column=0, sticky="w", padx=style.PAD_X, pady=style.PAD_X)
+        bar.grid(row=5, column=0, sticky="w", padx=style.PAD_X, pady=style.SECTION_PAD)
+        self._runner = TaskRunner(self._app, self._progress, self._status,
+                                  self._run_btn, name="Pipeline")
         self._update_states()
 
     def _update_states(self):
@@ -126,52 +119,21 @@ class ResultsTab(ttk.Frame):
         return int(DEFAULT_PORT_POST)
 
     def _start(self):
-        if self._app.is_running():
-            messagebox.showwarning("Warning", "Process already running!")
+        if self._runner.busy():
             return
         try:
             params = self._collect_params()
         except ValueError as e:
             messagebox.showerror("Error", f"Invalid value in the form: {e}")
             return
-        self._progress["value"] = 0
-        self._status.config(text="Starting...")
-        self._app.start_run()
-        self._run_btn.config(state="disabled")
-        reporter = self._app.make_reporter(self._progress, self._status)
-        threading.Thread(target=self._run, args=(params, reporter), daemon=True).start()
-
-    def _run(self, params, reporter):
-        """Worker thread. Runs the pipeline and nothing else. It calls no Tk
-        function at all: the form was read on the main thread, and the outcome is
-        posted to the app's UI queue, which the main thread polls; `_finish` runs
-        there."""
-        outcome = ("error", None)
-        try:
-            result = run_pipeline(**params, progress_callback=reporter.update)
-            outcome = ("result", result)
-        except OperationCancelled as e:
-            outcome = ("cancelled", e)
-        except Exception as e:
-            outcome = ("error", e)
-        finally:
-            self._app.ui.post(lambda: self._finish(*outcome))
-
-    def _finish(self, kind, payload):
-        """Main thread: show what happened, then release the run."""
-        try:
-            if kind == "result":
-                self._show_result(payload)
-            elif kind == "cancelled":
-                self._status.config(text="Cancelled")
-                messagebox.showinfo("Cancelled", self._describe_stopped(
-                    "Pipeline cancelled by user.", payload))
-            else:
-                self._status.config(text="Failed")
-                messagebox.showerror("Error", self._describe_stopped(str(payload), payload))
-        finally:
-            self._app.finish_run()
-            self._run_btn.config(state="normal")
+        self._runner.launch(
+            lambda reporter: run_pipeline(**params, progress_callback=reporter.update),
+            self._show_result,
+            on_cancelled=lambda exc: messagebox.showinfo(
+                "Cancelled", self._describe_stopped("Pipeline cancelled by user.", exc)),
+            on_error=lambda exc: messagebox.showerror(
+                "Error", self._describe_stopped(str(exc), exc)),
+        )
 
     @staticmethod
     def _describe(result):
@@ -208,16 +170,6 @@ class ResultsTab(ttk.Frame):
         else:
             messagebox.showwarning("Finished with problems", text)
 
-    def _set_ts_mode(self, mode: str) -> None:
-        valid = ("all", "eol", "bol", "bol100", "eol100")
-        self._ts_mode.set(mode if mode in valid else "all")
-
     def _get_ts_mode(self) -> str:
         mode = self._ts_mode.get()
         return mode if mode in ("eol", "bol", "bol100", "eol100") else "all"
-
-    def _browse_file(self, entry):
-        path = filedialog.askopenfilename()
-        if path:
-            entry.delete(0, tk.END)
-            entry.insert(0, path)

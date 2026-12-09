@@ -8,7 +8,7 @@ viewer can redraw it without GT-ISE (no licence). Pure stdlib, no Tk.
     read_layout(dat_path) -> ModelLayout
 
 What it reads (all plain text, encoding taken from the `| ENCODING:` header by
-`sensor_topology._read_text`):
+`toolbox.gt_dat.read_dat_text`):
   * `CircuitsList`   circuit number -> category word (Flow / Mechanical / Control ...),
                      which gives a wire its kind.
   * `PartsList`      `id GEODATA template object name {circuits} overrides`.
@@ -32,6 +32,9 @@ What it reads (all plain text, encoding taken from the `| ENCODING:` header by
 What it does not do: no port positions (wires attach at the box edge in the viewer),
 no results, no validation of the model. Malformed lines go to `ModelLayout.problems`;
 only a missing file (FileNotFoundError) or a file without PartsList (ValueError) raise.
+
+The line parser, the text reader and the section splitter are the shared ones of
+`toolbox.gt_dat` (WP-R2); `read_layout` accepts a path or an already loaded `DatModel`.
 """
 from __future__ import annotations
 
@@ -41,7 +44,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-from write_results.Pipeline.Results_Extraction.sensor_topology import _read_text
+from toolbox.gt_dat import (
+    DatModel, parse_attrs, parse_record, split_endpoint, split_sections,
+)
 
 GRID_PX = 20
 SIZE_PX = 10
@@ -152,13 +157,7 @@ class ModelLayout:
 
 
 # ---------------------------------------------------------------- text helpers
-_HEADER_RE = re.compile(r"^(\w+)\s+-{5,}\s*$")
 _CIRCUIT_RE = re.compile(r'^(\d+)\s+(\S+)')
-_PART_RE = re.compile(
-    r"^(\d+)\s+(\d{12})\s+(\S+)\s+(\S+)\s+(\S+)(?:\s+\{([^}]*)\})?\s*(.*)$")
-_LINK_RE = re.compile(
-    r"^(\d+)\s+(\d{12})\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)(?:\s+\{([^}]*)\})?\s*(.*)$")
-_ATTR_RE = re.compile(r"""(\w+)=('[^']*'|"[^"]*"|\S+)""")
 _PARAM_RE = re.compile(r'^(\S+?)=("[^"]*"|\S*)(.*)$')
 _BEND_BRACKET_RE = re.compile(r"\[([^\]]*)\]")
 _POINT_RE = re.compile(r"\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)")
@@ -170,35 +169,9 @@ def _geo_box(geo: str) -> Box:
     return Box(x * GRID_PX, y * GRID_PX, w * SIZE_PX, h * SIZE_PX)
 
 
-def _circuits(text: Optional[str]) -> tuple[int, ...]:
-    return tuple(int(t) for t in (text or "").split() if t.isdigit())
-
-
-def _port_split(cmp: str) -> tuple[str, str]:
-    pid, _, port = cmp.partition(".")
-    return pid, port
-
-
-def _sections(lines: list[str]) -> dict[str, list[list[str]]]:
-    """Section name -> list of bodies (a name such as `Parameters` repeats).
-
-    A body ends at the next section header or `|===` banner. Lines keep their
-    order so the `|![..]` bend line stays attached to the connection above it.
-    """
-    out: dict[str, list[list[str]]] = {}
-    cur: Optional[list[str]] = None
-    for line in lines:
-        if line.startswith("|==="):
-            cur = None
-            continue
-        m = _HEADER_RE.match(line)
-        if m:
-            cur = []
-            out.setdefault(m.group(1), []).append(cur)
-            continue
-        if cur is not None:
-            cur.append(line)
-    return out
+# Old private names; the implementations are the shared ones in toolbox.gt_dat.
+_port_split = split_endpoint
+_sections = split_sections
 
 
 def _parse_param(line: str) -> Optional[Param]:
@@ -206,7 +179,7 @@ def _parse_param(line: str) -> Optional[Param]:
     if not m:
         return None
     name, value, rest = m.group(1), m.group(2).strip('"'), m.group(3)
-    attrs = {k: v.strip('"\'') for k, v in _ATTR_RE.findall(rest)}
+    attrs = parse_attrs(rest)
     # unitUser is what the user typed the value in; unitDef is GT's internal unit.
     uid = attrs.get("unitUser", attrs.get("unitDef"))
     return Param(name, value, int(uid) if uid and uid.isdigit() else None,
@@ -319,11 +292,12 @@ def _kind(circuits: tuple[int, ...], table: dict[int, str], template: str) -> st
 
 # ------------------------------------------------------------------------- main
 def read_layout(dat_path) -> ModelLayout:
-    """Parse `dat_path`. Raises FileNotFoundError, or ValueError without a PartsList."""
-    path = Path(dat_path)
-    text = _read_text(path)               # FileNotFoundError propagates
-    lines = text.splitlines()
-    sections = _sections(lines)
+    """Parse `dat_path` (a path, or a `DatModel` already loaded: then the file is not read
+    again). Raises FileNotFoundError, or ValueError without a PartsList."""
+    model = dat_path if isinstance(dat_path, DatModel) else DatModel.load(Path(dat_path))
+    path = model.path if model.path is not None else Path(str(dat_path))
+    lines = model.lines                   # FileNotFoundError propagated from the load
+    sections = model.sections
     problems: list[str] = []
 
     if not sections.get("PartsList"):
@@ -364,16 +338,17 @@ def read_layout(dat_path) -> ModelLayout:
         for line in body:
             if not line.strip() or line.startswith("|"):
                 continue
-            m = _PART_RE.match(line)
-            if not m:
+            rec = parse_record(line, conn=False)
+            if rec is None or not rec.name:
                 problems.append(f"PartsList: malformed line {line.strip()[:80]!r}")
                 continue
-            pid, geo, tmpl, obj, name, circ, ov = m.groups()
+            pid, name = rec.id, rec.name
             if pid in parts:
                 problems.append(f"PartsList: duplicate part id {pid} (first kept)")
                 continue
-            parts[pid] = Part(pid, name, name.rpartition("!")[2], tmpl, obj, _geo_box(geo),
-                              container_of(pid, name), _circuits(circ), ov.strip())
+            parts[pid] = Part(pid, name, name.rpartition("!")[2], rec.template, rec.obj,
+                              _geo_box(rec.geo), container_of(pid, name), rec.circuits,
+                              rec.overrides)
 
     def link_container(cid: str, name: str, f_id: str, t_id: str) -> str:
         """(1) XML <part> list; (2) both end parts share a container; (3) `Sub!` name
@@ -409,24 +384,23 @@ def read_layout(dat_path) -> ModelLayout:
                 continue
             if line.startswith("|"):
                 continue
-            m = _LINK_RE.match(line)
-            if not m:
+            rec = parse_record(line, conn=True)
+            if rec is None:
                 problems.append(f"SystemMap: malformed line {line.strip()[:80]!r}")
                 last = None
                 continue
-            cid, geo, tmpl, _obj, cmp1, cmp2, name, circ, ov = m.groups()
+            cid, name, tmpl = rec.id, rec.name, rec.template
             n = seen.get(cid, 0)
             seen[cid] = n + 1
-            f_id, f_port = _port_split(cmp1)
-            t_id, t_port = _port_split(cmp2)
-            circ_t = _circuits(circ)
+            circ_t = rec.circuits
             last = Link(
                 key=f"{cid}#{n}", id=cid, name=name, label=name.rpartition("!")[2],
-                template=tmpl, from_id=f_id, from_port=f_port, to_id=t_id, to_port=t_port,
-                icon=None if geo == _NO_ICON else _geo_box(geo),
+                template=tmpl, from_id=rec.from_id, from_port=rec.from_port,
+                to_id=rec.to_id, to_port=rec.to_port,
+                icon=None if rec.geo == _NO_ICON else _geo_box(rec.geo),
                 bends_from=[], bends_to=[], kind=_kind(circ_t, circuits, tmpl),
-                container=link_container(cid, name, f_id, t_id), circuits=circ_t,
-                attrs={k: v.strip("'\"") for k, v in _ATTR_RE.findall(ov)})
+                container=link_container(cid, name, rec.from_id, rec.to_id), circuits=circ_t,
+                attrs=dict(rec.attrs))
             links.append(last)
 
     containers: dict[str, Container] = {}

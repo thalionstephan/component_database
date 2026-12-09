@@ -48,6 +48,9 @@ import re
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Sequence, Tuple
 
+from model_viewer.gui import palette
+from model_viewer.gui.palette import CONTROL_TEXT  # noqa: F401  (re-exported)
+
 
 @dataclass(frozen=True)
 class Symbol:
@@ -71,22 +74,21 @@ CATEGORY_ORDER: Tuple[str, ...] = (
 # category -> (outline, fill).  Calm technical-drawing palette: flow-path
 # equipment is muted blue, control blocks light grey, everything else dark
 # slate; all fills are white.
-_FLOW = ("#2F5D8A", "#FFFFFF")
-_SLATE = ("#3E4C59", "#FFFFFF")
+_FLOW = palette.SYMBOL_FLOW
+_SLATE = palette.SYMBOL_SLATE
 CATEGORY_COLOURS: Dict[str, Tuple[str, str]] = {
     "Pipe": _FLOW, "Flow split": _FLOW, "Compressor / fan": _FLOW,
     "Turbine": _FLOW, "Valve": _FLOW,
-    "Orifice": ("#000000", "#FFFFFF"),      # owner's choice: black ring, white inside
+    "Orifice": palette.SYMBOL_ORIFICE,      # owner's choice: black ring, white inside
     "Check valve": _FLOW, "Heat exchanger": _FLOW,
     "Boundary": _SLATE, "Thermal": _SLATE, "Restriction": _SLATE,
     "Heat transfer": _SLATE, "Ejector": _SLATE, "Mechanical": _SLATE,
     "Sensor": _SLATE, "Actuator": _SLATE, "Result": _SLATE, "Other": _SLATE,
-    "Control": ("#9AA5B1", "#FFFFFF"),
+    "Control": palette.SYMBOL_CONTROL,
 }
 # Categories drawn with the slightly heavier flow-path stroke at scale >= 1.
 FLOW_CATEGORIES = frozenset({"Pipe", "Flow split", "Compressor / fan", "Turbine",
                              "Valve", "Orifice", "Check valve", "Heat exchanger"})
-CONTROL_TEXT = "#52606D"
 
 _GENERIC_CATEGORY = "Other"
 
@@ -359,7 +361,7 @@ class _Pen:
         return self._add(self.cv.create_text(
             self.X(u), self.Y(v), text=txt,
             fill=colour or (CONTROL_TEXT if self.control else self.outline),
-            font=("Segoe UI", -px), tags=self.tags))
+            font=(palette.FONT_FAMILY, -px), tags=self.tags))
 
 
 def _polar(r: float, deg: float, cx=0.5, cy=0.5) -> Pt:
@@ -564,8 +566,8 @@ def _draw_dynamic(p, s, label):
 
 def _draw_limiter(p, s, label):
     _box(p)
-    p.line([(0.5, 0.18), (0.5, 0.82)], width=1, colour="#CBD2D9")
-    p.line([(0.1, 0.5), (0.9, 0.5)], width=1, colour="#CBD2D9")
+    p.line([(0.5, 0.18), (0.5, 0.82)], width=1, colour=palette.CROSSHAIR)
+    p.line([(0.1, 0.5), (0.9, 0.5)], width=1, colour=palette.CROSSHAIR)
     p.line([(0.1, 0.74), (0.34, 0.74), (0.66, 0.26), (0.9, 0.26)])
 
 
@@ -596,15 +598,15 @@ def _draw_node(p, s, label):
 
 def _draw_monitor(p, s, label):
     _box(p)
-    p.rect(0.12, 0.2, 0.88, 0.8, fill="#ffffff", width=1)
+    p.rect(0.12, 0.2, 0.88, 0.8, fill=palette.WHITE, width=1)
     p.line([(0.16, 0.7), (0.32, 0.5), (0.46, 0.62), (0.62, 0.32), (0.84, 0.4)])
 
 
 def _draw_event(p, s, label):
     _box(p)
     r = max(1.0, min(0.2 * p.sh, 0.16 * p.sw))
-    p.dot(0.24, 0.5, r, fill="#ffffff")
-    p.dot(0.76, 0.5, r, fill="#ffffff")
+    p.dot(0.24, 0.5, r, fill=palette.WHITE)
+    p.dot(0.76, 0.5, r, fill=palette.WHITE)
     p.line([(0.24 + r / p.sw, 0.5), (0.76 - r / p.sw, 0.5)], width=1)
     p.head(0.76 - r / p.sw, 0.5, 1, 0, max(1.0, min(0.15 * p.sh, 0.1 * p.sw)))
 

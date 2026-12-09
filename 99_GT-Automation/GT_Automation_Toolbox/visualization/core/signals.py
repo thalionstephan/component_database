@@ -92,10 +92,19 @@ def moving_average(trace: Trace, window_s: float) -> Trace:
     size = max(1, int(round(window_s / dt)))
     if size % 2 == 0:
         size += 1
-    kernel = np.ones(size)
-    num = np.convolve(trace.values, kernel, mode="same")
-    den = np.convolve(np.ones(len(trace)), kernel, mode="same")
-    return replace(trace, values=num / den)
+    half = size // 2
+    n = len(trace)
+    x = np.asarray(trace.values, float)
+    bad = ~np.isfinite(x)
+    csum = np.concatenate(([0.0], np.cumsum(np.where(bad, 0.0, x))))
+    cbad = np.concatenate(([0], np.cumsum(bad)))
+    idx = np.arange(n)
+    lo = np.maximum(idx - half, 0)
+    hi = np.minimum(idx + half + 1, n)          # exclusive; clipped, so any window size gives n values
+    out = (csum[hi] - csum[lo]) / (hi - lo)
+    # A NaN (or inf) inside a window makes that output NaN, as the old convolve did.
+    out[(cbad[hi] - cbad[lo]) > 0] = np.nan
+    return replace(trace, values=out)
 
 
 def pt1(trace: Trace, tau_s: float) -> Trace:

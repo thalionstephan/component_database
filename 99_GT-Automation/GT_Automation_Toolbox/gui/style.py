@@ -104,22 +104,125 @@ def section(parent, title) -> ttk.LabelFrame:
     return frame
 
 
-def form_row(parent, row, label, widget=None, *, browse=None, browse_text="Browse…"):
+MONO_FONT = ("Consolas", 9)
+BOLD_FONT = _BOLD
+IDLE_TEXT = "Idle"
+STARTING_TEXT = "Starting..."
+
+
+def browse_into(target, kind="open", *, filetypes=None, title=None):
+    """A Browse callback that writes the chosen path into `target`.
+
+    `target` is an Entry or a StringVar. `kind` is "dir", "open" or "save"; the
+    dialog starts in the folder of the current value. Cancelling the dialog
+    leaves the value unchanged.
+    """
+    from tkinter import filedialog
+    import os
+
+    def get():
+        return target.get().strip()
+
+    def put(path):
+        if isinstance(target, tk.Variable):
+            target.set(path)
+        else:
+            target.delete(0, tk.END)
+            target.insert(0, path)
+
+    def run():
+        current = get()
+        start = current if os.path.isdir(current) else os.path.dirname(current)
+        opts = {"initialdir": start or None}
+        if title:
+            opts["title"] = title
+        if kind == "dir":
+            path = filedialog.askdirectory(**opts)
+        else:
+            if filetypes:
+                opts["filetypes"] = filetypes
+            if kind == "save":
+                if filetypes:
+                    opts["defaultextension"] = filetypes[0][1].lstrip("*")
+                path = filedialog.asksaveasfilename(**opts)
+            else:
+                path = filedialog.askopenfilename(**opts)
+        if path:
+            put(path)
+    return run
+
+
+def form_row(parent, row, label, widget=None, *, browse=None, browse_text="Browse…",
+             filetypes=None, default=None, width=None):
     """Label (col 0), field (col 1, stretching), optional Browse button (col 2).
 
     `widget` must already have `parent` as its master; None creates a ttk.Entry.
+    `browse` is a callback, or "dir" / "open" / "save" to browse into the field
+    (`filetypes` for the file dialogs). `default` is put into a new or empty Entry.
+    `width` makes a short field that does not stretch (e.g. a port).
     Returns the widget.
     """
     if widget is None:
         widget = ttk.Entry(parent)
+    if width is not None:
+        widget.configure(width=width)
+    if default not in (None, "") and isinstance(widget, (ttk.Entry, tk.Entry)) and not widget.get():
+        widget.insert(0, str(default))
     ttk.Label(parent, text=label).grid(
         row=row, column=0, sticky="w", padx=(0, PAD_X), pady=PAD_Y)
-    widget.grid(row=row, column=1, sticky="ew", padx=PAD_X, pady=PAD_Y)
+    widget.grid(row=row, column=1, sticky="w" if width is not None else "ew",
+                padx=PAD_X, pady=PAD_Y)
+    if isinstance(browse, str):
+        browse = browse_into(widget, browse, filetypes=filetypes)
     if browse is not None:
         secondary_button(parent, browse_text, browse).grid(
             row=row, column=2, sticky="e", padx=(PAD_X, 0), pady=PAD_Y)
     parent.columnconfigure(1, weight=1)
     return widget
+
+
+def scrolled(parent, make, *, x=False):
+    """A frame holding the widget `make(frame)` with a vertical (and with `x`, a
+    horizontal) scrollbar. Returns (frame, widget)."""
+    frame = ttk.Frame(parent)
+    widget = make(frame)
+    ys = ttk.Scrollbar(frame, orient="vertical", command=widget.yview)
+    widget.configure(yscrollcommand=ys.set)
+    widget.grid(row=0, column=0, sticky="nsew")
+    ys.grid(row=0, column=1, sticky="ns")
+    if x:
+        xs = ttk.Scrollbar(frame, orient="horizontal", command=widget.xview)
+        widget.configure(xscrollcommand=xs.set)
+        xs.grid(row=1, column=0, sticky="ew")
+    frame.rowconfigure(0, weight=1)
+    frame.columnconfigure(0, weight=1)
+    return frame, widget
+
+
+def table_window(parent, title, columns, rows, *, geometry="950x500"):
+    """A window with a scrollable table. `columns` is a sequence of
+    (heading, width); `rows` an iterable of value sequences. Returns the Treeview."""
+    win = tk.Toplevel(parent)
+    win.title(title)
+    win.geometry(geometry)
+    names = [c for c, _ in columns]
+    frame, tree = scrolled(win, lambda m: ttk.Treeview(m, columns=names, show="headings"), x=True)
+    for name, width in columns:
+        tree.heading(name, text=name)
+        tree.column(name, width=width, anchor="w")
+    for values in rows:
+        tree.insert("", "end", values=tuple(values))
+    frame.pack(fill="both", expand=True, padx=PAD_X, pady=PAD_Y)
+    return tree
+
+
+def set_enabled(widgets, enabled: bool) -> None:
+    """Enable or disable widgets; a ttk.Combobox is enabled as read-only."""
+    for w in widgets:
+        if isinstance(w, ttk.Combobox):
+            w.configure(state="readonly" if enabled else "disabled")
+        else:
+            w.configure(state="normal" if enabled else "disabled")
 
 
 def hint_label(parent, text) -> ttk.Label:
@@ -151,7 +254,7 @@ def status_row(parent):
     frame.columnconfigure(0, weight=1)
     bar = ttk.Progressbar(frame, mode="determinate")
     bar.grid(row=0, column=0, sticky="ew", padx=(0, PAD_X))
-    label = ttk.Label(frame, text="Idle", width=40, anchor="w")
+    label = ttk.Label(frame, text=IDLE_TEXT, width=40, anchor="w")
     label.grid(row=0, column=1, sticky="e")
     return frame, bar, label
 

@@ -394,11 +394,11 @@ class TestPipeOutletDocument:
         class StaleDoc:
             @property
             def parts(self):
-                raise AssertionError("module-level doc_gtm was queried")
+                raise AssertionError("the run-level doc_gtm was queried")
 
         part = Part()
-        monkeypatch.setattr(ccc, "doc_gtm", StaleDoc())
         ctx = make_ctx("FT", [("Reference Diameter", "DN25", None)])
+        ctx.run.doc_gtm = StaleDoc()
         ctx.doc = Doc(part)
 
         ccc.process_pipe_outlet("Outlet_Pipe", "PipeRound", "sheet", ctx)

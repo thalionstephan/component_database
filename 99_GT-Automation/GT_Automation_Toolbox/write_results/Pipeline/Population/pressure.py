@@ -20,6 +20,39 @@ from write_results.Pipeline.config import ABS_TO_GAUGE_OFFSET
 _DIFFERENCE_WORDS = ("drop", "loss", "diff", "delta")
 
 
+def is_pressure_drop(label: Any) -> bool:
+    """True for a label that names a pressure difference ("PressureDrop_bar",
+    "Pressure drop [bar]", "Coolant_PressureDrop_bar")."""
+    text = str(label or "").lower()
+    return "pressure" in text and any(word in text for word in _DIFFERENCE_WORDS)
+
+
+def _as_number(value: Any) -> Optional[float]:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def pressure_drop(p_in: Any, p_out: Any, *, direct: Any = None) -> Optional[float]:
+    """The pressure drop of a case: `direct` when the simulation delivered a number,
+    otherwise inlet minus outlet when both are numbers, otherwise None.
+
+    The result is NOT clamped (D-RF-3): a negative drop is a real finding of the model and
+    is written as it is; the populators list it (`sheet_helpers.report_negative_drop`).
+    Inlet and outlet must be on the same basis (both absolute or both gauge); the offset
+    cancels out of the difference."""
+    drop = _as_number(direct)
+    if drop is not None:
+        return drop
+    a, b = _as_number(p_in), _as_number(p_out)
+    if a is None or b is None:
+        return None
+    return a - b
+
+
 def to_barg(p_abs: Optional[float]) -> Optional[float]:
     """Absolute pressure [bar(a)] -> gauge pressure [bar(g)]; None when not a number."""
     if p_abs is None:

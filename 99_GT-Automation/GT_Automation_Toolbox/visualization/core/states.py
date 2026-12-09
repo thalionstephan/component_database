@@ -90,3 +90,26 @@ def gt_state_events(time, values) -> List[StateEvent]:
         key = int(val) if float(val).is_integer() else val
         out.append(_event(GT_SIM_STATE_NAME.get(key, f"Unknown State {key}"), t[i], t[e]))
     return out
+
+
+def numbered_state_events(time, values, table) -> List[StateEvent]:
+    """State rows of an `activevent` series, named by the state list `table`
+    (`toolbox.gt_dat.StateTable`): ``"12 Wait"``. Same change detection and last-state-to-end
+    rule as `gt_state_events`; a NaN sample breaks a run and is never a state of its own."""
+    t = np.asarray(time, dtype=float)
+    v = np.asarray(values, dtype=float)
+    n = min(t.size, v.size)
+    t, v = t[:n], v[:n]
+    if n == 0:
+        return []
+    change = np.zeros(n, dtype=bool)
+    change[0] = True
+    change[1:] = np.diff(v) != 0
+    idx = np.flatnonzero(change)
+    ends = list(idx[1:]) + [n - 1]
+    out = []
+    for i, e in zip(idx, ends):
+        if t[e] <= t[i] or not np.isfinite(v[i]):
+            continue
+        out.append(_event(table.label(v[i]), t[i], t[e]))
+    return out

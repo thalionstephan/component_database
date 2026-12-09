@@ -104,13 +104,6 @@ def json_para_val(json_file_path, module, para_name, para_val):
         json.dump(software_json, edited_file, indent=4)
     return software_json
 
-#check for the inner/outer circuit for the name
-def inner_outer(excel_json_name):
-    if excel_json_name[:2] == '_2' or '_2':
-       print("The extension must be to 'kp_2' instead of '_2_kp_1'") 
-       alert_extension = 10
-    return alert_extension
-
 # Specify the section and parameter to update along with the new value
 h2mo_section = "h2mo"  # For example, "fcmo1"
 parameter_to_update = "nc_lt_pu_3_01_damping_direct"  # The specific parameter inside the section

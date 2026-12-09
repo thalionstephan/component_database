@@ -33,9 +33,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from write_results.Pipeline.config import PIPE_MAX_IGNORE_FIRST_S, PIPE_MAX_MIN_HOLD_S
-from write_results.Pipeline.Results_Extraction.sensor_topology import _parse, _read_text
+from toolbox.gt_dat import DatModel
+from toolbox.glx_db import case_labels, last_case_value
 from write_results.Pipeline.Results_Extraction.sensor_values import (
-    PV, _Ctx, _Series, _case_labels, make_pv, part_kind, pv_case_value, pv_series,
+    PV, _Ctx, _Series, make_pv, part_kind, pv_case_value, pv_series,
 )
 
 logger = logging.getLogger(__name__)
@@ -50,26 +51,7 @@ _MAX = {"Max Temperature": "t", "Max Pressure": "p", "Max Massflow": "f"}
 _QTY_NAME = {"t": "Temperature", "p": "Pressure", "f": "Massflow"}
 
 
-def map_dn(d_mm):
-    """Nominal diameter closest to the measured outer diameter (copy of
-    `glx_res_pipe_extractor.map_dn`, which cannot be imported without GT-SUITE)."""
-    if d_mm is None:
-        return None
-    dn_table = {
-        15: 17.3, 20: 26.9, 25: 33.7, 32: 42.4,
-        40: 48.3, 50: 60.3, 65: 76.1, 80: 82.5,
-        100: 114.3, 125: 131.7, 150: 168.3, 200: 219.1,
-    }
-    return min(dn_table.keys(), key=lambda dn: abs(dn_table[dn] - d_mm))
-
-
-def _last_value(per_case: Dict[int, Any], case_order: List[int]) -> Optional[float]:
-    """The value of the last case (in case order) that has one."""
-    for number in reversed(case_order):
-        entry = per_case.get(number)
-        if entry is not None and entry[0] is not None:
-            return entry[0]
-    return None
+from toolbox.units import map_dn  # noqa: F401  (one DN table, D-RF-2)
 
 
 def _find_pipe_part(pipe: str, parts: List[str], notes: Optional[List[str]]) -> Optional[str]:
@@ -139,17 +121,18 @@ def held_maximum(time: List[float], values: List[float], *, ignore_first_s: floa
 # What kind of part a pipe is
 # ---------------------------------------------------------------------------
 def _templates(dat_path, notes: Optional[List[str]]) -> Dict[str, str]:
-    """Part name -> template from the .dat ({} without one)."""
-    if not dat_path:
+    """Part name -> template from the .dat ({} without one). `dat_path` is a path or an
+    already loaded `DatModel` (then nothing is read)."""
+    if not dat_path:            # None / "" (a DatModel is always truthy)
         return {}
     try:
-        items, _ = _parse(_read_text(Path(dat_path)))
+        model = DatModel.coerce(dat_path if isinstance(dat_path, DatModel) else Path(dat_path))
     except (OSError, TypeError, ValueError) as exc:
         if notes is not None:
             notes.append(f"pipe table: .dat not readable ({type(exc).__name__}: {exc}); "
                          f"part types assumed from the results")
         return {}
-    return {it.name: it.template for it in items.values() if not it.from_id and it.name}
+    return model.templates_by_name()
 
 
 def _fmt(x: Optional[float]) -> str:
@@ -167,7 +150,7 @@ def extract_pipe_results_sqlite(*, db, pipes, notes: Optional[List[str]] = None,
     cases = db.cases()
     case_order = sorted(cases)
     all_parts = db.parts_like("*")
-    labels = _case_labels(db)
+    labels = case_labels(db)
     note = notes.append if notes is not None else (lambda _m: None)
 
     pipe_parts = {}
@@ -219,7 +202,7 @@ def extract_pipe_results_sqlite(*, db, pipes, notes: Optional[List[str]] = None,
             if kind is not None:
                 _fill(store, pipe, part, kind, template, values, bol, labels, ser, cases,
                       max_ignore_first_s, max_min_hold_s, note)
-        d_mm = _last_value(diameters.get(part, {}).get(DIAMETER_RESULT, {}), case_order) if part else None
+        d_mm = last_case_value(diameters.get(part, {}).get(DIAMETER_RESULT, {}), case_order) if part else None
         store["Diameter"] = d_mm
         store["DN"] = map_dn(d_mm)
         out[pipe] = store

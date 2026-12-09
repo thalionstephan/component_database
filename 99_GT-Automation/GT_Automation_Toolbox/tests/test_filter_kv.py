@@ -120,11 +120,13 @@ def build_classic_filter_df(points=((3.645971, 10.0), (16.640021, 200.7), (52.45
 def make_ft_ctx(mapping_xlsx):
     """ProcessingContext over a filter sheet; `kv=False` gives the Δp shape."""
     from component_creation.core.component_creation_core import ProcessingContext
+    from component_creation.core.run_context import RunContext
 
     def _make(kv=True, short_name="FT", **kwargs):
         df = build_kv_filter_df(**kwargs) if kv else build_classic_filter_df()
         return ProcessingContext(df=df, mapping_path=mapping_xlsx,
-                                 short_name=short_name, units=UNITS)
+                                 short_name=short_name, units=UNITS,
+                                 run=RunContext(units=UNITS))
 
     return _make
 
@@ -151,15 +153,15 @@ def run_pressure_loss(ccc, ctx, part_name="Template"):
     simple = FakeObject("FlowPDropSimple", "CD-Simple")
     dp_table = FakeObject("FlowPDropTableRef", "dp_Table")
 
-    ccc.UNITS = UNITS
-    ccc.doc_gtc = FakeDoc([part], [xytable, flowcoeff, simple, dp_table])
+    ctx.run.units = UNITS
+    ctx.run.doc_gtc = FakeDoc([part], [xytable, flowcoeff, simple, dp_table])
 
     result = ccc.process_pressure_loss_conn(part_name, "PressureLossConn", PDM, ctx)
 
     return SimpleNamespace(result=result, part=part, xytable=xytable,
                            flowcoeff=flowcoeff, simple=simple,
                            dp_table=dp_table,
-                           lookups=ccc.doc_gtc.objects.lookups)
+                           lookups=ctx.run.doc_gtc.objects.lookups)
 
 
 # ======================================================================
@@ -270,9 +272,10 @@ class TestTemplateRouting:
         """
         (tmp_path / "FT_KV_Template-GTC.gtc").write_text("")
         (tmp_path / "FT_KV_StandAlone.gtm").write_text("")
-        ccc.root = str(tmp_path)
+        from component_creation.core.run_context import RunContext
+        run = RunContext(root=str(tmp_path))
 
-        gtc, gtm = ccc.find_templates("FT_KV")
+        gtc, gtm = ccc.find_templates(run, "FT_KV")
         assert gtc.endswith("FT_KV_Template-GTC.gtc")
         assert gtm.endswith("FT_KV_StandAlone.gtm")
 
@@ -379,7 +382,7 @@ class TestKvFilterWrite:
 
         ctx.ploss_data = run.result
         inlet = FakePart("Inlet", "Inlet")
-        ccc.doc_gtm = FakeDoc([inlet], [])
+        ctx.run.doc_gtm = FakeDoc([inlet], [])
         ccc.process_boundary_flow("Inlet", "Inlet", PDM, ctx)
 
         assert (inlet.attribute_values.written["FLOW"]
@@ -396,11 +399,11 @@ class TestKvFilterWrite:
                         {"PLOSSREF": ("CD-Simple", None)})
         dp_table = FakeObject("FlowPDropTableRef", "dp_Table")
 
-        ccc.UNITS = UNITS
-        ccc.doc_gtc = FakeDoc([part], [dp_table])
+        ctx = make_ft_ctx(kv=True)
+        ctx.run.doc_gtc = FakeDoc([part], [dp_table])
 
         result = ccc.process_pressure_loss_conn(
-            "Template", "PressureLossConn", PDM, make_ft_ctx(kv=True))
+            "Template", "PressureLossConn", PDM, ctx)
 
         assert result is None
         assert dp_table.attribute_values.written == {}

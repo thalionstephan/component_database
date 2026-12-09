@@ -5,6 +5,7 @@ A tiny SQLite with the real table and column names is built in tmp_path and zipp
 as `<stem>.db` inside `<stem>.glx`; no GT file is touched.
 """
 import os
+import re
 import sqlite3
 import struct
 import sys
@@ -162,9 +163,10 @@ class TestUnits:
 class TestOpen:
     def test_extracts_to_keyed_cache_and_opens(self, env):
         _, glx, _, cache = env
-        st = glx.stat()
         with gs.open_glx(glx, cache_dir=cache) as g:
-            assert g.db_path == cache / f"Model_{st.st_size}_{st.st_mtime_ns}" / "Model.db"
+            # keyed by path, size, mtime and archive member (review P1: no cross-file reuse)
+            assert g.db_path.parent.parent == cache and g.db_path.name == "Model.db"
+            assert re.fullmatch(r"Model_[0-9a-f]{16}", g.db_path.parent.name)
             assert g.db_path.is_file()
             assert g.source_file == str(glx) and isinstance(g.source_file, str)
             assert g.cases()
@@ -293,6 +295,29 @@ def g(env):
     _, glx, _, cache = env
     with gs.open_glx(glx, cache_dir=cache) as db:
         yield db
+
+
+class TestThreads:
+    """The Visualization tab opens a result in one worker thread, reads it from later
+    workers and closes it on the Tk thread; sqlite3 refuses that by default."""
+
+    def test_open_in_one_thread_read_in_another_close_in_a_third(self, env):
+        import threading
+        _, glx, _, cache = env
+        box = {}
+
+        def run(fn):
+            t = threading.Thread(target=lambda: box.update(fn()))
+            t.start()
+            t.join()
+
+        run(lambda: {"db": gs.open_glx(glx, cache_dir=cache)})
+        run(lambda: {"cases": box["db"].cases(),
+                     "parts": box["db"].parts_like("*"),
+                     "series": box["db"].time_series("Pipe-1", "pavl", 1)})
+        box["db"].close()
+        assert box["cases"] == {1: "EoL_-2", 2: "EoL_0", 3: "BoL_100"}
+        assert "Pipe-1" in box["parts"]
 
 
 class TestQueries:

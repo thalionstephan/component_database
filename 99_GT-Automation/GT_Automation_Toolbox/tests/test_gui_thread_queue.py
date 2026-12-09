@@ -25,14 +25,13 @@ from toolbox.progress import ProgressReporter, UiQueue
 
 @pytest.fixture(scope="module")
 def root():
-    import tkinter as tk
-    try:
-        window = tk.Tk()
-    except tk.TclError as exc:                       # no display / no Tk
-        pytest.skip(f"Tk cannot start here: {exc}")
-    window.withdraw()
+    # The process-wide shared root (tests/mv_tk.py): creating and destroying a Tk() per
+    # module makes a later Tk() in the same process fail at random.
+    from mv_tk import get_root
+    window = get_root()
+    if window is None:
+        pytest.skip("Tk cannot start here")
     yield window
-    window.destroy()
 
 
 def pump(root, until, timeout=5.0):

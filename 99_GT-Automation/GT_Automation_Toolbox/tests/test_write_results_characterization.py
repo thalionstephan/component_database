@@ -101,7 +101,7 @@ class TestTimeSeries:
 
         assert [doc for _, doc in seen] == [bol] * 5
 
-    def test_csv_header_is_time_and_value_whatever_the_units(self, tmp_path):
+    def test_csv_header_carries_the_units(self, tmp_path):
         from write_results.Pipeline.Results_Creation.sensor_timeseries_csv_writer import (
             write_sensor_timeseries_csvs,
         )
@@ -113,7 +113,24 @@ class TestTimeSeries:
 
         written = next(Path(tmp_path).rglob("*.csv"))
         with written.open(newline="", encoding="utf-8") as f:
-            assert next(csv.reader(f)) == ["time", "value"]
+            rows = list(csv.reader(f))
+        assert rows == [["time [s]", "value [bar]"], ["0.0", "1.0"], ["1.0", "2.0"]]
+
+    def test_csv_header_is_bare_for_a_missing_or_empty_unit(self, tmp_path):
+        from write_results.Pipeline.Results_Creation.sensor_timeseries_csv_writer import (
+            write_sensor_timeseries_csvs,
+        )
+
+        data = {"BoL_100": {"S": {"NoY": {"x": [0.0], "y": [5.0], "x_unit": "s"},
+                                  "NoX": {"x": [0.0], "y": [5.0], "y_unit": ""}}}}
+
+        write_sensor_timeseries_csvs(data, base_dir=tmp_path)
+
+        heads = {}
+        for p in Path(tmp_path).rglob("*.csv"):
+            with p.open(newline="", encoding="utf-8") as f:
+                heads[p.stem] = next(csv.reader(f))
+        assert heads == {"S_NoY": ["time [s]", "value"], "S_NoX": ["time", "value"]}
 
 
 # ----------------------------------------------------------------------
@@ -127,15 +144,18 @@ class TestSignalCollision:
         result = extractor.extract_res_results(doc=doc, parts=["Res-P1"])
         return result["data"]["Res-P1"]["cases"]["BoL_100"][""]
 
-    def test_only_the_first_bar_signal_is_kept(self, extractor):
+    def test_the_first_bar_signal_keeps_the_quantity_key_and_the_next_is_kept_too(self, extractor):
+        """Was: only the first bar signal survived (I-6). Now the later distinct signal is
+        stored under its own label (I-6 / I-19)."""
         pmap = self._extract(extractor, [
             dataset("Pressure_bar", [1], [2.0]),
             dataset("PressureDrop_bar", [1], [0.3]),
         ])
 
-        assert list(pmap) == ["pressure"]
+        assert list(pmap) == ["pressure", "PressureDrop_bar"]
         assert pmap["pressure"]["signal"] == "Pressure_bar"
         assert pmap["pressure"]["value"] == 2.0
+        assert pmap["PressureDrop_bar"]["value"] == 0.3
 
     def test_the_dataset_order_decides_which_one_survives(self, extractor):
         pmap = self._extract(extractor, [

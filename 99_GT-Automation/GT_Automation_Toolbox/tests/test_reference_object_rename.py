@@ -34,6 +34,7 @@ from types import SimpleNamespace
 import pandas as pd
 import pytest
 
+from component_creation.core.run_context import RunContext
 from conftest import FakeDoc, FakeObject, FakePart
 
 
@@ -81,11 +82,13 @@ def build_dp_sheet():
 @pytest.fixture
 def make_ctx_for(mapping_xlsx):
     from component_creation.core.component_creation_core import ProcessingContext
+    from component_creation.core.run_context import RunContext
 
     def _make(short_name="H", kv=True, **kwargs):
         df = build_kv_sheet(**kwargs) if kv else build_dp_sheet()
         return ProcessingContext(df=df, mapping_path=mapping_xlsx,
-                                 short_name=short_name, units=UNITS)
+                                 short_name=short_name, units=UNITS,
+                                 run=RunContext(units=UNITS))
 
     return _make
 
@@ -101,14 +104,14 @@ def run_pressure_loss(ccc, ctx, sheet_name=PDM):
                FakeObject("FlowPDropSimple", "CD-Simple"),
                FakeObject("FlowPDropTableRef", "dp_Table")]
 
-    ccc.UNITS = UNITS
-    ccc.doc_gtc = FakeDoc([part], objects)
+    ctx.run.units = UNITS
+    ctx.run.doc_gtc = FakeDoc([part], objects)
 
     result = ccc.process_pressure_loss_conn("Template", "PressureLossConn",
                                             sheet_name, ctx)
 
-    names = {key["object_name"] for key in ccc.doc_gtc.objects.keys()}
-    return SimpleNamespace(result=result, part=part, doc=ccc.doc_gtc,
+    names = {key["object_name"] for key in ctx.run.doc_gtc.objects.keys()}
+    return SimpleNamespace(result=result, part=part, doc=ctx.run.doc_gtc,
                            names=names, objects=objects)
 
 
@@ -121,11 +124,11 @@ class TestRenameReferenceObject:
     def _doc(self, ccc, objects=None):
         if objects is None:
             objects = [FakeObject("FlowPDropSimple", "CD-Simple")]
-        ccc.doc_gtc = FakeDoc([], objects)
-        return ccc.doc_gtc
+        self.run = RunContext(doc_gtc=FakeDoc([], objects))
+        return self.run.doc_gtc
 
     def _rename(self, ccc, sheet_name=PDM):
-        return ccc.rename_reference_object(sheet_name, *ccc.FLOW_PDROP_SIMPLE_OBJECT)
+        return ccc.rename_reference_object(self.run, sheet_name, *ccc.FLOW_PDROP_SIMPLE_OBJECT)
 
     def test_the_object_is_renamed(self, ccc):
         doc = self._doc(ccc)
@@ -191,7 +194,7 @@ class TestRenameReferenceObject:
             def object_name(self, value):
                 raise ValueError("invalid object name")
 
-        ccc.doc_gtc = FakeDoc([], [Rejecting()])
+        self.run = RunContext(doc_gtc=FakeDoc([], [Rejecting()]))
 
         assert self._rename(ccc) is False
         assert "Could not rename" in capsys.readouterr().out

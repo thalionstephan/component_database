@@ -127,6 +127,7 @@ def build_lift_valve_df():
 def make_bv_ctx(mapping_xlsx):
     """Factory for a ProcessingContext over a ball-valve supplier sheet."""
     from component_creation.core.component_creation_core import ProcessingContext
+    from component_creation.core.run_context import RunContext
 
     def _make(short_name="SV", **kwargs):
         return ProcessingContext(
@@ -134,6 +135,7 @@ def make_bv_ctx(mapping_xlsx):
             mapping_path=mapping_xlsx,
             short_name=short_name,
             units=UNITS,
+            run=RunContext(units=UNITS),
         )
 
     return _make
@@ -157,8 +159,8 @@ def write_sheet(tmp_path):
 
 def run_process_ball_valve(ccc, ctx, part_name="Template"):
     part = FakePart(part_name, "BallValve")
-    ccc.UNITS = UNITS
-    ccc.doc_gtc = FakeDoc([part])
+    ctx.run.units = UNITS
+    ctx.run.doc_gtc = FakeDoc([part])
     ccc.process_ball_valve(part_name, "BallValve", PDM, ctx)
     return SimpleNamespace(part=part, written=part.attribute_values.written,
                            calls=part.attribute_values.copy_calls)
@@ -196,8 +198,9 @@ class TestAngleSheetRoutesToTheBallValveTemplate:
         NO/NC matrix lives in test_valve_logic.py.)
         """
         part = FakePart("Gain", "MathEquation")
-        ccc.doc_gtc = FakeDoc([part])
-        ccc.process_math_equation("Gain", "MathEquation", PDM, make_bv_ctx())
+        ctx = make_bv_ctx()
+        ctx.run.doc_gtc = FakeDoc([part])
+        ccc.process_math_equation("Gain", "MathEquation", PDM, ctx)
         assert part.attribute_values.written["EQUATION"][0] == "=open*90"
 
 
@@ -356,7 +359,7 @@ class TestFullStrokeAngleComesFromTheSheet:
             self, ccc, make_bv_ctx, short_name, no_nc, expected):
         ctx = make_bv_ctx(short_name=short_name, max_angle=60, no_nc=no_nc)
         part = FakePart("Gain", "MathEquation")
-        ccc.doc_gtc = FakeDoc([part])
+        ctx.run.doc_gtc = FakeDoc([part])
         ccc.process_math_equation("Gain", "MathEquation", PDM, ctx)
 
         assert part.attribute_values.written["EQUATION"][0] == expected
@@ -368,7 +371,7 @@ class TestFullStrokeAngleComesFromTheSheet:
         """
         ctx = make_bv_ctx(max_angle=90)
         part = FakePart("Gain", "MathEquation")
-        ccc.doc_gtc = FakeDoc([part])
+        ctx.run.doc_gtc = FakeDoc([part])
         ccc.process_math_equation("Gain", "MathEquation", PDM, ctx)
 
         assert part.attribute_values.written["EQUATION"][0] == "=open*90"
@@ -376,7 +379,7 @@ class TestFullStrokeAngleComesFromTheSheet:
     def test_a_fractional_angle_survives(self, ccc, make_bv_ctx):
         ctx = make_bv_ctx(max_angle=60.5)
         part = FakePart("Gain", "MathEquation")
-        ccc.doc_gtc = FakeDoc([part])
+        ctx.run.doc_gtc = FakeDoc([part])
         ccc.process_math_equation("Gain", "MathEquation", PDM, ctx)
 
         assert part.attribute_values.written["EQUATION"][0] == "=open*60.5"
@@ -390,7 +393,7 @@ class TestFullStrokeAngleComesFromTheSheet:
         run = run_process_ball_valve(ccc, ctx)
 
         part = FakePart("Gain", "MathEquation")
-        ccc.doc_gtc = FakeDoc([part])
+        ctx.run.doc_gtc = FakeDoc([part])
         ccc.process_math_equation("Gain", "MathEquation", PDM, ctx)
 
         assert run.written["THRANG"][0] == [60]
@@ -426,7 +429,7 @@ class TestSwitchTravelRateUsesTheSameAngle:
 
     def _run(self, ccc, ctx):
         switch = FakePart("Switch-1", "Switch")
-        ccc.doc_gtc = FakeDoc([switch, FakePart("Limiter-1", "Limiter")])
+        ctx.run.doc_gtc = FakeDoc([switch, FakePart("Limiter-1", "Limiter")])
         ccc.process_switch("Switch-1", "Switch", PDM, ctx)
         return switch.attribute_values.written
 
@@ -457,7 +460,7 @@ class TestSwitchTravelRateUsesTheSameAngle:
 
         written = self._run(ccc, ctx)
         gain = FakePart("Gain", "MathEquation")
-        ccc.doc_gtc = FakeDoc([gain])
+        ctx.run.doc_gtc = FakeDoc([gain])
         ccc.process_math_equation("Gain", "MathEquation", PDM, ctx)
 
         assert written["INPUT1"][0] == [pytest.approx(60.0)]     # 60° in 1 s
@@ -467,7 +470,7 @@ class TestSwitchTravelRateUsesTheSameAngle:
         """The value is °/s — keeping the seconds unit would still be wrong."""
         ctx = make_bv_ctx(max_angle=60)
         switch = FakePart("Switch-1", "Switch")
-        ccc.doc_gtc = FakeDoc([switch, FakePart("Limiter-1", "Limiter")])
+        ctx.run.doc_gtc = FakeDoc([switch, FakePart("Limiter-1", "Limiter")])
         ccc.process_switch("Switch-1", "Switch", PDM, ctx)
 
         _, units = switch.attribute_values.copy_calls[-1]

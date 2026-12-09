@@ -32,6 +32,7 @@ _PID_NUM     = "00"
 
 _PIPING_SW_EXE = r"C:/Program Files/SOLIDWORKS Corp/SOLIDWORKS/SLDWORKS.exe"
 _PIPING_PORT   = 25125
+_GT_VERSION    = "v2026"
 
 
 @dataclass
@@ -43,6 +44,8 @@ class Settings:
     glx_eol:               str = _GLX_EOL
     port_ise:              int = _PORT_ISE
     port_post:             int = _PORT_POST
+    # GT-SUITE install sub-folder under GTIHOME that holds GTsuite/ext/gtsuite.jar
+    gt_version:            str = _GT_VERSION
     project_name:          str = _PROJECT
     pid_revision:          str = _PID_REV
     pid_number:            str = _PID_NUM
@@ -121,6 +124,7 @@ def load_settings(path: Path | str | None = None) -> Settings:
         glx_eol               = p.get("glx_eol",     _GLX_EOL),
         port_ise              = int(gt.get("port_ise",  _PORT_ISE)),
         port_post             = int(gt.get("port_post", _PORT_POST)),
+        gt_version            = str(gt.get("gt_version", _GT_VERSION)).strip() or _GT_VERSION,
         project_name          = pr.get("name",         _PROJECT),
         pid_revision          = pr.get("pid_revision", _PID_REV),
         pid_number            = pr.get("pid_number",   _PID_NUM),

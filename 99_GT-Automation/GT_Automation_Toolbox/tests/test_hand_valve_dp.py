@@ -113,6 +113,7 @@ def make_h_ctx(mapping_xlsx):
     """A hand-valve context whose sheet carries the lift/Kv table."""
     import pandas as pd
     from component_creation.core.component_creation_core import ProcessingContext
+    from component_creation.core.run_context import RunContext
 
     def _make(short_name="H", kv=KVS, kv_header="Kv"):
         rows = [
@@ -129,15 +130,16 @@ def make_h_ctx(mapping_xlsx):
             [1.0, kv, None],
         ]
         return ProcessingContext(df=pd.DataFrame(rows), mapping_path=mapping_xlsx,
-                                 short_name=short_name, units=UNITS)
+                                 short_name=short_name, units=UNITS,
+                                 run=RunContext(units=UNITS))
 
     return _make
 
 
 def impose(ccc, ctx, part_name="Inlet"):
     part = FakePart(part_name, "Inlet")
-    ccc.UNITS = UNITS
-    ccc.doc_gtm = FakeDoc([part])
+    ctx.run.units = UNITS
+    ctx.run.doc_gtm = FakeDoc([part])
     ccc.process_boundary_flow(part_name, "Inlet", PDM, ctx)
     return part
 
@@ -236,8 +238,8 @@ class TestImposedInletFlow:
     def test_a_missing_part_is_survivable(self, ccc, make_h_ctx):
         ctx = make_h_ctx()
         ctx.ploss_data = {"USER2": [0.0, KVS]}
-        ccc.UNITS = UNITS
-        ccc.doc_gtm = FakeDoc([])
+        ctx.run.units = UNITS
+        ctx.run.doc_gtm = FakeDoc([])
         ccc.process_boundary_flow("Inlet", "Inlet", PDM, ctx)   # must not raise
 
     def test_it_is_registered_for_the_inlet_object(self, ccc):

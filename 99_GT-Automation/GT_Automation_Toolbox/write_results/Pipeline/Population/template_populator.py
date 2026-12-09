@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 import traceback
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -18,7 +17,7 @@ from write_results.Pipeline.Population.sensor_populator import populate_sensor
 from write_results.Pipeline.Population.he_populator import is_he_component, populate_he
 from write_results.Pipeline.Population.reactor_populator import is_reactor
 from write_results.Pipeline.Population.heater_populator import populate_heater, is_heater
-from write_results.Pipeline.Population.sheet_helpers import write_number
+from write_results.Pipeline.Population.sheet_helpers import header_key, write_label_values
 from write_results.Pipeline.Population.units import header_problem
 from write_results.Pipeline import soc
 from write_results.Pipeline.Population.compressor_populator import populate_compressor, is_compressor
@@ -37,20 +36,6 @@ def _diag_enabled(explicit: Optional[bool]) -> bool:
     if explicit is not None:
         return bool(explicit)
     return os.environ.get("POPULATOR_DIAG", "1") in ("1", "true", "True")
-
-
-# ===============================================================
-# Header normalization
-# ===============================================================
-def normalize_header(text: str) -> str:
-    s = str(text or "").strip().lower()
-    s = re.sub(r"\[[^\]]*\]", "", s)
-    s = re.sub(r"\s+", " ", s)
-    return s.strip()
-
-
-def normalize_op_var(text: str) -> str:
-    return normalize_header(text)
 
 
 # ===============================================================
@@ -154,7 +139,7 @@ def map_horizontal_headers(ws, plot_labels: List[str], *, diag=False, issues=Non
             c += 1
             continue
 
-        h_norm = normalize_op_var(hdr)
+        h_norm = header_key(hdr)
         mapped = VAR_TO_LABEL.get(h_norm)
         chosen = None
 
@@ -185,18 +170,6 @@ def map_horizontal_headers(ws, plot_labels: List[str], *, diag=False, issues=Non
         c += 1
 
     return col_map
-
-
-# ===============================================================
-# Δp calculator
-# ===============================================================
-def compute_dp(pin: Optional[float], pout: Optional[float]) -> Optional[float]:
-    try:
-        if pin is None or pout is None:
-            return None
-        return max(0.0, float(pin) - float(pout))
-    except Exception:
-        return None
 
 
 # ===============================================================
@@ -261,38 +234,48 @@ def format_mixture_str(
 
 
 # ===============================================================
+# Mixture column writer (heater, compressor, heat exchanger)
+# ===============================================================
+def write_mixture_columns(ws, case_by_state_op, comp_long, where, fluid_info) -> int:
+    """Write the composition string of every case into the sheet's mixture column(s).
+
+    One rule for the heater, compressor, heat exchanger and reactor: the column is found by
+    its header text (case- and space-insensitive "mixture", row 1, columns 3 onwards), the
+    row by (State, OperatingPoint) through the shared row index, the text is
+    `format_mixture_str(comp_long, case_key, where, fluid_info)`. A case without a
+    composition leaves its cell untouched. `case_by_state_op`: {(state, op): case_key}.
+    Returns the number of cells written."""
+    import re
+    from write_results.Pipeline.Population.sheet_helpers import op_row, op_row_index
+
+    cols = [c for c in range(3, (ws.max_column or 0) + 1)
+            if "mixture" in re.sub(r"\s+", " ", str(ws.cell(row=1, column=c).value or "")).lower()]
+    if not cols:
+        return 0
+    index = op_row_index(ws)
+    written = 0
+    for (state, op), case_key in case_by_state_op.items():
+        r = op_row(index, state, op)
+        if r is None:
+            continue
+        text = format_mixture_str(comp_long, case_key, where, fluid_info)
+        if not text:
+            continue
+        for c in cols:
+            ws.cell(row=r, column=c).value = text
+            written += 1
+    return written
+
+
+# ===============================================================
 # First page writer
 # ===============================================================
-def _norm_label(s: str) -> str:
-    s = (s or "").strip()
-    s = re.sub(r"\s+", " ", s)
-    return s.lower()
-
-
 def write_first_page(ws, triples: List[Tuple[str, Any, str]], *, diag=False):
-
+    """The first-page writer the populators share through `helpers`: see
+    `sheet_helpers.write_label_values`."""
     if diag:
         dbg(f"Writing first-page {len(triples)} entries")
-
-    name_to_row = {}
-    max_r = ws.max_row or 200
-
-    for r in range(1, max_r + 1):
-        key = ws.cell(row=r, column=1).value
-        if key is None:
-            continue
-        name_to_row[_norm_label(str(key))] = r
-
-    for (label, val, unit) in triples:
-        r = name_to_row.get(_norm_label(label))
-        if not r:
-            if diag:
-                dbg(f"[MISS] First page label not found: {label}")
-            continue
-
-        write_number(ws, r, 2, val)               # full precision, one decimal shown
-        ws.cell(row=r, column=3, value=unit)
-
+    write_label_values(ws, triples)
 
 
 # ===============================================================
@@ -338,8 +321,6 @@ def populate_templates_from_memory(
     current = {"list": []}
 
     helpers = {
-        "normalize_header": normalize_header,
-        "normalize_op_var": normalize_op_var,
         "issues": current,
     
         # ✅ FIX: match populator contract exactly
@@ -350,7 +331,7 @@ def populate_templates_from_memory(
     
         "parse_case_label": parse_case_label,
         "format_mixture_str": format_mixture_str,
-        "compute_dp": compute_dp,
+        "write_mixture_columns": write_mixture_columns,
         "write_first_page": write_first_page,
     }
 
@@ -430,6 +411,7 @@ def populate_templates_from_memory(
                 project=project,
                 pid_revision=pid_revision,
                 pid_number=pid_number,
+                fluid_info_by_component_and_case=fluid_info_by_component_and_case,
             )
 
         elif is_rx:
@@ -459,6 +441,7 @@ def populate_templates_from_memory(
                 helpers=helpers,
                 diag=_diag,
                 fluid_name_map=fluid_name_map,
+                fluid_info_by_component_and_case=fluid_info_by_component_and_case,
             )
             
         
@@ -473,6 +456,7 @@ def populate_templates_from_memory(
                 helpers=helpers,
                 diag=_diag,
                 fluid_name_map=fluid_name_map,
+                fluid_info_by_component_and_case=fluid_info_by_component_and_case,
             )
 
 

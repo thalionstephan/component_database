@@ -52,9 +52,8 @@ if before:
     rec('abort', reason=f'port {PORT} is not free: {before}')
     sys.exit(2)
 
-jar = os.path.join(os.environ['GTIHOME'], 'v2026', 'GTsuite', 'ext', 'gtsuite.jar')
-sys.path.append(jar)
-from gtisoft.core.application import Application                       # noqa: E402
+from toolbox.gt_session import load_gt_api                              # noqa: E402
+Application = load_gt_api()
 
 def java_pids():
     out = subprocess.run(['tasklist', '/FI', 'IMAGENAME eq java.exe', '/NH', '/FO', 'CSV'], capture_output=True, text=True).stdout

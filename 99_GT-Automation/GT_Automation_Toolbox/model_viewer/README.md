@@ -14,15 +14,16 @@ toolbox root), or the "Model Viewer" tab of the toolbox.
 | `core/dat_layout.py` (stdlib, no Tk) | `read_layout(dat_path) -> ModelLayout` (`parts`, `links`, `containers`, `ports`, `constants`, `cases`, `circuits`, `problems`; methods `parts_in`, `links_in`, `children`, `links_of`); dataclasses `Box`, `Param`, `Part`, `Link`, `BoundaryPort`, `Container`, `CaseSetup`; `GRID_PX = 20`, `SIZE_PX = 10`. Raises `FileNotFoundError`, or `ValueError` without a PartsList; malformed lines go to `problems`. |
 | `core/results.py` | `ModelResults(glx_path, part_names, cache_dir=None, keep=True)` (context manager): `cases()`, `case_results(part)`, `signal_names(part)`, `series(part, name, case)`, `has_results(part)`, `skipped`, `close()`. Also `unit_text`, `unit_category`, `EXCLUDED_NAMES`, `CaseInfo`, `ResultValue`. |
 | `core/discovery.py` (stdlib) | `find_models(root, cancel=None) -> list[ModelEntry]`, `glx_for_dat(dat) -> Path | None`. |
-| `core/gt_units.py` | `UNITS = {unit id: (unit name, category name)}`, 753 ids; Python so the whitelist-tracked repository carries it. |
+| `core/gt_units.py` | Re-export of `toolbox/gt_units.py` (`UNITS = {unit id: (unit name, category name)}`, 753 ids; Python so the whitelist-tracked repository carries it). |
 | `gui/viewer_window.py` | `open_viewer(master, dat_path, glx_path=None, cache_dir=None, keep=True) -> tk.Toplevel`. Classes `ResultsWorker`, `MapCanvas`, `PlotArea`, `SidePanel`, `ViewerWindow`. |
 | `gui/symbols.py` | `symbol_for(template) -> Symbol(kind, category, glyph)`, `draw_symbol(canvas, symbol, x0, y0, x1, y1, tags, scale)`, `draw_legend_swatch`, `CATEGORY_ORDER`, `CATEGORY_COLOURS` (outline, fill), `LEGEND_SAMPLES`. Own vector symbols by GT template name: exact name, then rules (Check → check valve, HeatExchanger/`Hx…Main|Secondary`/MatrixHx → heat exchanger, Pipe/FlowSplit/Boundary/… prefixes, *Valve*, Throttle, Orifice, heat, compressor/turbine), else generic. Template names verified in GT 2026 `templates.json` (WP-MV2). |
+| `gui/palette.py` | The one diagram palette (colours, fonts, selection `#1565C0`, D-RF-5), built on `gui/style.py`; `symbols.py` and `viewer_window.py` take their colours from it. |
 | `__main__.py` | The standalone launcher. |
 | `../gui/tabs/model_viewer_tab.py` | `ModelViewerTab(master, app)`, `resolve_pair(path) -> (dat, glx | None)`. |
 
-Reused, never edited here: `write_results/Pipeline/Results_Extraction/glx_sqlite.py`
-(`open_glx`, `GlxDb`, `UNIT_NAMES`, `TimeSeries`) and `sensor_topology.py` (`_read_text`,
-`dat_for_glx`).
+Reused, never edited here: `toolbox/glx_db.py` (`open_glx`, `GlxDb`, `UNIT_NAMES`, `TimeSeries`;
+`write_results/Pipeline/Results_Extraction/glx_sqlite.py` re-exports it), `toolbox/gt_files.py`
+(`find_files`, `DEFAULT_PRUNE`) `toolbox/gt_dat.py` (the `.dat` parser) and `sensor_topology.py` (`dat_for_glx`, used by the tab).
 
 ## `.dat` facts the parser relies on
 
@@ -89,8 +90,9 @@ Not in the file and so not drawn exactly: port positions. Wires attach at the bo
 
 ## Units
 
-`results.unit_text(id)`: `glx_sqlite.UNIT_NAMES` first (keeps "°C" for 34), then
-`core/gt_units.py` (753 ids, copied from GT 2026 `units.json`), else the id as text.
+`results.unit_text(id)` is `toolbox.gt_units.unit_text`: the toolbox spelling table `UNIT_NAMES`
+first (keeps "°C" for 34), then GT's 753 ids (`toolbox/gt_units.py`, copied from GT 2026
+`units.json`; `core/gt_units.py` re-exports them), else the id as text.
 `unit_category(id)` gives the GT category name or `""`. The runtime never reads the GT
 install.
 

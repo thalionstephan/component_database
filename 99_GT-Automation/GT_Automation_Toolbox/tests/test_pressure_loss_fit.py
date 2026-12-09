@@ -171,7 +171,6 @@ def flow_unit(ccc, book, mapping, short_name="FT"):
 
 
 def run_comparison(ccc, book, ploss, short_name="FT", results=None, mapping=None):
-    ccc.UNITS = UNITS
     return ccc.calculate_KVs_from_pressure_loss(
         results if results is not None else make_results(),
         PDM, book, mapping, short_name, ploss)

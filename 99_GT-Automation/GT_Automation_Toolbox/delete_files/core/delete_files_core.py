@@ -1,5 +1,7 @@
 import os
 
+from toolbox.gt_files import find_files as _find_files
+
 
 def find_files(root_folder, extensions):
     """
@@ -18,21 +20,7 @@ def find_files(root_folder, extensions):
         List of matching file paths.
     """
 
-    files_found = []
-
-    for root, dirs, files in os.walk(root_folder):
-
-        for file in files:
-
-            if any(
-                file.lower().endswith(ext.lower())
-                for ext in extensions
-            ):
-                files_found.append(
-                    os.path.join(root, file)
-                )
-
-    return files_found
+    return _find_files(root_folder, extensions)
 
 
 def summarize_by_extension(files, extensions):

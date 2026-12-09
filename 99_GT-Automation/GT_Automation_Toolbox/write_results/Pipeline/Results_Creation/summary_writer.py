@@ -71,6 +71,10 @@ class SummaryWriter:
         # [{"file","sensor","reason","detail"}]; shown as its own section in the
         # diagnostics file and counted in the summary JSON.
         self.missing_sensors: List[Dict[str, Any]] = []
+        # [{"component","case","value"}]: every pressure drop below zero that was written
+        # (D-RF-3). The value is written as the model delivered it; this is the list that
+        # says so. Own heading in the diagnostics file, counted in the summary JSON.
+        self.negative_pressure_drops: List[Dict[str, Any]] = []
 
     # ----------------------------------------------------------
     # Failure & diagnostic collection
@@ -115,6 +119,28 @@ class SummaryWriter:
         dbg(f"EMPTY GLX PART DETECTED: {part}")
         traceback.print_stack(limit=3)
         self.empty_parts.append(part)
+
+    def add_negative_pressure_drops(self, issues) -> None:
+        """Take the `(component, "negdp|<case>|<value>")` entries out of the population issues
+        (`sheet_helpers.report_negative_drop` makes them) and keep them as
+        `negative_pressure_drops`. Any other entry is left to the caller. Repeats are kept
+        once."""
+        seen = {(d["component"], d["case"], d["value"]) for d in self.negative_pressure_drops}
+        for component, reason in issues or ():
+            kind, _, rest = str(reason).partition("|")
+            if kind != "negdp":
+                continue
+            case, _, value = rest.rpartition("|")
+            try:
+                number = float(value)
+            except ValueError:
+                continue
+            key = (component, case, number)
+            if key in seen:
+                continue
+            seen.add(key)
+            self.negative_pressure_drops.append(
+                {"component": component, "case": case, "value": number})
 
     def add_summary_field(self, key: str, value: Any):
         dbg(f"SUMMARY FIELD: {key} = {value}")
@@ -177,6 +203,10 @@ class SummaryWriter:
                 for m in self.missing_sensors:
                     f.write(f"{m.get('sensor','')} [{m.get('file','')}] "
                             f"{m.get('reason','')}: {m.get('detail','')}\n")
+            if self.negative_pressure_drops:
+                f.write(f"\n# Negative pressure drops ({len(self.negative_pressure_drops)}):\n")
+                for d in self.negative_pressure_drops:
+                    f.write(f"{d.get('component','')} {d.get('case','')}: {d.get('value')} bar\n")
 
         size = out_path.stat().st_size
         dbg(f"DIAGNOSTICS TXT written (size={size} bytes)")
@@ -191,6 +221,9 @@ class SummaryWriter:
         if self.missing_sensors:
             self.extra_summary["missing_sensors"] = list(self.missing_sensors)
             self.extra_summary["missing_sensors_count"] = len(self.missing_sensors)
+        if self.negative_pressure_drops:
+            self.extra_summary["negative_pressure_drops"] = list(self.negative_pressure_drops)
+            self.extra_summary["negative_pressure_drops_count"] = len(self.negative_pressure_drops)
 
         dbg(f"Writing JSON: {out_path}")
         dbg(f"Contents: {self.extra_summary}")

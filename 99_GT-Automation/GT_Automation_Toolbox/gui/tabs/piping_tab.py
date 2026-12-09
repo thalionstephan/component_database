@@ -7,17 +7,17 @@ Workflow modes (controlled by checkboxes):
   Combined        — Build then Automation in one run
 
 All SolidWorks selection prompts and port-description inputs are shown as
-modal dialogs scheduled on the main thread, so the GUI stays responsive
+modal dialogs run on the main thread (UiQueue.call), so the GUI stays responsive
 while the worker thread is blocked waiting for the user.
 """
 from __future__ import annotations
 
 import logging
-import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from gui import style
+from gui.runner import TaskRunner
 
 logger = logging.getLogger(__name__)
 
@@ -54,8 +54,8 @@ class PipingTab(ttk.Frame):
         self.columnconfigure(0, weight=1)
 
         # ---- Workflow selection ----------------------------------------
-        wf = style.section(self, " Workflow ")
-        wf.grid(row=0, column=0, sticky="ew", padx=10, pady=8)
+        wf = style.section(self, "Workflow")
+        wf.grid(row=0, column=0, sticky="ew", padx=style.SECTION_PAD, pady=style.SECTION_PAD)
 
         self._do_build = tk.BooleanVar(value=True)
         self._do_auto  = tk.BooleanVar(value=False)
@@ -70,33 +70,31 @@ class PipingTab(ttk.Frame):
         ).grid(row=1, column=0, columnspan=3, sticky="w")
         style.hint_label(
             wf, "Both checked → combined workflow: Build then Automation",
-        ).grid(row=2, column=0, columnspan=3, sticky="w", pady=(2, 0))
+        ).grid(row=2, column=0, columnspan=3, sticky="w", pady=(style.PAD_Y // 2, 0))
 
         # ---- Build section --------------------------------------------
-        bf = style.section(self, " Build: SolidWorks → YAML ")
-        bf.grid(row=1, column=0, sticky="ew", padx=10, pady=4)
+        bf = style.section(self, "Build: SolidWorks → YAML")
+        bf.grid(row=1, column=0, sticky="ew", padx=style.SECTION_PAD, pady=style.PAD_Y)
 
         self._sw_exe = ttk.Entry(bf)
         self._sw_exe.insert(0, s.piping_sw_exe)
         style.form_row(
             bf, 0, "SolidWorks executable", self._sw_exe,
-            browse=lambda: self._browse_file(
-                self._sw_exe, [("Executable", "*.exe"), ("All", "*.*")]
-            ),
+            browse="open", filetypes=[("Executable", "*.exe"), ("All", "*.*")],
         )
 
         self._yaml_out_dir = ttk.Entry(bf)
         self._yaml_out_dir.insert(0, s.piping_output_dir)
         style.form_row(
             bf, 1, "YAML output dir", self._yaml_out_dir,
-            browse=lambda: self._browse_folder(self._yaml_out_dir),
+            browse="dir",
         )
         # Entries and Browse buttons that grey out with the section.
         self._build_widgets: list = self._switchable(bf)
 
         # ---- Automation section ---------------------------------------
-        af = style.section(self, " Automation: YAML → GT-SUITE GTSUB ")
-        af.grid(row=2, column=0, sticky="ew", padx=10, pady=4)
+        af = style.section(self, "Automation: YAML → GT-SUITE GTSUB")
+        af.grid(row=2, column=0, sticky="ew", padx=style.SECTION_PAD, pady=style.PAD_Y)
 
         def _entry(value=""):
             e = ttk.Entry(af)
@@ -105,16 +103,11 @@ class PipingTab(ttk.Frame):
             return e
 
         def _file_row(row, label, entry, filetypes):
-            style.form_row(
-                af, row, label, entry,
-                browse=lambda: self._browse_file(entry, filetypes),
-            )
+            style.form_row(af, row, label, entry, browse="open", filetypes=filetypes)
 
         # GT port (short field, does not stretch)
         self._port = _entry(str(s.piping_port))
-        self._port.config(width=10)
-        style.form_row(af, 0, "GT port", self._port)
-        self._port.grid_configure(sticky="w")
+        style.form_row(af, 0, "GT port", self._port, width=10)
 
         self._yaml_file = _entry()
         _file_row(1, "YAML file", self._yaml_file,
@@ -122,9 +115,7 @@ class PipingTab(ttk.Frame):
 
         # System prefix (short field)
         self._prefix = _entry()
-        self._prefix.config(width=20)
-        style.form_row(af, 2, "System prefix", self._prefix)
-        self._prefix.grid_configure(sticky="w")
+        style.form_row(af, 2, "System prefix", self._prefix, width=20)
 
         # Fluid state (Combobox: state managed separately in _update_state)
         self._fluid = ttk.Combobox(
@@ -149,22 +140,24 @@ class PipingTab(ttk.Frame):
         self._output_gtsub = _entry()
         style.form_row(
             af, 7, "Output GTSUB", self._output_gtsub,
-            browse=lambda: self._browse_save_file(
-                self._output_gtsub, [("GTSUB", "*.gtsub")]
-            ),
+            browse="save", filetypes=[("GTSUB", "*.gtsub")],
         )
         self._auto_widgets: list = self._switchable(af)
 
         # ---- Progress + status ----------------------------------------
         status_frame, self._progress, self._status = style.status_row(self)
-        status_frame.grid(row=3, column=0, sticky="ew", padx=10, pady=8)
+        status_frame.grid(row=3, column=0, sticky="ew", padx=style.SECTION_PAD, pady=style.SECTION_PAD)
 
         # ---- Buttons --------------------------------------------------
         self._run_btn = style.primary_button(self, "Run", self._start)
         cancel_btn = style.secondary_button(self, "Cancel", self._app.cancel)
         bar = style.action_bar(self, self._run_btn, cancel_btn)
-        bar.grid(row=4, column=0, sticky="w", padx=10, pady=8)
+        bar.grid(row=4, column=0, sticky="w", padx=style.SECTION_PAD, pady=style.SECTION_PAD)
 
+        self._runner = TaskRunner(
+            self._app, self._progress, self._status, self._run_btn,
+            name="Piping workflow",
+        )
         self._update_state()
 
     @staticmethod
@@ -185,14 +178,8 @@ class PipingTab(ttk.Frame):
         do_build = self._do_build.get()
         do_auto  = self._do_auto.get()
 
-        build_state = "normal" if do_build else "disabled"
-        for w in self._build_widgets:
-            w.configure(state=build_state)
-
-        auto_state = "normal" if do_auto else "disabled"
-        for w in self._auto_widgets:
-            w.configure(state=auto_state)
-        self._fluid.configure(state="readonly" if do_auto else "disabled")
+        style.set_enabled(self._build_widgets, do_build)
+        style.set_enabled(self._auto_widgets + [self._fluid], do_auto)
 
         run_state = "normal" if (do_build or do_auto) else "disabled"
         self._run_btn.configure(state=run_state)
@@ -202,26 +189,40 @@ class PipingTab(ttk.Frame):
     # ------------------------------------------------------------------
 
     def _start(self) -> None:
-        if self._app.is_running():
-            messagebox.showwarning("Warning", "Another process is already running!")
+        if self._runner.busy():
             return
-        self._app.start_run()
-        self._progress["value"] = 0
-        self._status.config(text="Starting...")
-        self._run_btn.config(state="disabled")
-        threading.Thread(target=self._run, daemon=True).start()
-
-    def _run(self) -> None:
-        reporter = self._app.make_reporter(self._progress, self._status)
+        # Every value the run needs is read here, on the main thread.
+        do_build = self._do_build.get()
+        do_auto = self._do_auto.get()
+        yaml_out_dir = self._yaml_out_dir.get()
+        sw_exe = self._sw_exe.get().strip() or None
+        yaml_file = self._yaml_file.get()
+        port_text = self._port.get()
+        prefix = self._prefix.get()
+        fluid = self._fluid.get()
+        template_gtsub = self._template_gtsub.get()
+        component_lib = self._component_lib.get()
+        fluid_lib = self._fluid_lib.get()
+        output_gtsub = self._output_gtsub.get()
         try:
-            do_build = self._do_build.get()
-            do_auto  = self._do_auto.get()
+            port = int(port_text)
+        except ValueError:
+            messagebox.showerror(
+                "Invalid input", f"Port must be a whole number: {port_text!r}"
+            )
+            return
 
+        def fill_yaml_entry(path: str) -> None:
+            self._yaml_file.delete(0, tk.END)
+            self._yaml_file.insert(0, path)
+
+        def work(reporter):
             from piping_creation.core.orchestrator import PipingOrchestrator  # noqa: PLC0415
 
             orchestrator = PipingOrchestrator(
                 ask_string_cb         = self._make_ask_string_cb(),
                 wait_for_selection_cb = self._make_wait_for_selection_cb(),
+                select_file_cb        = self._make_select_file_cb(),
             )
 
             yaml_path: str | None = None
@@ -230,74 +231,51 @@ class PipingTab(ttk.Frame):
 
             if do_build:
                 reporter.update(step, total_steps, "Running SolidWorks blueprint extraction...")
-                yaml_path = orchestrator.run_build(
-                    self._yaml_out_dir.get(), self._sw_exe.get().strip() or None
-                )
+                yaml_path = orchestrator.run_build(yaml_out_dir, sw_exe)
                 step += 1
                 # Auto-fill the YAML file entry for the automation section
                 if yaml_path:
-                    path_copy = yaml_path
-
-                    def _fill_yaml_entry(p=path_copy):
-                        self._yaml_file.delete(0, tk.END)
-                        self._yaml_file.insert(0, p)
-
-                    self._app.root.after(0, _fill_yaml_entry)
+                    self._app.ui.post(lambda p=yaml_path: fill_yaml_entry(p))
                 reporter.update(step, total_steps, "Blueprint created.")
 
             if do_auto:
                 reporter.update(step, total_steps, "Running GT-SUITE automation...")
                 if yaml_path is None:
-                    yaml_path = self._yaml_file.get()
-
-                try:
-                    port = int(self._port.get())
-                except ValueError:
-                    port = 25125
-
+                    yaml_path = yaml_file
                 orchestrator.run_automation(
                     port           = port,
                     yaml_path      = yaml_path,
-                    prefix         = self._prefix.get(),
-                    fluid_state    = self._fluid.get(),
-                    template_gtsub = self._template_gtsub.get(),
-                    component_lib  = self._component_lib.get(),
-                    fluid_lib      = self._fluid_lib.get(),
-                    output_path    = self._output_gtsub.get(),
+                    prefix         = prefix,
+                    fluid_state    = fluid,
+                    template_gtsub = template_gtsub,
+                    component_lib  = component_lib,
+                    fluid_lib      = fluid_lib,
+                    output_path    = output_gtsub,
                 )
                 step += 1
                 reporter.update(step, total_steps, "GT-SUITE model created.")
 
+        def done(_) -> None:
             messagebox.showinfo("Done", "Piping workflow completed successfully!")
+            self._update_state()
 
-        except Exception as exc:
-            logger.exception("Piping workflow failed")
+        def on_error(exc: BaseException) -> None:
             messagebox.showerror("Error", str(exc))
-        finally:
-            self._app.finish_run()
-            self._app.root.after(0, self._update_state)
+            self._update_state()
+
+        def on_cancelled(_exc: BaseException) -> None:
+            messagebox.showinfo("Cancelled", "Piping workflow cancelled by user.")
+            self._update_state()
+
+        self._runner.launch(work, done, on_cancelled=on_cancelled, on_error=on_error)
 
     # ------------------------------------------------------------------
     # Thread-safe dialog helpers
     # ------------------------------------------------------------------
 
     def _dialog_from_thread(self, dialog_fn):
-        """
-        Schedule dialog_fn on the main thread, block the worker until it returns,
-        and pass back the result.
-        """
-        result: list = [None]
-        event = threading.Event()
-
-        def on_main():
-            try:
-                result[0] = dialog_fn()
-            finally:
-                event.set()
-
-        self._app.root.after(0, on_main)
-        event.wait()
-        return result[0]
+        """Run dialog_fn on the main thread, block the worker, return its result."""
+        return self._app.ui.call(dialog_fn)
 
     def _make_ask_string_cb(self):
         """
@@ -318,6 +296,24 @@ class PipingTab(ttk.Frame):
 
         return ask
 
+    def _make_select_file_cb(self):
+        """
+        Returns a callable that asks for a component file on the main thread.
+        Used by the Automation step for a blueprint entry without 'file_path'.
+        """
+
+        def select(title: str) -> str:
+            path = self._dialog_from_thread(
+                lambda: filedialog.askopenfilename(
+                    title=title,
+                    filetypes=[("GT component", "*.gtc *.gtsub"), ("All files", "*.*")],
+                    parent=self._app.root,
+                )
+            )
+            return path or ""
+
+        return select
+
     def _make_wait_for_selection_cb(self):
         """
         Returns a callable that shows an information dialog on the main thread
@@ -335,28 +331,3 @@ class PipingTab(ttk.Frame):
             )
 
         return wait
-
-    # ------------------------------------------------------------------
-    # Browse helpers
-    # ------------------------------------------------------------------
-
-    def _browse_file(self, entry: tk.Entry, filetypes: list) -> None:
-        path = filedialog.askopenfilename(filetypes=filetypes)
-        if path:
-            entry.delete(0, tk.END)
-            entry.insert(0, path)
-
-    def _browse_save_file(self, entry: tk.Entry, filetypes: list) -> None:
-        path = filedialog.asksaveasfilename(
-            filetypes=filetypes,
-            defaultextension=filetypes[0][1].lstrip("*"),
-        )
-        if path:
-            entry.delete(0, tk.END)
-            entry.insert(0, path)
-
-    def _browse_folder(self, entry: tk.Entry) -> None:
-        path = filedialog.askdirectory()
-        if path:
-            entry.delete(0, tk.END)
-            entry.insert(0, path)

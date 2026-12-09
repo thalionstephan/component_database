@@ -105,26 +105,20 @@ class App:
                                 ui_queue=self.ui)
 
     def show_result_window(self, title: str, results: list) -> None:
-        win = tk.Toplevel(self.root)
-        win.title(title)
-        win.geometry("950x500")
+        """Main thread only (it creates a window)."""
+        def rows():
+            for r in results:
+                # `is not None`, not `or`: a genuine 0.0 % result is falsy and
+                # would otherwise fall through to `status` and render as blank -
+                # the best possible outcome shown as if nothing had been measured.
+                result = r.get("error")
+                if result is None:
+                    result = r.get("status")
+                yield (r.get("supplier"), r.get("pdm"), r.get("component"), result)
 
-        cols = ("Supplier", "PDM", "Component", "Result")
-        tree = ttk.Treeview(win, columns=cols, show="headings")
-        for c in cols:
-            tree.heading(c, text=c)
-            tree.column(c, width=200)
-        for r in results:
-            # `is not None`, not `or`: a genuine 0.0 % result is falsy and
-            # would otherwise fall through to `status` and render as blank -
-            # the best possible outcome shown as if nothing had been measured.
-            result = r.get("error")
-            if result is None:
-                result = r.get("status")
-            tree.insert("", "end", values=(
-                r.get("supplier"), r.get("pdm"), r.get("component"), result,
-            ))
-        tree.pack(fill="both", expand=True)
+        style.table_window(self.root, title,
+                           [("Supplier", 200), ("PDM", 200), ("Component", 200), ("Result", 200)],
+                           rows())
 
     # ------------------------------------------------------------------
 

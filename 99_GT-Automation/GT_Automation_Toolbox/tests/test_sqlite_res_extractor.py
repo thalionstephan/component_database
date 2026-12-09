@@ -305,10 +305,10 @@ class TestBuildBlock:
     def _block(self, entries, **kw):
         return sx.build_block("Res-P", "P", entries, source_file=None, resolved_via="top_level", **kw)
 
-    def test_first_signal_with_the_same_parameter_wins(self):
+    def test_first_signal_keeps_the_quantity_key_and_a_later_one_its_label(self):
         blk = self._block([("Pressure_bar", "bar", {"BoL_100": 2.0}),
                            ("PressureDrop_bar", "bar", {"BoL_100": 0.3})])
-        assert list(blk["cases"]["BoL_100"][""]) == ["pressure"]
+        assert list(blk["cases"]["BoL_100"][""]) == ["pressure", "PressureDrop_bar"]
         assert blk["cases"]["BoL_100"][""]["pressure"]["signal"] == "Pressure_bar"
 
     def test_unit_mismatch_withholds_values_and_records_the_issue(self):
@@ -329,7 +329,7 @@ class TestBuildBlock:
         assert sx._UNIT_SUFFIX_MAP == extractor._UNIT_SUFFIX_MAP
         assert sx.PARAM_BY_UNIT == extractor.PARAM_BY_UNIT
         assert sx._SPECIES_SET == {"H2Og", "CO2", "CO", "O2", "N2", "H2Ol", "MeOHl", "MeOHg", "CH4",
-                                   "CoolantWaterGlycol5050"}
+                                   "CoolantWaterGlycol5050", "H2"}
 
 
 class TestValveConnection:
@@ -433,3 +433,39 @@ class TestOnlyRealValvesAreLooked(object):
         assert seen["valve_parts_long"] == ["AS_AX_PV_201", "AS_AX_PV_202"]
         sq = real(db=db, parts=[], valve_parts_long=seen["valve_parts_long"], dat_path=dat)
         assert [v["valve"] for v in sq["valve_not_found"]] == ["AS_AX_PV_202"]
+
+
+class TestGtPostUsesTheSharedInterpreter:
+    """glx_res_extractor (GT-POST) and the SQLite backend both go through
+    result_interpreter.build_block: the same datasets give the same `cases`."""
+
+    def test_the_same_datasets_give_the_same_cases(self, extractor):
+        from write_results.Pipeline.Results_Extraction.result_interpreter import build_block
+
+        sets = [
+            ("Pressure_bar", [1, 2], [2.0, 2.5], "bar"),
+            ("PressureDrop_bar", [1, 2], [0.3, 0.4], "bar"),
+            ("Inlet_Mixture_N2_molefrac", [1, 2], [0.7, 0.68], ""),
+            ("Outlet_Mixture_N2_molefrac", [1, 2], [0.55, 0.53], ""),
+            ("Inlet_Mixture_H2_molefrac", [1, 2], [0.3, 0.32], ""),
+            ("Hot-Inlet_Temperature_C", [1, 2], [80.0, 81.0], "°C"),
+            ("Mass_kgh", [1, 1], [10.0, 99.0], "kg/h"),   # same case twice: first wins
+        ]
+        doc = FakeGlxDoc(["BoL_100", "EoL_100"], [FakePart("Res-P1", [
+            dataset(lbl, x, y, unit=u) for lbl, x, y, u in sets])])
+        glx = extractor.extract_res_results(doc=doc, parts=["Res-P1"])["data"]["Res-P1"]
+
+        cases = ["BoL_100", "EoL_100"]
+        entries = []
+        for lbl, x, y, u in sets:
+            values = {}
+            for xi, yi in zip(x, y):
+                values.setdefault(cases[xi - 1], yi)
+            entries.append((lbl, u, values, lbl.lower().split()[0]))
+        shared = build_block("Res-P1", "P1", entries, source_file=None, resolved_via="top_level")
+
+        assert glx["cases"] == shared["cases"]
+        assert glx["meta"]["plot_labels"] == shared["meta"]["plot_labels"]
+        assert glx["cases"]["BoL_100"]["species"]["Outlet_Mixture"]["N2"] == 0.55
+        assert glx["cases"]["BoL_100"]["species"]["Inlet_Mixture"]["H2"] == 0.3
+        assert glx["cases"]["BoL_100"][""]["mass"]["value"] == 10.0

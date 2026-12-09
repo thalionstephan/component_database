@@ -22,31 +22,15 @@ from typing import Optional
 
 from write_results.Pipeline.Population.pressure import is_absolute_pressure
 
-_CANONICAL = {
-    "c": "degC", "°c": "degC", "degc": "degC", "k": "K",
-    "bar": "bar", "barg": "barg", "bara": "bara", "mbar": "mbar",
-    "pa": "Pa", "kpa": "kPa", "mpa": "MPa",
-    "kg/h": "kg/h", "kg/s": "kg/s",
-    "m3/h": "m3/h", "m^3/h": "m3/h", "m³/h": "m3/h", "m3/s": "m3/s", "m^3/s": "m3/s",
-    "kg/m3": "kg/m3", "kg/m^3": "kg/m3", "kg/m³": "kg/m3",
-    "w": "W", "kw": "kW", "mw": "MW",
-    "j/(kgk)": "J/(kgK)", "j/kgk": "J/(kgK)", "j/kg-k": "J/(kgK)", "j/(kg-k)": "J/(kgK)",
-    "j/(kg·k)": "J/(kgK)", "j/kg·k": "J/(kgK)", "kj/(kgk)": "kJ/(kgK)",
-    "w/(mk)": "W/(mK)", "w/mk": "W/(mK)",
-    "mole fraction": "fraction", "molefraction": "fraction", "mol/mol": "fraction",
-    "fraction": "fraction", "molefrac": "fraction",
-}
+# The spelling table and `canonical` live in toolbox/units.py (WP-R4). The key "degC" is an
+# internal matching key; the text written for a temperature is "°C" (S-6).
+from toolbox.units import _CANONICAL, canonical  # noqa: F401
 
 # The unit a canonical label's trailing token stands for (`PressureInlet_bar` -> bar).
 _SUFFIX = {
     "c": "degC", "bar": "bar", "kgh": "kg/h", "m3h": "m3/h", "kgm3": "kg/m3", "w": "W",
     "jkgk": "J/(kgK)", "molf": "fraction", "molefrac": "fraction", "molefraction": "fraction",
 }
-
-
-def canonical(text) -> Optional[str]:
-    key = re.sub(r"\s+", " ", str(text or "")).strip().lower()
-    return _CANONICAL.get(key)
 
 
 def bracket_unit(header) -> Optional[str]:

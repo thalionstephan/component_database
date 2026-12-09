@@ -77,7 +77,7 @@ class TestResolveNormallyOpenClose:
 
 def _run_math_equation(ccc, ctx, part_name="Gain-1"):
     part = FakePart(part_name, "MathEquation")
-    ccc.doc_gtc = FakeDoc([part])
+    ctx.run.doc_gtc = FakeDoc([part])
     ccc.process_math_equation(part_name, "MathEquation", "007.001.0001", ctx)
     written = part.attribute_values.written
     return part, (written["EQUATION"][0] if "EQUATION" in written else None)
@@ -132,9 +132,9 @@ class TestGainEquation:
     def test_lift_branch_sets_case_setup_parameter(self, ccc, make_ctx):
         ctx = make_ctx("PV", self.LIFT_ROWS + [("Normally Open/Close", "NC", None)])
         part = FakePart("Gain-1", "MathEquation")
-        ccc.doc_gtc = FakeDoc([part])
+        ctx.run.doc_gtc = FakeDoc([part])
         ccc.process_math_equation("Gain-1", "MathEquation", "007.001.0001", ctx)
-        assert ccc.doc_gtc.case_setup.parameters["Lift"][0] == 12.0
+        assert ctx.run.doc_gtc.case_setup.parameters["Lift"][0] == 12.0
 
     def test_ball_valve_branch_does_not_need_lift(self, ccc, make_ctx):
         """A ball-valve-realized valve has no 'Max. valve lift' value at all."""
@@ -194,7 +194,7 @@ class TestSignalGeneratorNamxyt:
 
     def _run(self, ccc, ctx):
         part = FakePart("SignalGenerator-1", "SignalGenerator")
-        ccc.doc_gtm = FakeDoc([part], list(OPENING_TIME_TABLES))
+        ctx.run.doc_gtm = FakeDoc([part], list(OPENING_TIME_TABLES))
         ccc.process_signal_generator(
             "SignalGenerator-1", "SignalGenerator", "007.001.0001", ctx
         )
@@ -212,7 +212,7 @@ class TestSignalGeneratorNamxyt:
     def test_operates_on_the_gtm_document(self, ccc, make_ctx):
         """The SignalGenerator only exists in the standalone GTM, not the GTC."""
         ctx = make_ctx("PV", [("Normally Open/Close", "NO", None)])
-        ccc.doc_gtc = FakeDoc([])          # deliberately empty
+        ctx.run.doc_gtc = FakeDoc([])          # deliberately empty
         assert self._run(ccc, ctx) == "ValveOpeningTime-NO"
 
     def test_non_valve_component_is_ignored(self, ccc, make_ctx):
@@ -235,7 +235,7 @@ class TestSwitchTravelRate:
 
     def _run(self, ccc, ctx, extra_parts):
         switch = FakePart("Switch-1", "Switch")
-        ccc.doc_gtc = FakeDoc([switch] + extra_parts)
+        ctx.run.doc_gtc = FakeDoc([switch] + extra_parts)
         ccc.process_switch("Switch-1", "Switch", "007.001.0001", ctx)
         return switch
 
@@ -315,7 +315,7 @@ class TestSignalGeneratorConstant:
 
     def _run(self, ccc, ctx, objects=()):
         part = FakePart("SignalGenerator", "SignalGenerator")
-        ccc.doc_gtm = FakeDoc([part], list(objects))
+        ctx.run.doc_gtm = FakeDoc([part], list(objects))
         ccc.process_signal_generator(
             "SignalGenerator", "SignalGenerator", "2297", ctx
         )

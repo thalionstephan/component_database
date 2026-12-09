@@ -47,12 +47,14 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from write_results.Pipeline.Results_Extraction.glx_sensor_timeseries_extractor import (
     _case_matches_filter,
 )
+from toolbox.glx_db import case_labels
 from write_results.Pipeline.Results_Extraction.glx_sqlite import unit_name
 from write_results.Pipeline.Results_Extraction.sensor_topology import (
-    Sensor, SensorMap, SensedSignal, _parse, _read_text, parse_sensor_name,
+    Sensor, SensorMap, SensedSignal, parse_sensor_name,
 )
+from toolbox.gt_dat import DatModel
 from write_results.Pipeline.Results_Extraction.sqlite_res_extractor import (
-    build_block, map_case_label,
+    build_block,
 )
 
 logger = logging.getLogger(__name__)
@@ -195,41 +197,29 @@ def _match(sensor_map: SensorMap, name: str, short: str):
 
 
 class _Dat:
-    """What the `.dat` adds to the map: connection ports and the SensorConn user unit."""
+    """What the `.dat` adds to the map: connection ports and the SensorConn user unit.
 
-    def __init__(self, path: str):
+    A thin view over a `DatModel`: give it the model (nothing is read again) or a path
+    (read here once). An unreadable file leaves `error` set and every lookup empty."""
+
+    def __init__(self, src):
+        self.model: Optional[DatModel] = None
         self.items: Dict[str, Any] = {}
         self.error = ""
         try:
-            self.items, _ = _parse(_read_text(Path(path)))
+            self.model = src if isinstance(src, DatModel) else DatModel.load(Path(src))
+            self.items = self.model.items
         except (OSError, TypeError, ValueError) as exc:
             self.error = f"{type(exc).__name__}: {exc}"
 
     def user_unit(self, conn_id: str) -> Optional[int]:
-        it = self.items.get(conn_id)
-        m = re.search(r"unitUsr1=(\d+)", it.attrs) if it is not None else None
-        return int(m.group(1)) if m else None
-
-    def template_of(self, name: str) -> str:
-        """The template of the part called `name` in the .dat ('' if unknown)."""
-        for it in self.items.values():
-            if it.name == name and not it.from_id:
-                return it.template
-        return ""
+        return self.model.user_unit(conn_id) if self.model is not None else None
 
     def conn_ends(self, conn_id: str):
         """((upstream part name, template, end), (downstream part name, template, end)) of
         a connection; an end is 'l'/'r' (the pipe-like end it touches) or None; None when
         the connection is not in the .dat."""
-        it = self.items.get(conn_id)
-        if it is None:
-            return None
-        end = {"1": "l", "2": "r"}
-
-        def side(pid, port):
-            p = self.items.get(pid)
-            return (p.name, p.template, end.get(port)) if p is not None else ("", "", None)
-        return side(it.from_id, it.from_port), side(it.to_id, it.to_port)
+        return self.model.conn_ends(conn_id) if self.model is not None else None
 
 
 @dataclass
@@ -411,7 +401,10 @@ def _unit_checks(sensor: Sensor, stype: str, dat: _Dat, report, problems) -> Non
 
 def _plans(db, sensor_map: SensorMap, components, report_all):
     """One _Plan per supported sensor component, reporting everything else."""
-    dat = _Dat(sensor_map.source_file) if sensor_map.source_file else _Dat("")
+    # The model the map was built from, unless `source_file` was pointed elsewhere since.
+    model = sensor_map.dat
+    same = model is not None and str(model.path or "") == (sensor_map.source_file or "")
+    dat = _Dat(model if same else (sensor_map.source_file or ""))
     prob: Dict[str, list] = {}
     for p in sensor_map.problems:
         prob.setdefault(p.sensor, []).append(p)
@@ -439,11 +432,6 @@ def _plans(db, sensor_map: SensorMap, components, report_all):
 # ---------------------------------------------------------------------------
 # Reading
 # ---------------------------------------------------------------------------
-def _case_labels(db) -> Dict[int, str]:
-    case_map = db.cases()
-    return {n: map_case_label(n, case_map) for n in case_map}
-
-
 def _fetch(db, plans: Iterable[_Plan]):
     parts, names = set(), set()
     for pl in plans:
@@ -536,7 +524,7 @@ def sensor_blocks(db, sensor_map: SensorMap, components, *, source_file) -> Tupl
     """One block per sensor component, keyed `Res-<short>`, built from the traced part."""
     report: List[dict] = []
     plans = _plans(db, sensor_map, components, report)
-    labels = _case_labels(db)
+    labels = case_labels(db)
     data = _fetch(db, plans)
     blocks: Dict[str, Any] = {}
     for pl in plans:
@@ -668,7 +656,7 @@ def sensor_timeseries(db, sensor_map: SensorMap, components, *, case_mode: str =
     `extract_sensor_timeseries`, read from the database; the label set is the block's."""
     report: List[dict] = []
     plans = _plans(db, sensor_map, components, report)
-    labels = _case_labels(db)
+    labels = case_labels(db)
     ser = _Series(db, labels)
     out: Dict[str, Any] = {}
     seen_problem: set = set()

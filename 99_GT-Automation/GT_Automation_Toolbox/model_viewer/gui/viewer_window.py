@@ -21,6 +21,7 @@ Structure (small classes, each with one job):
 """
 from __future__ import annotations
 
+import gc
 import logging
 import queue
 import threading
@@ -37,34 +38,19 @@ from model_viewer.core.dat_layout import (BoundaryPort, Box, Container, Link, Mo
                                           Part, read_layout)
 from model_viewer.core.discovery import glx_for_dat
 from model_viewer.core.results import ModelResults, unit_text
+from gui import style
 from model_viewer.gui import declutter, symbols
+from model_viewer.gui.palette import (  # noqa: F401  (re-exported: tests and callers use them)
+    BLACK, COMPOUND_FILL, COMPOUND_FRAME, COMPOUND_TEXT, FONT_FAMILY, GRID_COLOUR, LABEL_COLOUR,
+    LABEL_NO_RESULTS, LEGEND_BORDER, LINK_COLOUR, NEUTRAL_TINT, PORT_LABEL_COLOUR, PORT_WIRE,
+    SELECT_COLOUR, SELECT_LIGHT, STATUS_COLOURS, TIP_BG, TIP_TEXT, WHITE, WIRE_OTHER, WIRE_STYLES)
 
 log = logging.getLogger(__name__)
 
-FONT = "Segoe UI"
 EN_DASH = "–"
 
-# Wire kinds: (colour, base width in px at scale 1, dash). Flow is the strongest line.
-WIRE_STYLES = {
-    "flow": ("#2F5D8A", 1.5, None),
-    "mechanical": ("#7B8794", 1.5, None),
-    "signal": ("#C9A27A", 1, (4, 3)),
-}
-WIRE_OTHER = ("#7B8794", 1.5, None)          # thermal, electrical, ... (not specified by the plan)
-PORT_WIRE = ("#9AA5B1", 1, (1, 3))         # boundary-port stubs and cross-map port wires
 WIRE_NAMES = {"flow": "Flow", "mechanical": "Mechanical", "signal": "Signal"}
 WIRE_ORDER = ("Flow", "Mechanical", "Signal", "Other")
-SELECT_COLOUR = "#D64545"
-SELECT_LIGHT = "#F2B8B8"                   # parts at the other end of a selected part's wires
-LABEL_COLOUR = "#3E4C59"
-LABEL_NO_RESULTS = "#7B8794"               # lighter grey marks "no results" (no italics)
-PORT_LABEL_COLOUR = "#3E4C59"
-LINK_COLOUR = "#1F5FA8"
-GRID_COLOUR = "#EEF1F4"
-COMPOUND_FRAME = "#9AA5B1"
-COMPOUND_FILL = "#FAFBFC"
-COMPOUND_TEXT = "#3E4C59"
-LEGEND_BORDER = "#D9DEE3"
 LABEL_FONT_PX = 9
 LEGEND_FONT_PX = 9
 # Symbol size caps in px at scale 1 (multiplied by the zoom scale).
@@ -77,7 +63,6 @@ SUBASSEMBLY = "Subassembly"
 # Below this label size only these categories keep their label (plus compounds).
 KEY_CATEGORIES = frozenset({"Pipe", "Orifice", "Valve", "Check valve", "Heat exchanger",
                             "Compressor / fan", "Boundary"})
-STATUS_COLOURS = {"loading": "#9AA5B1", "loaded": "#2F8F46", "none": "#E0A020", "error": "#D12B2B"}
 
 _MIN_SCALE, _MAX_SCALE = 0.02, 12.0
 LABEL_BOUNDS_MARGIN = 200          # labels may be placed this far outside the visible canvas, px
@@ -177,7 +162,7 @@ class MapCanvas(tk.Canvas):
 
     def __init__(self, master, layout: ModelLayout, on_select: Callable[[Optional[Tuple[str, str]]], None],
                  on_enter: Callable[[str], None]):
-        super().__init__(master, background="white", highlightthickness=0, width=900, height=700)
+        super().__init__(master, background=WHITE, highlightthickness=0, width=900, height=700)
         self.layout = layout
         self._on_select = on_select
         self._on_enter = on_enter
@@ -560,7 +545,7 @@ class MapCanvas(tk.Canvas):
     def _label_font(self, px: int):
         font = self._fonts.get(px)
         if font is None:
-            font = self._fonts[px] = tkfont.Font(root=self, family=FONT, size=-px)
+            font = self._fonts[px] = tkfont.Font(root=self, family=FONT_FAMILY, size=-px)
         return font
 
     def _place_labels(self, natural: float, label_px: int) -> None:
@@ -606,7 +591,7 @@ class MapCanvas(tk.Canvas):
     # -- drawing --------------------------------------------------------------
     def _font(self, px: int, bold: bool = False, italic: bool = False):
         style = " ".join(x for x, on in (("bold", bold), ("italic", italic)) if on)
-        return (FONT, -px, style) if style else (FONT, -px)
+        return (FONT_FAMILY, -px, style) if style else (FONT_FAMILY, -px)
 
     @staticmethod
     def _wire_style(kind: str) -> tuple:
@@ -685,7 +670,7 @@ class MapCanvas(tk.Canvas):
                          tags: tuple, template: str) -> None:
         """White backing (also the click target), then the symbol, inside the drawn rectangle."""
         x0, y0, x1, y1 = rect
-        self.create_rectangle(x0, y0, x1, y1, fill="white", outline="", tags=tags)
+        self.create_rectangle(x0, y0, x1, y1, fill=WHITE, outline="", tags=tags)
         symbols.draw_symbol(self, sym, x0, y0, x1, y1, tags=tags, scale=self.scale, label_template=template)
 
     def _draw_part(self, part: Part, natural: float, label_px: int) -> None:
@@ -705,7 +690,7 @@ class MapCanvas(tk.Canvas):
         """White backing (the placed label box) and the text at its spot; returns the text item."""
         x, y, anchor = spot
         x0, y0, x1, y1 = self._label_boxes[key]
-        bg = self.create_rectangle(x0, y0, x1, y1, fill="white", outline="", tags=tags)
+        bg = self.create_rectangle(x0, y0, x1, y1, fill=WHITE, outline="", tags=tags)
         item = self.create_text(x, y, text=text, anchor=anchor, fill=colour, font=self._font(label_px), tags=tags)
         self.tag_lower(bg, item)
         return item
@@ -715,14 +700,14 @@ class MapCanvas(tk.Canvas):
         tags = ("cont:" + c.name,)
         self.create_rectangle(x0, y0, x1, y1, fill=COMPOUND_FILL, outline=COMPOUND_FRAME, width=1, tags=tags)
         self.create_text(x0 + 6, y0 + 5, text=c.name, fill=COMPOUND_TEXT, anchor="nw",
-                         font=("Segoe UI Semibold", -9), width=max(x1 - x0 - 12, 30), tags=tags)
+                         font=(f"{FONT_FAMILY} Semibold", -9), width=max(x1 - x0 - 12, 30), tags=tags)
 
     def _draw_port(self, p: BoundaryPort, label_px: int) -> None:
         x0, y0, x1, y1 = self._port_rect(p)
         kind = next((lk.kind for lk in self.layout.links if lk.id == p.main_link_id), "flow")
         colour = self._wire_style(kind)[0]
         tags = ("port:" + p.id,)
-        self.create_rectangle(x0, y0, x1, y1, fill="white", outline=colour, width=1, tags=tags)
+        self.create_rectangle(x0, y0, x1, y1, fill=WHITE, outline=colour, width=1, tags=tags)
         spot = self._spots.get(("port", p.id))
         if spot is not None:
             self._draw_label(("port", p.id), p.name, spot, label_px, PORT_LABEL_COLOUR, tags)
@@ -824,8 +809,8 @@ class MapCanvas(tk.Canvas):
         if not self.legend_visible:
             return 0, 0
         cats, wires = self.legend_entries()
-        w, h = self._legend_size(cats, wires, tkfont.Font(root=self, family=FONT, size=-LEGEND_FONT_PX),
-                                 tkfont.Font(root=self, family="Segoe UI Semibold", size=-LEGEND_FONT_PX))
+        w, h = self._legend_size(cats, wires, tkfont.Font(root=self, family=FONT_FAMILY, size=-LEGEND_FONT_PX),
+                                 tkfont.Font(root=self, family=f"{FONT_FAMILY} Semibold", size=-LEGEND_FONT_PX))
         return 8 + w, 8 + h
 
     def _draw_legend(self) -> None:
@@ -834,13 +819,13 @@ class MapCanvas(tk.Canvas):
         if not self.legend_visible:
             return
         cats, wires = self.legend_entries()
-        font = tkfont.Font(root=self, family=FONT, size=-LEGEND_FONT_PX)
-        bold = tkfont.Font(root=self, family="Segoe UI Semibold", size=-LEGEND_FONT_PX)
+        font = tkfont.Font(root=self, family=FONT_FAMILY, size=-LEGEND_FONT_PX)
+        bold = tkfont.Font(root=self, family=f"{FONT_FAMILY} Semibold", size=-LEGEND_FONT_PX)
         pad, row, sw, gap = 8, 18, 16, 8
         x, y = 8, 8
         width, height = self._legend_size(cats, wires, font, bold)
         tags = ("legend",)
-        self.create_rectangle(x, y, x + width, y + height, fill="white", outline=LEGEND_BORDER, width=1, tags=tags)
+        self.create_rectangle(x, y, x + width, y + height, fill=WHITE, outline=LEGEND_BORDER, width=1, tags=tags)
         self._legend_rect = (x, y, x + width, y + height)
         self._legend_header = (x, y, x + width, y + pad + 18)
         self.create_text(x + pad, y + pad + 8, text="Legend", anchor="w", font=bold, fill=LABEL_COLOUR, tags=tags)
@@ -898,7 +883,7 @@ class MapCanvas(tk.Canvas):
         if sel is None:
             return
         text = self.tooltip_text(sel)
-        item = self.create_text(0, 0, text=text, anchor="nw", font=self._font(11), fill="#F5F7FA", tags=("tip",))
+        item = self.create_text(0, 0, text=text, anchor="nw", font=self._font(11), fill=TIP_TEXT, tags=("tip",))
         bb = self.bbox(item)
         w, h = bb[2] - bb[0], bb[3] - bb[1]
         cw, ch = self._view_size()
@@ -907,7 +892,7 @@ class MapCanvas(tk.Canvas):
             x = max(2, event.x - 14 - w - 8)
         y = event.y + 16 if event.y + 16 + h + 4 < ch else max(2, event.y - 16 - h - 4)
         self.coords(item, x + 4, y + 2)
-        bg = self.create_rectangle(x, y, x + w + 8, y + h + 4, fill="#323F4B", outline="#323F4B", tags=("tip",))
+        bg = self.create_rectangle(x, y, x + w + 8, y + h + 4, fill=TIP_BG, outline=TIP_BG, tags=("tip",))
         self.tag_lower(bg, item)
 
     def _port_at(self, x: float, y: float) -> Optional[Tuple[str, str]]:
@@ -996,7 +981,8 @@ class PlotArea(ttk.Frame):
         ax = self._axes.get(unit)
         if ax is None:
             return
-        ax.plot(list(x), list(y), label=label, linewidth=1.2)
+        colour = style.PLOT_COLORS[len(ax.get_lines()) % len(style.PLOT_COLORS)]
+        ax.plot(list(x), list(y), label=label, linewidth=1.2, color=colour)
         ax.legend(fontsize=8, loc="best")
         ax.relim()
         ax.autoscale_view()
@@ -1029,20 +1015,20 @@ class SidePanel(ttk.Notebook):
         # Info
         info = ttk.Frame(self)
         self.add(info, text="Info")
-        self.info = tk.Text(info, wrap="word", font=(FONT, 10), state="disabled", height=10,
-                            background="white", foreground=LABEL_COLOUR, relief="flat", padx=8, pady=6)
+        self.info = tk.Text(info, wrap="word", font=(FONT_FAMILY, 10), state="disabled", height=10,
+                            background=WHITE, foreground=LABEL_COLOUR, relief="flat", padx=8, pady=6)
         sb = ttk.Scrollbar(info, command=self.info.yview)
         self.info.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
         self.info.pack(side="left", fill="both", expand=True)
-        self.info.tag_configure("h", font=(FONT, 11, "bold"), spacing3=4)
-        self.info.tag_configure("hint", font=(FONT, 10, "italic"), foreground=PORT_LABEL_COLOUR, spacing1=8)
+        self.info.tag_configure("h", font=(style.FONT[0], 11, "bold"), spacing3=4)
+        self.info.tag_configure("hint", font=(FONT_FAMILY, 10, "italic"), foreground=PORT_LABEL_COLOUR, spacing1=8)
 
         # Case results
         res = ttk.Frame(self)
         self.add(res, text="Case results")
         self.results_title = tk.StringVar(value="Nothing selected")
-        ttk.Label(res, textvariable=self.results_title, font=(FONT, 9, "bold")).pack(anchor="w", padx=4, pady=2)
+        ttk.Label(res, textvariable=self.results_title, font=style.BOLD_FONT).pack(anchor="w", padx=4, pady=2)
         body = ttk.Frame(res)
         body.pack(fill="both", expand=True)
         self.case_tree = ttk.Treeview(body, columns=("name", "unit", "desc"), show="headings", height=14)
@@ -1060,17 +1046,17 @@ class SidePanel(ttk.Notebook):
         top = ttk.Frame(sig)
         top.pack(fill="x")
         self.signal_title = tk.StringVar(value="Nothing selected")
-        ttk.Label(top, textvariable=self.signal_title, font=(FONT, 9, "bold")).pack(anchor="w", padx=4, pady=2)
+        ttk.Label(top, textvariable=self.signal_title, font=style.BOLD_FONT).pack(anchor="w", padx=4, pady=2)
         lf = ttk.Frame(top)
         lf.pack(fill="x", padx=4)
-        self.signal_list = tk.Listbox(lf, selectmode="extended", exportselection=False, height=7, font=(FONT, 9))
+        self.signal_list = tk.Listbox(lf, selectmode="extended", exportselection=False, height=7, font=style.FONT)
         lsb = ttk.Scrollbar(lf, command=self.signal_list.yview)
         self.signal_list.configure(yscrollcommand=lsb.set)
         lsb.pack(side="right", fill="y")
         self.signal_list.pack(side="left", fill="x", expand=True)
         self.case_frame = ttk.Frame(top)
         self.case_frame.pack(fill="x", padx=4, pady=2)
-        ttk.Button(top, text="Plot", command=self._plot_clicked).pack(anchor="w", padx=4, pady=2)
+        style.primary_button(top, "Plot", self._plot_clicked).pack(anchor="w", padx=4, pady=2)
         self.plot_area = PlotArea(sig)
         self.plot_area.pack(fill="both", expand=True)
 
@@ -1210,13 +1196,13 @@ class ViewerWindow(tk.Toplevel):
     # -- toolbar --------------------------------------------------------------------
     def _build_toolbar(self) -> None:
         st = ttk.Style(self)
-        st.configure("MV.TButton", font=(FONT, 9), padding=(8, 2))
-        st.configure("MV.Toolbutton", font=(FONT, 9), padding=(8, 2))
-        st.configure("MV.TFrame", background="white")
-        st.configure("MV.Link.TLabel", font=(FONT, 10, "underline"), foreground=LINK_COLOUR)
-        st.configure("MV.Current.TLabel", font=(FONT, 10, "bold"), foreground="#000000")
-        st.configure("MV.Sep.TLabel", font=(FONT, 10), foreground=PORT_LABEL_COLOUR)
-        st.configure("MV.Status.TLabel", font=(FONT, 9), foreground=LABEL_COLOUR)
+        st.configure("MV.TButton", font=style.FONT, padding=(8, 2))
+        st.configure("MV.Toolbutton", font=style.FONT, padding=(8, 2))
+        st.configure("MV.TFrame", background=WHITE)
+        st.configure("MV.Link.TLabel", font=(FONT_FAMILY, 10, "underline"), foreground=LINK_COLOUR)
+        st.configure("MV.Current.TLabel", font=(FONT_FAMILY, 10, "bold"), foreground=BLACK)
+        st.configure("MV.Sep.TLabel", font=(FONT_FAMILY, 10), foreground=PORT_LABEL_COLOUR)
+        st.configure("MV.Status.TLabel", font=style.FONT, foreground=LABEL_COLOUR)
         bar = ttk.Frame(self)
         bar.pack(side="top", fill="x", padx=8, pady=4)
         self.up_button = ttk.Button(bar, text="Up", width=5, style="MV.TButton", command=self.up)
@@ -1231,7 +1217,7 @@ class ViewerWindow(tk.Toplevel):
                                              command=self._toggle_legend)
         self.legend_button.pack(side="right", padx=8)
         self.find_var = tk.StringVar()
-        self.find_entry = ttk.Entry(bar, textvariable=self.find_var, width=26, font=(FONT, 9))
+        self.find_entry = ttk.Entry(bar, textvariable=self.find_var, width=26, font=style.FONT)
         self.find_entry.pack(side="right", padx=(0, 8))
         self.find_entry.bind("<Return>", lambda _e: self.find(self._find_text()))
         self.find_entry.bind("<FocusIn>", self._find_focus_in)
@@ -1243,7 +1229,7 @@ class ViewerWindow(tk.Toplevel):
         bottom.pack(side="bottom", fill="x")
         ttk.Separator(bottom, orient="horizontal").pack(side="top", fill="x")
         self.status = tk.StringVar(value="")
-        self.status_dot = tk.Label(bottom, text="●", font=(FONT, 10), foreground=STATUS_COLOURS["loading"],
+        self.status_dot = tk.Label(bottom, text="●", font=(FONT_FAMILY, 10), foreground=STATUS_COLOURS["loading"],
                                    background=self.cget("background"))
         self.status_dot.pack(side="left", padx=(8, 4))
         ttk.Label(bottom, textvariable=self.status, anchor="w", style="MV.Status.TLabel",
@@ -1563,7 +1549,7 @@ class ViewerWindow(tk.Toplevel):
         for c in lay.cases:
             tree.heading(f"c{c.number}", text=c.label or f"Case {c.number}")
             tree.column(f"c{c.number}", width=100, anchor="e")
-        tree.tag_configure("const", background="#eef2f6")
+        tree.tag_configure("const", background=NEUTRAL_TINT)
         ysb = ttk.Scrollbar(win, command=tree.yview)
         xsb = ttk.Scrollbar(win, orient="horizontal", command=tree.xview)
         tree.configure(yscrollcommand=ysb.set, xscrollcommand=xsb.set)
@@ -1607,6 +1593,13 @@ class ViewerWindow(tk.Toplevel):
                 # A short wait is enough when results are open; an open that is still running
                 # (minutes on a huge file) finishes on its own and then closes - daemon thread.
                 self.worker.thread.join(timeout=2.0)
+            # The window's widgets, variables and images are freed by the cyclic collector;
+            # run it on the main thread once the window is gone, so it never runs first in a
+            # worker thread, where their __del__ would call Tcl from the wrong thread.
+            try:
+                self.master.after_idle(gc.collect)
+            except tk.TclError:
+                pass
         super().destroy()
 
 

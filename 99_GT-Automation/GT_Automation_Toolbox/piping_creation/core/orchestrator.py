@@ -26,11 +26,17 @@ class PipingOrchestrator:
             callable(message: str) -> None
             Used during Build to pause execution while the user selects
             components in SolidWorks, then clicks OK.
+        select_file_cb:
+            callable(title: str) -> str, optional
+            Used during Automation for a blueprint entry without 'file_path';
+            must be safe to call from the worker thread (the GUI runs the dialog
+            on the main thread). None: such an entry stops the run with an error.
     """
 
-    def __init__(self, ask_string_cb, wait_for_selection_cb) -> None:
+    def __init__(self, ask_string_cb, wait_for_selection_cb, select_file_cb=None) -> None:
         self._ask = ask_string_cb
         self._wait = wait_for_selection_cb
+        self._select_file = select_file_cb
 
     # ------------------------------------------------------------------
     # Build step
@@ -85,7 +91,7 @@ class PipingOrchestrator:
         logger.info("[Orchestrator] Starting Automation step (port %d)...", port)
         from piping_creation.core.automation_core import HeadlessPipingAutomation  # noqa: PLC0415
 
-        automation = HeadlessPipingAutomation(port)
+        automation = HeadlessPipingAutomation(port, select_file=self._select_file)
         # try/finally: the GT-SUITE session and its three open documents must be
         # released even if the run fails partway through, otherwise every failed
         # Automation run strands a session holding a license seat.

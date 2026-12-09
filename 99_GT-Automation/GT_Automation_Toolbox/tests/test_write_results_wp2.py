@@ -204,32 +204,29 @@ class TestSheetHelpers:
 
 class TestPopulatorsUseTheContract:
 
-    def test_valve_wrapper_reads_the_template_headers(self):
-        from write_results.Pipeline.Population.valve_populator import (
-            VALVE_RESULT_TO_LABEL, get_header_map_for_sheet,
-        )
+    def test_valve_reads_the_template_headers(self):
+        from write_results.Pipeline.Population.sheet_helpers import header_text_columns
+        from write_results.Pipeline.Population.valve_populator import VALVE_RESULT_TO_LABEL
 
         ws = op_sheet(*[VALVE_RESULT_TO_LABEL[k] for k in ("TemperatureInlet_C", "PressureInlet_bar")])
 
-        columns = get_header_map_for_sheet(ws, real_helpers())
+        columns = header_text_columns(ws)
 
         assert columns == {VALVE_RESULT_TO_LABEL["TemperatureInlet_C"]: 3,
                            VALVE_RESULT_TO_LABEL["PressureInlet_bar"]: 4}
 
-    def test_sensor_wrapper_maps_canonical_labels(self):
-        from write_results.Pipeline.Population.sensor_populator import get_header_map_for_sheet
+    def test_sensor_maps_canonical_labels(self):
+        from write_results.Pipeline.Population.sheet_helpers import canonical_columns
 
         ws = op_sheet("Pressure [barg]", f"Temperature [{DEGREE_C}]")
 
-        assert get_header_map_for_sheet(ws, real_helpers(), ["Pressure_bar", "Temperature_C"]) == {
+        assert canonical_columns(ws, real_helpers(), ["Pressure_bar", "Temperature_C"]) == {
             "Pressure_bar": 3, "Temperature_C": 4}
 
-    @pytest.mark.parametrize("module", ["reactor_populator", "he_populator"])
-    def test_reactor_and_he_wrappers_read_the_template_headers(self, module):
-        wrapper = importlib.import_module(
-            f"write_results.Pipeline.Population.{module}").get_header_map_for_sheet
+    def test_reactor_and_he_read_the_template_headers(self):
+        from write_results.Pipeline.Population.sheet_helpers import header_text_columns
 
-        assert wrapper(op_sheet("Mass flow [kg/h]"), real_helpers()) == {"Mass flow [kg/h]": 3}
+        assert header_text_columns(op_sheet("Mass flow [kg/h]")) == {"Mass flow [kg/h]": 3}
 
     def test_pump_writes_temperature_and_pressure_and_no_longer_crashes(self):
         from write_results.Pipeline.Population.pump_populator import write_pump_operating_points
@@ -266,18 +263,17 @@ class TestPopulatorsUseTheContract:
 
         assert ws.cell(2, 3).value == 60.0
 
-    def test_the_mixture_writers_write_instead_of_silently_skipping(self):
-        from write_results.Pipeline.Population.compressor_populator import write_compressor_mixtures
-        from write_results.Pipeline.Population.heater_populator import write_heater_mixtures
+    def test_the_mixture_writer_writes_instead_of_silently_skipping(self):
+        # WP-4 (I-20): one shared writer for heater, compressor and HE replaced the two
+        # per-family writers that never found their species signals.
+        from write_results.Pipeline.Population.template_populator import write_mixture_columns
 
-        for writer, label, value in ((write_compressor_mixtures, "Mixture_O2_molefrac", 0.2112),
-                                     (write_heater_mixtures, "Mixture_MeOHl_molefraction", 0.5)):
-            ws = op_sheet(label)
-            ws.append(["BoL", 100])
+        ws = op_sheet("Mixture [molefraction]")
+        ws.append(["BoL", 100])
+        info = {"X": {"BoL_100": {"composition_inlet": {"O2": 0.2112, "N2": 0.7888}}}}
 
-            writer(ws, rows=[{"State": "BoL", "OP": 100, label: value}], helpers=real_helpers())
-
-            assert ws.cell(2, 3).value == pytest.approx(value), label
+        assert write_mixture_columns(ws, {("BoL", "100"): "BoL_100"}, "X", "inlet", info) == 1
+        assert ws.cell(2, 3).value == "N2:0.789; O2:0.211"
 
 
 # ======================================================================
@@ -526,7 +522,7 @@ class TestDeferredDecisionsAreExplicit:
         assert result.components.as_dict() == {
             "requested": 5, "written": 4, "skipped": 0, "failed": 1, "unprocessed": 0}
 
-    def test_the_eol_time_series_is_still_read_from_the_bol_document_group_a(
+    def test_the_eol_time_series_is_read_from_the_eol_document_wp6(
             self, fb_world, monkeypatch):
         seen = []
         monkeypatch.setattr(fb_world.orch, "extract_sensor_timeseries",
@@ -535,4 +531,4 @@ class TestDeferredDecisionsAreExplicit:
 
         run(fb_world, extract_time_series=True, ts_case_mode="eol")
 
-        assert seen == ["BoL"]
+        assert seen == ["EoL"]

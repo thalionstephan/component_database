@@ -11,6 +11,7 @@ What that also means: passing these tests does NOT prove a generated .gtc/.gtm
 opens correctly in GT-SUITE. Anything that depends on real GT-SUITE behaviour
 still needs a manual run — see tests/README.md.
 """
+import gc
 import sys
 import types
 from pathlib import Path
@@ -21,6 +22,35 @@ import pytest
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+
+
+_TK_MARKERS = ("tkinter", "mv_tk", "gui.", "gui import")
+_tk_modules = {}
+
+
+def _module_uses_tk(module) -> bool:
+    path = getattr(module, "__file__", None)
+    if path not in _tk_modules:
+        try:
+            text = Path(path).read_text(encoding="utf-8", errors="replace")
+        except (OSError, TypeError):
+            text = ""
+        _tk_modules[path] = any(m in text for m in _TK_MARKERS)
+    return _tk_modules[path]
+
+
+@pytest.fixture(autouse=True)
+def _collect_tk_garbage_on_main_thread(request):
+    """Free destroyed Tk widgets, variables and images here, on the main thread.
+
+    They sit in reference cycles until the cyclic collector runs. If it first runs on a
+    worker thread (the model viewer's results loader, a TaskRunner job), their `__del__`
+    calls Tcl from that thread: "main thread is not in main loop", a stuck worker, and
+    later `Tk()` roots that cannot start. Only test modules that use Tk pay for it.
+    """
+    yield
+    if "tkinter" in sys.modules and _module_uses_tk(request.module):
+        gc.collect()
 
 
 # ----------------------------------------------------------------------
@@ -241,6 +271,7 @@ def build_supplier_df(rows):
 def make_ctx(mapping_xlsx, units):
     """Factory for a ProcessingContext over a synthetic supplier sheet."""
     from component_creation.core.component_creation_core import ProcessingContext
+    from component_creation.core.run_context import RunContext
 
     def _make(short_name, rows):
         return ProcessingContext(
@@ -248,6 +279,7 @@ def make_ctx(mapping_xlsx, units):
             mapping_path=mapping_xlsx,
             short_name=short_name,
             units=units,
+            run=RunContext(units=units),
         )
 
     return _make
@@ -256,24 +288,12 @@ def make_ctx(mapping_xlsx, units):
 @pytest.fixture
 def ccc(units):
     """
-    The component_creation_core module with its GT globals neutralised.
-
-    Restores whatever it touched afterwards so tests can't leak state into
-    each other via the module-level globals this codebase relies on.
+    The component_creation_core module. Run state is no longer module-level:
+    tests build a RunContext (the ctx factories do it for them) and pass it.
     """
     import component_creation.core.component_creation_core as module
 
-    saved = {
-        name: getattr(module, name, None)
-        for name in ("doc_gtc", "doc_gtm", "UNITS", "supplier_name",
-                     "component_type_folder", "root")
-    }
-    module.UNITS = units
-    try:
-        yield module
-    finally:
-        for name, value in saved.items():
-            setattr(module, name, value)
+    yield module
 
 
 @pytest.fixture

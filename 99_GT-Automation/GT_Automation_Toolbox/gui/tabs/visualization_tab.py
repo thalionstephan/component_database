@@ -7,14 +7,13 @@ the GT side straight from the result `.glx` without a licence (via
 `visualization.core.gt_source`). The tab holds only GUI code; every numeric or file
 operation is a call into `visualization.core`.
 
-Threading follows `results_tab.py`: the form is read on the main thread, the worker
-thread (files, database, filters) calls no Tk function, and its outcome is posted back
-through `app.ui.post`; drawing happens on the main thread.
+Threading is `gui.runner.TaskRunner` (non-exclusive: a plot does not take the app-wide
+run lock): the form is read on the main thread, the worker thread (files, database,
+filters) calls no Tk function, and drawing happens on the main thread.
 """
 from __future__ import annotations
 
 import logging
-import threading
 import tkinter as tk
 from dataclasses import replace
 from tkinter import filedialog, messagebox, ttk
@@ -25,6 +24,7 @@ from matplotlib.colors import to_hex
 from matplotlib.figure import Figure
 
 from gui import style
+from gui.runner import TaskRunner
 from visualization.core import catalog, compare, export, signals
 from visualization.core.gt_source import GtResult, load_gt_pickle
 from visualization.core.mdf_source import MeasurementSet
@@ -52,20 +52,27 @@ Range = Tuple[str, float, float]        # (label, start, end)
 # ----------------------------------------------------------------------
 
 def process_trace(trace: signals.Trace, opts: dict, ranges: Sequence[Range],
-                  is_gt: bool) -> List[signals.Trace]:
-    """Filter, shift (GT only), then cut to the state ranges; no range = the whole trace."""
+                  is_gt: bool, ranges_native: bool = False) -> List[signals.Trace]:
+    """Filter, then shift (GT only) and cut to the state ranges; no range = the whole trace.
+
+    `ranges_native` (GT traces only): the ranges are in native GT time, so each is cut before
+    the offset is applied; otherwise they are in measurement time and cut after the shift."""
     mode = opts.get("mode", "None")
     if mode == "Moving average":
         trace = signals.moving_average(trace, opts["param"])
     elif mode == "PT1":
         trace = signals.pt1(trace, opts["param"])
-    if is_gt:
-        trace = signals.shift(trace, opts.get("offset", 0.0))
+    offset = opts.get("offset", 0.0)
+    native = is_gt and ranges_native
+    if is_gt and not native:
+        trace = signals.shift(trace, offset)
     if not ranges:
-        return [trace]
+        return [signals.shift(trace, offset)] if native else [trace]
     pieces = []
     for label, start, end in ranges:
         piece = signals.slice_time(trace, start, end)
+        if native:
+            piece = signals.shift(piece, offset)
         if len(piece):
             pieces.append(replace(piece, name=f"{piece.name} @ {label}"))
     return pieces
@@ -106,7 +113,8 @@ def build_traces(spec: dict) -> Tuple[List[signals.Trace], List[str]]:
     for name in spec.get("gts", ()):
         tr = _read_gt(spec, name)
         if tr is not None:
-            traces.extend(process_trace(tr, spec["opts"], spec.get("gt_ranges", ()), True))
+            traces.extend(process_trace(tr, spec["opts"], spec.get("gt_ranges", ()), True,
+                                         spec.get("gt_ranges_native", False)))
     return traces, _new_problems(spec, before)
 
 
@@ -119,7 +127,13 @@ def build_pair(spec: dict, meas: str, gt_name: str):
         return None, None, None, _new_problems(spec, before)
     m = process_trace(m, spec["opts"], (), False)[0]
     g = process_trace(g, spec["opts"], (), True)[0]
-    return m, g, compare.difference(m, g), _new_problems(spec, before)
+    try:
+        diff = compare.difference(m, g)
+    except compare.UnitMismatch as exc:     # incompatible units: show both, no difference
+        problems = _new_problems(spec, before)
+        problems.append(str(exc))
+        return m, g, None, problems
+    return m, g, diff, _new_problems(spec, before)
 
 
 # ----------------------------------------------------------------------
@@ -142,7 +156,8 @@ class _FilterTree(ttk.Frame):
         ttk.Label(top, text="Search").pack(side="left")
         self._needle = tk.StringVar()
         self._needle.trace_add("write", lambda *_: self._rebuild())
-        ttk.Entry(top, textvariable=self._needle).pack(side="left", fill="x", expand=True, padx=3)
+        ttk.Entry(top, textvariable=self._needle).pack(
+            side="left", fill="x", expand=True, padx=style.PAD_X)
         self.tree = ttk.Treeview(self, columns=tuple(columns), height=height,
                                  show="tree headings" if columns else "tree",
                                  selectmode="extended")
@@ -201,9 +216,11 @@ class _StateList(ttk.Frame):
         cols = ("sel", "state", "start", "end", "description")
         self.tree = ttk.Treeview(self, columns=cols, show="headings", height=height,
                                  selectmode="none")
-        for c, w in zip(cols, (28, 70, 50, 50, 100)):
+        # GT state names ("15 IncreaseMethanolToNetZero") are far longer than the measurement
+        # codes ("20/10/20"), so the state column shares the spare width with the description.
+        for c, w in zip(cols, (28, 150, 50, 50, 80)):
             self.tree.heading(c, text="" if c == "sel" else c.title())
-            self.tree.column(c, width=w, stretch=(c == "description"))
+            self.tree.column(c, width=w, stretch=(c in ("state", "description")))
         self.tree.tag_configure("on", background=_SELECTED_BG)
         scroll = ttk.Scrollbar(self, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=scroll.set)
@@ -266,6 +283,7 @@ class VisualizationTab(ttk.Frame):
         self._gt: Optional[GtResult] = None
         self._pkl = None
         self._gt_sensors: list = []
+        self._machines: list = []          # GtStateMachine of the loaded GLX, main machine first
         self._paths: List[str] = []
         self._drawn: List[signals.Trace] = []
         self._pair_traces: Optional[Tuple[signals.Trace, signals.Trace]] = None
@@ -294,55 +312,67 @@ class VisualizationTab(ttk.Frame):
 
         frame, self._progress, self._status = style.status_row(self)
         frame.grid(row=1, column=0, sticky="ew", padx=style.PAD_X, pady=style.PAD_X)
+        self._runner = TaskRunner(self._app, self._progress, self._status, self._plot_btn,
+                                  name="Visualization", exclusive=False, indeterminate=True)
 
     def _build_measurement(self, parent) -> None:
         row = ttk.Frame(parent)
-        row.pack(fill="x", pady=2)
-        ttk.Button(row, text="Add files…", command=self._add_files).pack(side="left")
-        ttk.Button(row, text="Clear list", command=self._clear_files).pack(side="left", padx=3)
-        self._load_meas_btn = ttk.Button(row, text="Load", command=self._load_measurement)
+        row.pack(fill="x", pady=style.PAD_Y // 2)
+        style.secondary_button(row, "Add files…", self._add_files).pack(side="left")
+        style.secondary_button(row, "Clear list", self._clear_files).pack(
+            side="left", padx=style.PAD_X)
+        self._load_meas_btn = style.secondary_button(row, "Load", self._load_measurement)
         self._load_meas_btn.pack(side="left")
         self._files = tk.Listbox(parent, height=2)
         self._files.pack(fill="x")
 
         sbar = ttk.Frame(parent)
-        sbar.pack(fill="x", pady=(4, 0))
+        sbar.pack(fill="x", pady=(style.PAD_Y, 0))
         ttk.Label(sbar, text="State events (click the box to select)").pack(side="left")
-        ttk.Button(sbar, text="Clear selection",
-                   command=lambda: self._states.clear_selection()).pack(side="right")
+        style.secondary_button(sbar, "Clear selection",
+                               lambda: self._states.clear_selection()).pack(side="right")
         self._states = _StateList(parent, height=3)
         self._states.pack(fill="x")
         self._chan = _FilterTree(parent, height=6)
-        self._chan.pack(fill="both", expand=True, pady=(4, 0))
+        self._chan.pack(fill="both", expand=True, pady=(style.PAD_Y, 0))
 
     def _build_gt(self, parent) -> None:
         row = ttk.Frame(parent)
-        row.pack(fill="x", pady=2)
+        row.pack(fill="x", pady=style.PAD_Y // 2)
         self._glx = ttk.Entry(row)
         self._glx.insert(0, str(GLX_FILE_BoL))
         self._glx.pack(side="left", fill="x", expand=True)
-        ttk.Button(row, text="Browse", command=self._browse_glx).pack(side="left", padx=3)
-        self._load_gt_btn = ttk.Button(row, text="Load", command=self._load_gt)
+        style.secondary_button(row, "Browse", self._browse_glx).pack(
+            side="left", padx=style.PAD_X)
+        self._load_gt_btn = style.secondary_button(row, "Load", self._load_gt)
         self._load_gt_btn.pack(side="left")
         row2 = ttk.Frame(parent)
-        row2.pack(fill="x", pady=2)
+        row2.pack(fill="x", pady=style.PAD_Y // 2)
         ttk.Label(row2, text="Case").pack(side="left")
         self._case = ttk.Combobox(row2, state="readonly", width=20)
-        self._case.pack(side="left", padx=3)
-        ttk.Button(row2, text="Load legacy .pkl", command=self._load_pickle).pack(side="right")
-        ttk.Label(parent, text="GT events (legacy .pkl)").pack(anchor="w")
-        self._gt_states = _StateList(parent, height=2)
+        self._case.pack(side="left", padx=style.PAD_X)
+        self._case.bind("<<ComboboxSelected>>", lambda _e: self._refresh_gt_states())
+        style.secondary_button(row2, "Load legacy .pkl", self._load_pickle).pack(side="right")
+        row3 = ttk.Frame(parent)
+        row3.pack(fill="x", pady=style.PAD_Y // 2)
+        ttk.Label(row3, text="State machine").pack(side="left")
+        self._machine = ttk.Combobox(row3, state="readonly")
+        self._machine.pack(side="left", fill="x", expand=True, padx=style.PAD_X)
+        self._machine.bind("<<ComboboxSelected>>", lambda _e: self._refresh_gt_states())
+        ttk.Label(parent, text="GT states").pack(anchor="w")
+        self._gt_states = _StateList(parent, height=4)
         self._gt_states.pack(fill="x")
         self._gt_tree = _FilterTree(parent, columns=("type", "unit"), height=6)
-        self._gt_tree.pack(fill="both", expand=True, pady=(4, 0))
+        self._gt_tree.pack(fill="both", expand=True, pady=(style.PAD_Y, 0))
 
     def _build_compare(self, parent) -> None:
         box = style.section(parent, "Compare")
-        box.pack(fill="both", pady=(4, 0))
+        box.pack(fill="both", pady=(style.PAD_Y, 0))
         row = ttk.Frame(box)
         row.pack(fill="x")
-        ttk.Button(row, text="Suggest pairs", command=self._suggest_pairs).pack(side="left")
-        ttk.Button(row, text="Plot pair", command=self._plot_pair).pack(side="left", padx=3)
+        style.secondary_button(row, "Suggest pairs", self._suggest_pairs).pack(side="left")
+        style.secondary_button(row, "Plot pair", self._plot_pair).pack(
+            side="left", padx=style.PAD_X)
         cols = ("measurement", "gt", "score", "tied")
         self._pairs = ttk.Treeview(box, columns=cols, show="headings", height=3,
                                    selectmode="browse")
@@ -358,25 +388,26 @@ class VisualizationTab(ttk.Frame):
         ttk.Label(opts, text="Filter").pack(side="left")
         self._filter = ttk.Combobox(opts, state="readonly", values=FILTERS, width=14)
         self._filter.current(0)
-        self._filter.pack(side="left", padx=2)
+        self._filter.pack(side="left", padx=style.PAD_Y // 2)
         self._filter.bind("<<ComboboxSelected>>", lambda _e: self._sync_filter_param())
         self._param_label = ttk.Label(opts, text="Window [s]")
-        self._param_label.pack(side="left", padx=(6, 0))
+        self._param_label.pack(side="left", padx=(style.PAD_X, 0))
         self._param = ttk.Entry(opts, width=6)
         self._param.insert(0, "1")
-        self._param.pack(side="left", padx=2)
-        ttk.Label(opts, text="GT offset [s]").pack(side="left", padx=(6, 0))
+        self._param.pack(side="left", padx=style.PAD_Y // 2)
+        ttk.Label(opts, text="GT offset [s]").pack(side="left", padx=(style.PAD_X, 0))
         self._offset = ttk.Entry(opts, width=7)
         self._offset.insert(0, "0")
-        self._offset.pack(side="left", padx=2)
+        self._offset.pack(side="left", padx=style.PAD_Y // 2)
         self._legend_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(opts, text="Legend", variable=self._legend_var,
-                        command=self._apply_legend).pack(side="left", padx=6)
+                        command=self._apply_legend).pack(side="left", padx=style.PAD_X)
         self._sync_filter_param()
 
         actions = ttk.Frame(parent)
-        actions.pack(fill="x", pady=(2, 0))
-        style.primary_button(actions, "Plot selected", self._plot_selected).pack(side="left")
+        actions.pack(fill="x", pady=(style.PAD_Y // 2, 0))
+        self._plot_btn = style.primary_button(actions, "Plot selected", self._plot_selected)
+        self._plot_btn.pack(side="left")
         style.secondary_button(actions, "Export plotted…", self._export).pack(
             side="left", padx=style.PAD_X)
 
@@ -418,44 +449,6 @@ class VisualizationTab(ttk.Frame):
         for p in problems:
             logger.warning("Problem: %s", p)
 
-    # -- worker plumbing (same pattern as ResultsTab) -------------------
-    def _launch(self, status: str, work, done) -> None:
-        """Run `work()` in a daemon thread; `done(result)` runs on the main thread."""
-        if self._app.is_running():
-            messagebox.showwarning("Warning", "Process already running!")
-            return
-        self._status.config(text=status)
-        self._progress.configure(mode="indeterminate")
-        self._progress.start(12)
-        self._app.start_run()
-        threading.Thread(target=self._worker, args=(work, done), daemon=True).start()
-
-    def _worker(self, work, done) -> None:
-        """Worker thread: calls no Tk function; posts the outcome to the UI queue."""
-        outcome = ("error", None)
-        try:
-            outcome = ("ok", work())
-        except Exception as exc:
-            logger.exception("visualization worker failed")
-            outcome = ("error", exc)
-        finally:
-            self._app.ui.post(lambda: self._finish(done, *outcome))
-
-    def _finish(self, done, kind: str, payload) -> None:
-        try:
-            if kind == "ok":
-                done(payload)
-            else:
-                self._status.config(text="Failed")
-                logger.error("Error: %s", payload)
-                messagebox.showerror("Error", str(payload))
-        finally:
-            self._progress.stop()
-            self._progress.configure(mode="determinate", value=0)
-            if kind == "ok":
-                self._status.config(text="Idle")
-            self._app.finish_run()
-
     # -- measurement ----------------------------------------------------
     def _add_files(self) -> None:
         paths = filedialog.askopenfilenames(
@@ -485,7 +478,8 @@ class VisualizationTab(ttk.Frame):
                 raise
             return mset, events, _flatten_categories(grouped), list(mset.problems)
 
-        self._launch("Loading measurement…", work, self._measurement_loaded)
+        self._runner.launch(lambda reporter: work(), self._measurement_loaded,
+                            status="Loading measurement…")
 
     def _measurement_loaded(self, result) -> None:
         mset, events, items, problems = result
@@ -514,34 +508,56 @@ class VisualizationTab(ttk.Frame):
         def work():
             gt = GtResult(glx, cache_dir=GLX_CACHE_DIR, keep=GLX_CACHE_KEEP)
             try:
-                return gt, gt.cases(), gt.sensors(), list(gt.problems)
+                return gt, gt.cases(), gt.sensors(), gt.state_machines(), list(gt.problems)
             except Exception:
                 gt.close()
                 raise
 
-        self._launch("Loading GT result (the first load unpacks the database; this can "
-                     "take minutes)…", work, self._gt_loaded)
+        self._runner.launch(lambda reporter: work(), self._gt_loaded,
+                            status="Loading GT result (the first load unpacks the "
+                                   "database; this can take minutes)…")
 
     def _gt_loaded(self, result) -> None:
-        gt, cases, sensors, problems = result
+        gt, cases, sensors, machines, problems = result
         if self._gt is not None:
             self._gt.close()
         self._gt = gt
         self._gt_sensors = list(sensors)
+        self._machines = list(machines)
         self._case.configure(values=cases)
         if cases:
             self._case.current(0)
+        self._machine.configure(values=[_machine_label(m) for m in self._machines])
+        if self._machines:
+            self._machine.current(0)
+        else:
+            self._machine.set("")
         self._refresh_gt_rows()
-        self._log(f"GT: {len(cases)} case(s), {len(sensors)} sensors")
+        self._log(f"GT: {len(cases)} case(s), {len(sensors)} sensors, "
+                  f"{len(self._machines)} state machine(s)")
         self._log_problems(problems)
+        self._refresh_gt_states()
+
+    def _refresh_gt_states(self) -> None:
+        """State events of the chosen state machine in the chosen case (names from the .dat,
+        numbers from the GLX's `activevent`). Quick: one time series per call."""
+        if self._gt is None:
+            return
+        i, case = self._machine.current(), self._case.get()
+        if i < 0 or i >= len(self._machines) or not case:
+            self._gt_states.set_events([])
+            return
+        before = len(self._gt.problems)
+        self._gt_states.set_events(self._gt.states(case, self._machines[i].part))
+        self._log_problems(self._gt.problems[before:])
 
     def _load_pickle(self) -> None:
         path = filedialog.askopenfilename(filetypes=[("Pickle", "*.pkl *.pickle"),
                                                      ("All files", "*.*")])
         if not path:
             return
-        self._launch("Loading legacy GT pickle…", lambda: load_gt_pickle(path),
-                     self._pickle_loaded)
+        self._runner.launch(lambda reporter: load_gt_pickle(path), self._pickle_loaded,
+                            status="Loading legacy GT pickle…")
 
     def _pickle_loaded(self, pkl) -> None:
         self._pkl = pkl
@@ -570,12 +586,14 @@ class VisualizationTab(ttk.Frame):
 
     def _spec(self, opts: dict) -> dict:
         meas_ranges = self._states.ranges()
+        gt_native = not meas_ranges     # GT-state ranges are in native GT time
         return {"mset": self._mset, "gt": self._gt, "pkl": self._pkl,
                 "gt_names": {s.name for s in self._gt_sensors},
                 "case": self._case.get(), "opts": opts,
                 "meas": self._chan.selected(), "gts": self._gt_tree.selected(),
                 "ranges": meas_ranges,
-                "gt_ranges": meas_ranges or self._gt_states.ranges()}
+                "gt_ranges": meas_ranges or self._gt_states.ranges(),
+                "gt_ranges_native": gt_native}
 
     def _plot_selected(self) -> None:
         try:
@@ -589,7 +607,8 @@ class VisualizationTab(ttk.Frame):
         if spec["gts"] and not spec["case"] and spec["gt"] is not None:
             messagebox.showinfo("Plot", "Choose a GT case first.")
             return
-        self._launch("Reading traces…", lambda: build_traces(spec), self._plotted)
+        self._runner.launch(lambda reporter: build_traces(spec), self._plotted,
+                            status="Reading traces…")
 
     def _plotted(self, result) -> None:
         traces, problems = result
@@ -732,8 +751,8 @@ class VisualizationTab(ttk.Frame):
         except ValueError as exc:
             messagebox.showerror("Error", f"Invalid value in the options: {exc}")
             return
-        self._launch("Reading pair…", lambda: build_pair(spec, meas, gt_name),
-                     self._pair_ready)
+        self._runner.launch(lambda reporter: build_pair(spec, meas, gt_name), self._pair_ready,
+                            status="Reading pair…")
 
     def _pair_ready(self, result) -> None:
         m, g, diff, problems = result
@@ -754,8 +773,9 @@ class VisualizationTab(ttk.Frame):
         if not path:
             return
         traces = list(self._drawn)
-        self._launch("Exporting…", lambda: export.export_traces(traces, path),
-                     lambda p: self._log(f"Exported {len(traces)} trace(s) to {p}"))
+        self._runner.launch(lambda reporter: export.export_traces(traces, path),
+                            lambda p: self._log(f"Exported {len(traces)} trace(s) to {p}"),
+                            status="Exporting…")
 
     # -- cleanup --------------------------------------------------------
     def destroy(self) -> None:
@@ -767,6 +787,15 @@ class VisualizationTab(ttk.Frame):
                     logger.debug("close failed", exc_info=True)
         self._mset = self._gt = None
         super().destroy()
+
+
+def _machine_label(m) -> str:
+    """"FCCU-MainStateMachine-1 (34 states)"; a list that differs from the model the run used
+    is marked, because its names may be shifted."""
+    text = f"{m.part} ({m.n_states} states)"
+    if m.confirmed is False:
+        text += " - names differ from the model that was run"
+    return text
 
 
 def _flatten_categories(grouped: dict) -> list:

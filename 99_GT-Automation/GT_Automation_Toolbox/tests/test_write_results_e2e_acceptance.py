@@ -43,7 +43,6 @@ class TestEolTimeSeriesThroughRunPipeline:
         return seen
 
     @pytest.mark.parametrize("mode", ["eol", "eol100"])
-    @pending("WP-6", "EoL export modes read the BoL document only")
     def test_an_eol_mode_reads_the_eol_document(self, world, recorded, mode):
         run(world, extract_time_series=True, ts_case_mode=mode)
 

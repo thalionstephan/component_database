@@ -37,7 +37,6 @@ def helpers():
     return {
         "map_horizontal_headers":
             lambda ws, labels, *, diag=False: tp.map_horizontal_headers(ws, labels, diag=diag),
-        "compute_dp": tp.compute_dp,
         "format_mixture_str": tp.format_mixture_str,
         "parse_case_label": tp.parse_case_label,
         "write_first_page": tp.write_first_page,
@@ -332,27 +331,13 @@ class TestFullPrecisionWithDisplayFormat:
         assert ws["B1"].value == "Air"
         assert ws["B1"].number_format == "General"
 
-    def test_the_heater_mixture_fraction_keeps_every_digit(self):
-        from write_results.Pipeline.Population import heater_populator as heater
+    def test_a_mixture_cell_is_the_composition_string(self):
+        # WP-4 (I-20) replaced the number cells (format 0.0000) of the heater and
+        # compressor by the reactor's composition string, one rule for every family.
+        from write_results.Pipeline.Population.template_populator import format_mixture_str
 
-        ws = sheet_with_headers("Mixture_MeOHl_molefraction")
-        heater.write_heater_mixtures(
-            ws, rows=[{"State": "BoL", "OP": 100, "Mixture_MeOHl_molefraction": 0.1234567}],
-            helpers=helpers())
-
-        assert ws.cell(2, 3).value == pytest.approx(0.1234567, abs=1e-12)  # not 0.1235
-        assert ws.cell(2, 3).number_format == "0.0000"
-
-    def test_the_compressor_mixture_fraction_keeps_every_digit(self):
-        from write_results.Pipeline.Population import compressor_populator as compressor
-
-        ws = sheet_with_headers("Mixture_O2_molefrac")
-        compressor.write_compressor_mixtures(
-            ws, rows=[{"State": "BoL", "OP": 100, "Mixture_O2_molefrac": 0.2134567}],
-            helpers=helpers())
-
-        assert ws.cell(2, 3).value == pytest.approx(0.2134567, abs=1e-12)
-        assert ws.cell(2, 3).number_format == "0.0000"
+        info = {"X": {"BoL_100": {"composition_inlet": {"MeOHl": 0.1234567}}}}
+        assert format_mixture_str("X", "BoL_100", "inlet", info) == "MeOHl:0.123"
 
     def test_the_generic_first_page_gets_unrounded_gauge_pressures(self):
         """The generic populator's own GeneralInformation min/max inlet pressure: gauge,

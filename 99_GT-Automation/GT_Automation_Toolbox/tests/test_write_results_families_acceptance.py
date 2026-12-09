@@ -49,7 +49,6 @@ class TestCompressorCoolant:
     WHY = ("I-19 (WP-4): the extractor keeps the first dataset per position and parameter, so the "
            "coolant signal is lost (I-6)")
 
-    @pending("WP-4", WHY)
     def test_coolant_operating_point_columns(self, ran):
         co = fam.CO_DATA
         assert_column(ran, fam.CO, "OperatingPoints", "Coolant temperature at inlet [C]",
@@ -59,7 +58,6 @@ class TestCompressorCoolant:
         assert_column(ran, fam.CO, "OperatingPoints", "Coolant pressure at inlet [barg]",
                       barg(co["Coolant_PressureInlet_bar"][1]))
 
-    @pending("WP-4", WHY)
     def test_coolant_general_information(self, ran):
         info = general_information(path_of(ran, fam.CO))
 
@@ -97,10 +95,6 @@ MIXTURE_CELLS = [
 class TestMixtureOutput:
 
     @pytest.mark.parametrize("component, sheet, header, expected", MIXTURE_CELLS)
-    @pending("WP-4", "I-20: no populator receives the extracted species: the extractor files them under "
-                     "case['species'], the orchestrator passes empty fluid information, and the heater/"
-                     "compressor look for the names in the parameter map; "
-                     "'H2' is not in the extractor's species list")
     def test_the_mixture_cell_carries_the_species_fractions_of_its_case(
             self, ran, component, sheet, header, expected):
         found = sheet_values(path_of(ran, component), sheet)
@@ -110,8 +104,6 @@ class TestMixtureOutput:
             assert cell is not None and fractions_in(cell, fractions), (
                 f"{long_name(component)} {sheet} {key} '{header}': {cell!r}, expected {fractions}")
 
-    @pending("WP-4", "I-20: outlet species have no bucket of their own: 'Outlet-Mixture_N2_molefrac' lands in "
-                     "Inlet_Mixture and overwrites the inlet fraction")
     def test_outlet_species_do_not_overwrite_the_inlet_species(self, ran):
         from write_results.Pipeline.Results_Extraction.glx_res_extractor import extract_res_results
 
@@ -122,8 +114,6 @@ class TestMixtureOutput:
         inlet = block["cases"]["BoL_100"]["species"]["Inlet_Mixture"]
         assert inlet["N2"] == pytest.approx(0.70)
 
-    @pending("WP-4", "I-20: 'H2' is not in the extractor's species list, although the reactor's own signal list "
-                     "names 'Inlet-Mixture_H2_molefrac'; the plot is filed as a plain signal instead")
     def test_hydrogen_is_extracted_as_a_species(self, ran):
         from write_results.Pipeline.Results_Extraction.glx_res_extractor import extract_res_results
 

@@ -157,7 +157,7 @@ class TestGuiAgreesWithTheCore:
 
     def test_the_mode_reaches_the_backend_verbatim(self, ccc):
         """
-        `_run()` passes `self._var_overwrite.get()` straight through as
+        `_start()` passes `self._var_overwrite.get()` straight through as
         `run_model_generation(..., overwrite=...)`, which becomes the
         `overwrite_yes_no` global these helpers read. No translation step, so
         the GUI values and the core values have to be the same strings — which
@@ -167,7 +167,7 @@ class TestGuiAgreesWithTheCore:
         import inspect
         from gui.tabs import component_tab
 
-        source = inspect.getsource(component_tab.ComponentTab._run)
+        source = inspect.getsource(component_tab.ComponentTab._start)
         assert "overwrite_mode = self._var_overwrite.get()" in source
 
 

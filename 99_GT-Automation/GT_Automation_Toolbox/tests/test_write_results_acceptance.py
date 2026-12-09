@@ -35,7 +35,6 @@ def pending(work_package, why):
     return pytest.mark.xfail(strict=True, reason=f"{work_package}: {why}")
 
 
-@pending("WP-6", "I-5: CSV headers carry no units")
 def test_csv_header_names_the_time_and_value_units(tmp_path):
     from write_results.Pipeline.Results_Creation.sensor_timeseries_csv_writer import (
         write_sensor_timeseries_csvs,
@@ -54,7 +53,6 @@ def test_csv_header_names_the_time_and_value_units(tmp_path):
     assert "bar" in header
 
 
-@pending("WP-4", "I-6: the second signal with the same unit and position is dropped")
 def test_pressure_and_pressure_drop_are_both_kept(extractor):
     doc = FakeGlxDoc(["BoL_100"], [FakePart("Res-P1", [
         dataset("Pressure_bar", [1], [2.0]),

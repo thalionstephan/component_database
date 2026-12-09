@@ -57,7 +57,7 @@ The GT Automation Toolbox is a Python desktop application (Tkinter GUI) that aut
 **Python dependencies:** `pywin32`, `numpy`, `pandas`, `openpyxl`, `pyyaml`, `py4j`, and for the Visualization tab `matplotlib`, `asammdf`, `mplcursors` (all pinned in `requirements.txt`; `mplcursors` is optional at run time, it only adds the hover read-out)  
 All other dependencies (`tkinter`, `tomllib`, `re`, `threading`, `logging`) are stdlib.
 
-`py4j` must match the gateway jar shipped with the GT-SUITE install it talks to — for GT-SUITE 2026 that is `py4j-0.10.9.7.jar` (in `%GTIHOME%\v2026\GTsuite\ext\libs\`), so pin `py4j==0.10.9.7`. `gtisoft` is **not** a pip package: it is loaded out of `gtsuite.jar` via the `sys.path.append(...)` of `%GTIHOME%\v2026\GTsuite\ext\gtsuite.jar` that each backend does before importing it, so it only requires a valid `GTIHOME` — never `pip install`.
+`py4j` must match the gateway jar shipped with the GT-SUITE install it talks to — for GT-SUITE 2026 that is `py4j-0.10.9.7.jar` (in `%GTIHOME%\v2026\GTsuite\ext\libs\`), so pin `py4j==0.10.9.7`. `gtisoft` is **not** a pip package: it is loaded out of `%GTIHOME%\<gt_version>\GTsuite\ext\gtsuite.jar` by the one shared loader `toolbox.gt_session.load_gt_api()`, which every backend calls before using GT-SUITE (`gt_version` in `[gt_suite]`, default `v2026`; changed 2026-12-08, before that each backend appended a hardcoded `v2026` path itself). It therefore only requires a valid `GTIHOME` (a missing one raises `EnvironmentError` with a message) — never `pip install`. Only the standalone PID script (`controller_parameter_creation/`, hardcoded `v2025`; its repair waits for the owner's controller-to-parameter table) and the archived scripts in `write_results/Pipeline/00_Archive/` still build the path themselves.
 
 Install the dependencies with `pip install -r requirements.txt` (generated from the working `.venv`; `gtisoft` is deliberately absent, see above).
 
@@ -91,6 +91,7 @@ glx_eol     = ""
 [gt_suite]
 port_ise    = 25333   # GT-ISE application port
 port_post   = 25335   # GT-POST application port
+gt_version  = "v2026" # version folder under %GTIHOME%; the jar is <GTIHOME>/<gt_version>/GTsuite/ext/gtsuite.jar
 
 [project]
 name         = "Nazara"
@@ -128,6 +129,8 @@ GT_Automation_Toolbox/
 ├── gui/                           GUI layer
 │   ├── __init__.py
 │   ├── app.py                     App class: root window, notebook, log panel
+│   ├── runner.py                  TaskRunner: one background run per tab, Tk only on the main thread (WP-R1)
+│   ├── style.py                   One look for every tab: colours, fonts, form_row, buttons, table_window
 │   └── tabs/
 │       ├── __init__.py
 │       ├── component_tab.py       Tab 1 — Component Creation
@@ -157,12 +160,20 @@ GT_Automation_Toolbox/
 │   ├── logging_setup.py           TkLogHandler, setup_logging()
 │   ├── excel_cache.py             Memoised Excel reads (read_sheet/read_mapping)
 │   ├── model_snapshot.py          Compare generated .gtc/.gtm + results against a baseline
-│   └── progress.py                ProgressReporter + OperationCancelled
+│   ├── progress.py                ProgressReporter, OperationCancelled, UiQueue
+│   ├── gt_session.py              load_gt_api() (gt_version), wait_for_port, open/close documents and sessions (WP-R5)
+│   ├── gt_files.py                find_files(), safe_remove(), SIM_OUTPUT_SUFFIXES (WP-R5)
+│   ├── gt_dat.py                  One .dat parser: DatModel, records, state tables (WP-R2)
+│   ├── glx_db.py                  One GLX SQLite reader: open_glx, cases, traces, case labels, cache (WP-R3)
+│   ├── gt_model.py                The .gtm stored in a GLX: confirm_state_lists()
+│   ├── units.py                   Unit spelling, DN/port sizes, map_dn, flow/pressure converters (WP-R4)
+│   └── gt_units.py                GT unit id -> name and category (753 ids) (WP-R4)
 │
 ├── component_creation/
 │   ├── config.py
 │   └── core/
-│       └── component_creation_core.py
+│       ├── component_creation_core.py
+│       └── run_context.py         RunContext: the state of one run, passed as `run` (2026-12-08)
 │
 ├── version_updated/
 │   └── core/
@@ -175,7 +186,8 @@ GT_Automation_Toolbox/
 │       ├── Models/                component.py, models.py
 │       ├── Population/            per-component-type populators
 │       ├── Results_Creation/      sensor_ts, summary, pipe tables
-│       ├── Results_Extraction/    glx reader, data_loader, merger
+│       ├── Results_Extraction/    glx reader, data_loader, merger; result_interpreter.py = the one
+│       │                          interpretation shared by the sqlite and gtpost backends
 │       └── Utils/                 errors, diagnostics, fs
 │
 ├── delete_files/
@@ -192,9 +204,12 @@ GT_Automation_Toolbox/
 │   │   ├── dat_layout.py          read_layout(): parts, connections, compounds, case inputs from the .dat
 │   │   ├── results.py             ModelResults: case results and time signals from the .glx; EXCLUDED_NAMES
 │   │   ├── discovery.py           find_models(), glx_for_dat(): .dat/.glx pairs below a folder
-│   │   └── gt_units.py            GT unit table (id -> unit name, category)
+│   │   └── gt_units.py            Re-export of toolbox/gt_units.py (kept for old imports)
 │   └── gui/
-│       └── viewer_window.py       open_viewer(): map canvas, Info / Case results / Signals, worker thread
+│       ├── viewer_window.py       open_viewer(): map canvas, Info / Case results / Signals, worker thread
+│       ├── symbols.py             Engineering symbols per GT template
+│       ├── declutter.py           Overlap-free placement of symbols and labels
+│       └── palette.py             The one diagram palette, built on gui/style.py (D-RF-5)
 │
 ├── piping_creation/               Piping automation (added 2026-07)
 │   ├── __init__.py
@@ -234,29 +249,31 @@ app.show_result_window(title, rows) # Opens a Treeview result popup
 
 ### Tab pattern
 
-Every tab is a `ttk.Frame` subclass. The lifecycle is identical across all tabs:
+Every tab is a `ttk.Frame` subclass. Since 2026-12-08 (WP-R1) the tabs Component Creation, Version Update, Write Results, Delete Files, Piping Creation and Visualization share one run lifecycle, `gui/runner.TaskRunner`; before that each tab repeated its own start/run/finish code and four of them called Tk from the worker thread:
 
 ```
 _start() [main thread]
-  ├── check app.is_running() — warn and return if busy
-  ├── app.start_run()
-  └── threading.Thread(target=_run, daemon=True).start()
+  ├── read every form value (no widget is read later)
+  └── runner.launch(work, done)        busy check (app run lock, or only this runner
+                                       with exclusive=False), progress reset, run
+                                       button disabled, worker started
 
-_run() [worker thread]
-  ├── reporter = app.make_reporter(progress_bar, status_label)
-  ├── ... call backend function(s) with reporter.update as progress_callback ...
-  ├── messagebox.showinfo("Done", ...)
-  except Exception:
-  │   messagebox.showerror("Error", str(e))
-  finally:
-      app.finish_run()
-      re-enable run button
+work(reporter) [worker thread]
+  └── calls the backend with reporter.update as progress_callback; no Tk call
+
+done(result) [main thread, via app.ui]
+  ├── result dialog / window
+  ├── or "<name> cancelled by user." / the error text (overridable: on_cancelled, on_error)
+  └── finally: run lock released, run button enabled
 ```
+
+A worker that needs the user in the middle of a run (the Piping tab's file chooser, `select_file_cb`) asks through `app.ui.call(fn)`, which runs `fn` on the main thread and waits for its result. The Model Viewer tab only scans a folder; it runs its own worker thread and posts the result through `app.ui`.
 
 ### Thread safety
 
 - Tkinter widget state is only modified from the main thread. Worker threads hand work over through a `UiQueue` (`toolbox/progress.py`) owned by `App`: `post(fn)` only puts `fn` on a thread-safe queue, and the main thread drains it from a short `after` poll. A worker therefore makes no Tk call; the older `root.after(0, fn)` from the worker is kept only as the fallback for a reporter or log handler built without a queue (changed 2026-11-02)
-- The Write Results tab follows this completely (changed 2026-11-02): the form is read on the main thread (`_collect_params`) and handed to the worker, `ResultsTab._run` calls no Tk function and posts its outcome to the queue, and `_finish` shows the dialog and releases the run on the main thread. The other tabs still read widgets and show dialogs from their worker threads; only their progress and log lines use the queue.
+- Every tab follows this completely: the Write Results tab since 2026-11-02, the others since 2026-12-08 through `TaskRunner` (see Tab pattern). Forms are read on the main thread, workers call no Tk function, and dialogs, result windows and the run release happen on the main thread. Tests: `tests/test_gui_runner.py`, `tests/test_gui_thread_queue.py`.
+- The GUI tests share one Tk root, and `tests/conftest.py` runs the cyclic garbage collector on the main thread after each Tk test: a destroyed widget collected in a worker thread calls Tcl from that thread and breaks later `Tk()` roots (REFACTORING_PLAN.md, S-7).
 - `ProgressReporter.update()` calls `root.update_idletasks()` after updating the bar and label
 - Cancellation uses a `_cancel_ref = [False]` mutable list; `reporter.is_cancelled()` reads `[0]`
 - py4j (GT-SUITE Java bridge) DEBUG logs are suppressed at WARNING level in `setup_logging()` to prevent the Tkinter event queue from flooding
@@ -375,7 +392,11 @@ The consequence was silent and permanent: the sheets those exceptions exist to e
 
 **Sheets that are still built although their names are not PDM numbers** — `List` (three `3_PressureControlValve` suppliers), `TestRigExhFlap`, `DN25Intermediate`, `CheckValveFromAirSupplyModule`, `Valve_block-006.000.0281`, `Archive-003.037.0002`. That follows from the rule, not from an oversight: a sheet is data unless it matches a known exception, and none of these do. Excluding any of them is one new keyword; the alternative — a positive rule about what a sheet must contain to count — was considered and deliberately rejected, because the workbooks are the source of truth. The junk folders and QA rows produced before the fix are still on disk; removing them is a data decision, not a code one.
 
-**GT-ISE/GT-POST session lifecycle (fixed 2026-07):** `run_model_generation()` starts GT-ISE (`port_ise`) and attaches a GT-POST view to it (`Application.get_instance(application_type='gtpost', port=port_post, from_application=ise_app)`). The whole database walk and generation loop runs inside a `try/finally`; the `finally` always calls `_close_gt_sessions(ise_app, post_app)`, which closes every open document on both applications, releases the GT-POST adapter (`post_app.close()` — this only decrements a reference count, since it is a view *into* GT-ISE, not a separate process), and finally force-closes GT-ISE itself (`ise_app.close(force=True)`), which is what actually ends the process and frees its license seat.
+**GT-ISE/GT-POST session lifecycle (fixed 2026-07):** `run_model_generation()` starts GT-ISE (`port_ise`) and attaches a GT-POST view to it (`Application.get_instance(application_type='gtpost', port=port_post, from_application=ise_app)`). The whole database walk and generation loop runs inside a `try/finally`; the `finally` always calls `_close_gt_sessions(ise_app, post_app)`, which closes every open document on both applications, releases the GT-POST adapter (`post_app.close()` — this only decrements a reference count, since it is a view *into* GT-ISE, not a separate process), and finally force-closes GT-ISE itself (`ise_app.close(force=True)`), which is what actually ends the process and frees its license seat. Since 2026-12-08 the open and close go through `toolbox/gt_session.py` (`load_gt_api`, `close_sessions`); the close order above is kept exactly.
+
+**Run state — `RunContext` (2026-12-08).** The state of a run used to live in module globals (`app`, `doc_gtc`, `doc_gtm`, `results`, the current component and model, …), so a second run in the same GUI session started with the first run's results and documents. It now lives in one `RunContext` (`component_creation/core/run_context.py`), created fresh by every `run_model_generation()` call and passed explicitly as the first parameter `run` to the stage functions (`creating_model_sequence`, `creating_gtc_model`, `process_gtm_model`, `running_simulation`, `extracting_data`, `process_glx_file`, `create_excel`, `find_templates`, `save_result`, …). The part handlers read it as `ctx.run` (`ProcessingContext.run`). The module has no `global` statement left. `run_model_generation()`'s signature and return value (`run.results`) are unchanged, so the GUI call is the same. Tests: `tests/test_component_creation_run_context.py`. Not yet run against GT-SUITE.
+
+**Stale results are not judged (2026-12-08, external review).** `process_gtm_model()` returns its stage (`GTM_SIMULATED`, `GTM_NO_TEMPLATE`, `GTM_EXISTS`, `GTM_SIM_DISABLED`), and `extracting_data()` runs only when this call simulated (`GTM_SIMULATED`). Before a simulation `running_simulation()` deletes the model's previous `.dat`, `.out`, `.sim`, `.wrn`, `.glx` and `.err`, so a result left over from an earlier run can no longer decide this run's outcome. Tests: `tests/test_component_creation_stage_result.py`.
 
 Previously the function never closed either application — not even on a successful run — so GT-ISE stayed running (and holding a license) after Component Creation finished. Since **Write Results** starts its own, separate GT-POST session on a different port, running it afterwards without closing the Component Creation session required a second license seat at the same time. `process_glx_file()`'s GLX-document close was similarly not exception-safe (a comparison/Excel-writing error would leave that document open); it is now wrapped in `try/finally` as well.
 
@@ -736,13 +757,19 @@ Previously the session was left running in two ways: (1) `Application.get_instan
 - The pipe is found by its name in the database: an exact match (case-insensitive), else the single part whose name ends with it. A `Res-` part is never taken; more than one candidate means none is taken and the reason goes to the notes.
 - BoL values (temperature, pressure, mass flow) come from the case labelled `BoL_100` and are read like the sensor values above (inlet end, no interpolation). If there is no such case, or more than one, the BoL values stay empty and a note says so.
 - Max values (temperature, pressure, mass flow) come from the time traces, each case on its own, largest value over all cases, with the D-WR-5 rule: samples in the first `pipe_max_ignore_first_s` (default 1.0 s) are ignored, and a maximum only counts when it is held for at least `pipe_max_min_hold_s` (default 0.2 s). Every peak excluded by this rule is written to the notes (`excluded peak: ...`). Open owner decision: a threshold deciding which excluded peaks are reported; currently every one is noted.
-- The diameter is the part's `dp_il` result (mm) at the last case.
+- The diameter is the part's `dp_il` result (mm) at the last case. Its DN is the size whose inner diameter in the component library's table (`toolbox.units.DN_TO_MM`, DIN 2448) is nearest (`map_dn`), over every size of that table, DN2 to DN300 (D-RF-2 and Q-RF-1, ruled 2026-12-08; before, the pipe table used its own list DN15…DN200 with mostly outer diameters, so an 8 mm bore became DN15 and now becomes DN6). An exact tie goes to the smaller DN.
 
 *Missing sensors (WP-10).* A sensor that is not in the model, matches more than one sensor, or has no source (`not_in_model`, `ambiguous_match`, `no_source`) is reported by name: one warning in the log per file and sensor, a `# Missing sensors (N):` section in the diagnostics text next to the summary, `missing_sensors` and `missing_sensors_count` in the summary JSON, and an error line in the run (`missing sensors: N: ...`), so the run outcome is `partial`.
 
 *New settings in `[write_results]`:* `glx_cache_dir` (default empty), `glx_cache_keep` (`true`), `extraction_backend` (`"sqlite"`), `pipe_max_ignore_first_s` (`1.0`), `pipe_max_min_hold_s` (`0.2`).
 
-*Time series* come from the database as well and now include flow sensors (F).
+*Time series* come from the database as well and now include flow sensors (F). Since 2026-12-08 (WP-6, register I-5) the export mode chooses the file it reads: `BoL`/`BoL100` the BoL result, `EoL`/`EoL100` the EoL result, `All` both, merged by the same lifecycle rule as the component phase (`lifecycle_merge`, see "Combining the BoL and EoL files"). With no EoL file selected every mode reads the one file. A selected file that has no open source is reported as a run error, never replaced by the other file. Each CSV has a header with units, `time [s],value [<unit>]` (the bare name when the unit is unknown). Tests: `tests/test_write_results_timeseries_source.py`.
+
+*One result interpreter (2026-12-08).* Both backends, `sqlite` (`sqlite_res_extractor.py`) and `gtpost` (`glx_res_extractor.py`), only read datasets and pass them on as entries `(label, unit, {case: value}[, short])`. Every interpretation rule lives once, in `Results_Extraction/result_interpreter.py` (`build_block`, `fluid_info_for`): label, position, unit check, parameters and species. Two rules changed with it:
+- *Signal identity (I-6, I-19).* Within one case and position the first signal of a quantity keeps the quantity key (`pressure`, `temperature`, …), which existing readers such as the HE populator use. Every later distinct signal is kept under its own label (`PressureDrop_bar`, `Coolant_PressureDrop_bar`); a clash gets `#2`, `#3`. A repeated label keeps its first value. Before, a second signal of a quantity overwrote or dropped the first, so pressure drops and the compressor coolant signals were lost. On `PipeDiams.glx` five signals per case are now kept that were dropped before (`VolumeFlowOut2_m3h`, `VolumeFlowInlet_m3h`, `PressureOutlet2_bar`, `Water(g)_Vol%`, `Cold-Mixture_N2g_molefrac`).
+- *Species (I-20).* `H2` is a species. Mole fractions go to `Inlet_Mixture`, `Outlet_Mixture`, `Hot_Mixture` or `Cold_Mixture` by their prefix; outlet fractions no longer overwrite the inlet ones (on `PipeDiams.glx` reactor `RX_CR_602` showed its outlet composition as inlet).
+
+Tests: `tests/test_result_interpreter.py` (including one test that feeds the same data through both backends and expects the same block).
 
 *Summary file.* For `sqlite` the summary JSON has extra sections: `backend`, `sensor_trace` (per sensor what was reported instead of filled), `valve_not_found` (valve and reason), `sensor_map_problems` (problems found in the model while building the sensor map), `res_problems` (a `Res-` block withheld because two candidates were found) and `pipe_notes` (e.g. a pipe diameter that could not be resolved, excluded peaks), plus `missing_sensors` and `missing_sensors_count` when a sensor is missing. The same items are counted as run errors, so such a run reads `partial`.
 
@@ -769,19 +796,21 @@ Known limits: *skipped by design* is always 0 until the feedback-type policy is 
 
 **Identity, merge and dispatch (added 2026-11-02).** Each component's result block carries its identity from the component list: `name_short`, `component_long`, `component_type` (the normalised type, `O` for the feedback types OPV, OBV, OSV and OCO), `raw_type` and `pid`. The **type** decides which populator runs (`HE`, `CR`, `CO`, `HT`, `PU`, the valve types, the sensor types), and everything else, including type `O`, goes to the generic populator. Name substrings are only the fallback for a caller that supplies no type, because they misfire: `CO` is the functional-unit code of every component of that unit, and `PU` is inside `OPU`. The same flaw sat in the valve and sensor populators, whose own type detection took the text before the first underscore of the long name; with the current naming (`<unit>_<sub-unit>_<type>_<number>`) that is the functional-unit code, so the valve populator recognised no valve and returned without writing or raising anything.
 
-**Combining the BoL and EoL files (added 2026-11-02, `Pipeline/lifecycle_merge.py`).** With one file selected every case in it is used. With a BoL and an EoL file selected, the BoL file contributes the cases labelled `BoL_...` and the EoL file those labelled `EoL_...`; a case labelled for the other lifecycle is **excluded and reported** as a run error (file, case names, number of components), so the run reads `partial`. A case without a lifecycle label (`SoC-HP`, `SoC-LP`) keeps its file's lifecycle (`BoL_SoC-HP`, `EoL_SoC-HP`). A case name is never overwritten: a clash keeps the first and is reported. Block metadata is merged by what a difference means: provenance (`created`, `source_file`, `source_path`, `resolved_via`) is collected and never a conflict; `plot_labels` and `positions` are unions; any other property (the valve geometry, the fail position) on which the two files give different values is **withheld** (not written) and reported, because picking one would be a guess. `meta["source_file"]` is the file name and `source_path` the path, never the GT document object. All of these rules are owner-confirmed: the first two and the no-silent-overwrite requirement on 2026-11-02, the reporting of a mismatching case, the SoC rule, the clash handling, the metadata policy and the GUI export mode on 2026-12-07 (register group A). The time-series export still reads the BoL document.
+**Combining the BoL and EoL files (added 2026-11-02, `Pipeline/lifecycle_merge.py`).** With one file selected every case in it is used. With a BoL and an EoL file selected, the BoL file contributes the cases labelled `BoL_...` and the EoL file those labelled `EoL_...`; a case labelled for the other lifecycle is **excluded and reported** as a run error (file, case names, number of components), so the run reads `partial`. A case without a lifecycle label (`SoC-HP`, `SoC-LP`) keeps its file's lifecycle (`BoL_SoC-HP`, `EoL_SoC-HP`). A case name is never overwritten: a clash keeps the first and is reported. Block metadata is merged by what a difference means: provenance (`created`, `source_file`, `source_path`, `resolved_via`) is collected and never a conflict; `plot_labels` and `positions` are unions; any other property (the valve geometry, the fail position) on which the two files give different values is **withheld** (not written) and reported, because picking one would be a guess. `meta["source_file"]` is the file name and `source_path` the path, never the GT document object. All of these rules are owner-confirmed: the first two and the no-silent-overwrite requirement on 2026-11-02, the reporting of a mismatching case, the SoC rule, the clash handling, the metadata policy and the GUI export mode on 2026-12-07 (register group A). Since 2026-12-08 the time-series export follows the same rule (see "Time series" above); before, it always read the BoL document.
 
 The header lookups have one contract (`Pipeline/Population/sheet_helpers.py`): the shared helper takes `(ws, labels, *, diag=False)` and returns `{column: label}`; `header_text_columns`, `canonical_columns` and `label_rows` return what each populator needs, and the GeneralInformation writers write the value column only, so the template's unit cells survive. Feedback components are filled from `O.xlsx` (decision D-WR-2); `OPU`, `S`, `B` and the blank type get no file and are reported as `missing_template` failures (group B, ruled 2026-12-07).
 
-Not fixed here, and worth knowing: `Position Feedback` is always `No`; several real heater, compressor and reactor header texts are outside the shared header vocabulary, so those columns stay empty (WP-2b); no mixture cell is written for any component family; and the HE writes config constants as project and revision. HE, reactor, heater, compressor and pump components now reach their own populators and each is covered end to end. Details and tests in `write_results/DECISIONS_AND_WORK_PACKAGES.md`.
+Not fixed here, and worth knowing: `Position Feedback` is always `No`; several real heater, compressor and reactor header texts are outside the shared header vocabulary, so those columns stay empty (WP-2b); no mixture cell was written for any component family (fixed 2026-12-08, see "Mixture cells" below); and the HE writes config constants as project and revision. HE, reactor, heater, compressor and pump components now reach their own populators and each is covered end to end. Details and tests in `write_results/DECISIONS_AND_WORK_PACKAGES.md`.
 
 **State-of-charge rows (2026-11-02, ruled 2026-11-03).** The real results name their state-of-charge cases `EoL_-2` and `EoL_-1`. The owner ruled: case -1 is SOC-LP and case -2 is SOC-HP. That assignment is written once, in `Pipeline/soc.py` (`ASSIGNMENT`); extraction, the case-label parser and the generic writer follow it, and the older definitions, which said the opposite, are removed. The generic populator therefore fills the SOC rows. The other populators still skip them (register I-32). Setting `ASSIGNMENT = None` returns every consumer to the undecided state, in which nothing is written under a SOC row and the run reports it.
 
 **Position Feedback (2026-11-02).** The valve templates PV, SV and TV have a `Position Feedback` row. It reads `Yes` where a feedback is established and `unresolved` otherwise, never `No`, and each unresolved valve is reported in the run; the authoritative source of the pairing is still undecided (register D-WR-6).
 
-**Template-header compatibility and run identity (WP-2b, 2026-11-02).** The populators match the columns of the REAL template headers: the shared vocabulary knows the heater and compressor wordings, and the reactor matches by the header's quantity, ignoring the unit written in brackets. The heat exchanger writes the project, revision and P&ID number of the run and the names of the files the results came from, not the settings file's. Columns whose meaning is not established are left empty and listed, never mapped by guess: the HE cold-side `cp inlet [W/(mK)]` (a conductivity unit), the reactor's second density column and the compressor's `Coolant heat [W]`; the coolant columns and every mixture column are empty because of WP-4. `TestNoColumnIsSilentlyEmpty` lists each empty header of the four families with its reason. The bracketed unit does not decide the match but IS checked before a value is written (`Population/units.py`): a header in another unit than its signal, or a dataset in another unit than its plot name, gets no value and the run reports a `unit mismatch` (no conversion; that is WP-4). Other real templates have unmatched headers too (register I-22). The configured GLX (`PipeDiams.glx`) has no result part for 23 of 41 representative components, among them every heater probed, so the heater populator cannot be checked against it (register, "Real-GLX inspection").
+**Template-header compatibility and run identity (WP-2b, 2026-11-02).** The populators match the columns of the REAL template headers: the shared vocabulary knows the heater and compressor wordings, and the reactor matches by the header's quantity, ignoring the unit written in brackets. The heat exchanger writes the project, revision and P&ID number of the run and the names of the files the results came from, not the settings file's. Columns whose meaning is not established are left empty and listed, never mapped by guess: the HE cold-side `cp inlet [W/(mK)]` (a conductivity unit), the reactor's second density column and the compressor's `Coolant heat [W]`; the coolant columns and every mixture column were empty because of WP-4 (both filled since 2026-12-08: the coolant signals through the signal-identity rule, the mixtures as described under "Mixture cells"). `TestNoColumnIsSilentlyEmpty` lists each empty header of the four families with its reason. The bracketed unit does not decide the match but IS checked before a value is written (`Population/units.py`): a header in another unit than its signal, or a dataset in another unit than its plot name, gets no value and the run reports a `unit mismatch` (no conversion; that is WP-4). Other real templates have unmatched headers too (register I-22). The configured GLX (`PipeDiams.glx`) has no result part for 23 of 41 representative components, among them every heater probed, so the heater populator cannot be checked against it (register, "Real-GLX inspection").
 
-**Pressure reference (WP-3, 2026-11-02).** Gauge pressure is absolute pressure minus **1.0 bar** for every component family (decision D-WR-3). `config.ABS_TO_GAUGE_OFFSET` is the only constant and `Pipeline/Population/pressure.py` the only conversion (`to_barg`, `to_bara`). The offset is applied only to an **absolute** pressure that becomes a gauge pressure; `is_absolute_pressure(label)` tells the two apart by the canonical GLX label, so `PressureDrop_bar`, `PressureLoss_bar` and `Coolant_PressureDrop_bar` are never offset (a drop is a difference; the offset cancels). Cells hold the full-precision value; display rounding is an Excel number format (`0.0`, set only on a cell still on `General`, so a format the template already has is respected; `0.0000` for the heater and compressor mixture fractions). Tests: `test_write_results_wp3.py`.
+**Pressure reference (WP-3, 2026-11-02).** Gauge pressure is absolute pressure minus **1.0 bar** for every component family (decision D-WR-3). `config.ABS_TO_GAUGE_OFFSET` is the only constant and `Pipeline/Population/pressure.py` the only conversion (`to_barg`, `to_bara`). The offset is applied only to an **absolute** pressure that becomes a gauge pressure; `is_absolute_pressure(label)` tells the two apart by the canonical GLX label, so `PressureDrop_bar`, `PressureLoss_bar` and `Coolant_PressureDrop_bar` are never offset (a drop is a difference; the offset cancels). Cells hold the full-precision value; display rounding is an Excel number format (`0.0`, set only on a cell still on `General`, so a format the template already has is respected). Tests: `test_write_results_wp3.py`.
+
+**Mixture cells (2026-12-08, register I-20; format confirmed by the owner 2026-12-09: "THe decimals are fine as you did it.").** A mixture cell holds the composition as text, species and mole fraction rounded to three decimals, e.g. `N2:0.700; H2:0.300`, always built by `template_populator.format_mixture_str`. The heater and compressor (inlet) and the heat exchanger (hot and cold side) write it through one helper, `template_populator.write_mixture_columns`; the reactor (inlet and outlet) through its own `write_reactor_mixtures`, which now finds its operating-point rows with the shared `op_row_index`. Before, the heater and compressor wrote a number with the format `0.0000`, and the reactor's writer never found its row, so no family got a mixture value. The text form is the one the reactor template already used. Not yet filled: the mixture column of the WD and WS templates (the generic populator has no mixture writer). Labels the interpreter does not recognise as species stay out of the mixture: on `PipeDiams.glx` the cold side of `RX_HE_801` (`O2g`, `N2g`) and the `Inlet-MixtureCO2_molefrac` label of `RX_CR_601`/`RX_CR_602` (no `_` after `Mixture`); both wait for a model label fix or an owner rule. Tests: `tests/test_write_results_mixtures.py`.
 
 ### Tab 4 — Delete Files
 
@@ -812,15 +841,16 @@ See Section 7 for the full workflow description.
 **Inputs:**
 - Measurement: one or more `.mf4`/`.mdf` files (read with `asammdf`, per channel on demand; a file that cannot be opened is listed and the others still load).
 - GT: a result `.glx`, read straight from its SQLite database and the `.dat` beside it, with no GT-SUITE and no licence. The unpacked database is cached in `glx_cache_dir` (`[write_results]`, see Tab 3). A sensor's GT trace is the `actvar` of its `SN_<name>` node, in the user unit of its `SensorConn`. The GLX field is pre-filled with `glx_bol`.
-- Legacy: a GT `.pkl` (dict of `{name: {time, value, unit}}` plus `state_machine`). Only open pickles you made yourself.
+- GT states (2026-12-08): every state-machine part (`FiniteStateManager` or `EventManager`) records `activevent`, the 1-based number of its active state. The names come from the `.dat` beside the GLX: a `FiniteStateManager` object's first table (one `% <name> …` row per state), an `EventManager` object's `EVENTDESC` list. They are read per file, because models differ (the main state machine has between 8 and 36 states) and names repeat (`Wait`), so a state is shown as number and name (`12 Wait`). The names are checked against the model copy stored inside the GLX (the `.gtm` the run used): if that copy holds a different list, the machine is marked "names differ from the model that was run". A part the copy does not contain is not checked and not marked. Checked on 441 `.dat` files under the GT model folders (2363 state tables, no parse failure) and on `PipeDiams.glx` (the 36 recorded outputs of the main machine match the active state's row). Code: `toolbox/gt_dat.py` (`StateTable`, `DatModel.state_machines`), `toolbox/gt_model.py` (`confirm_state_lists`), `visualization/core/states.py` (`numbered_state_events`), `GtResult.state_machines()` / `states()`.
+- Legacy: a GT `.pkl` (dict of `{name: {time, value, unit}}` plus `state_machine`). Only open pickles you made yourself. Its states are named by the fixed table `catalog.GT_SIM_STATE_NAME` (15 numbers), which fits only the model it was written for.
 
 **How to use:**
 1. Measurement sub-tab: add files, **Load**. The state events (MainState/SubState/StepState) are listed; tick the states whose time ranges should be used (no state selected = the whole trace).
-2. GT sub-tab: pick the `.glx`, **Load**, choose the case. The GT sensors appear with type and unit.
+2. GT sub-tab: pick the `.glx`, **Load**, choose the case. The GT sensors appear with type and unit. **State machine** lists the model's state machines, largest first (the main machine); **GT states** shows its states in the chosen case. Tick states to use their time ranges for the GT traces when no measurement state is ticked.
 3. Select channels and GT sensors (the search box filters the list).
 4. Choose the filter: None, Moving average or PT1 (window or time constant in seconds), and the GT time offset in seconds (shifts the GT time axis to align it with the measurement).
 5. **Plot selected** draws one subplot per unit with a shared time axis (measurement solid, GT dashed). More than 10000 points are downsampled for drawing only.
-6. **Suggest pairs** lists measurement channel / GT sensor pairs with the same type letter and number, scored higher when the GT subsystem code also appears in the channel name. Ties are marked and never picked automatically; you confirm the pair. **Plot pair** draws both traces and their difference (measurement minus GT, on the measurement time base, over the time overlap) with mean/min/max statistics.
+6. **Suggest pairs** lists measurement channel / GT sensor pairs with the same type letter and number, scored higher when the GT subsystem code also appears in the channel name. Ties are marked and never picked automatically; you confirm the pair. **Plot pair** draws both traces and their difference (measurement minus GT, on the measurement time base, over the time overlap) with mean/min/max statistics. Since 2026-12-08 the difference converts between pressure units (Pa, kPa, MPa, mbar, bar) and between °C and K; any other pair of different units (gauge against absolute pressure included) raises `compare.UnitMismatch`, and then no difference is drawn or exported. GT-state time ranges are cut in native GT time before the time offset is applied, and the moving average keeps the trace length for any window.
 7. **Export plotted...** writes the plotted traces to `.xlsx` or `.csv`: one sheet, a time column and one column per trace.
 
 **New dependencies:** `matplotlib==3.11.2`, `asammdf==8.8.35`, `mplcursors==0.7.1`.
@@ -855,7 +885,7 @@ See Section 7 for the full workflow description.
 
 **Cache settings reused:** the viewer reads the `.glx` through the same reader as Write Results and uses `[write_results]` `glx_cache_dir` and `glx_cache_keep` (see Tab 3 and §3): the unpacked database is cached and reused while the `.glx` is unchanged. The tab passes both to the viewer.
 
-**Physical values only:** only parts named in the `.dat` are queried (this drops `GLOBAL`, the `Flow 1 (Column 1)` circuit rows and `PARAMETER`), and on those parts the solver and bookkeeping results are dropped: circuit bookkeeping (`circ`, `circ_phy`, ...), step and iteration counters, convergence monitors, run-time statistics and the time vectors. The list is the constant `EXCLUDED_NAMES` in `model_viewer/core/results.py`; change it there. Units come from the unit id: first the spelling of `glx_sqlite.UNIT_NAMES`, then the vendored `model_viewer/core/gt_units.py` (753 ids copied from GT 2026), else the id as a number. The GT install is never read at run time.
+**Physical values only:** only parts named in the `.dat` are queried (this drops `GLOBAL`, the `Flow 1 (Column 1)` circuit rows and `PARAMETER`), and on those parts the solver and bookkeeping results are dropped: circuit bookkeeping (`circ`, `circ_phy`, ...), step and iteration counters, convergence monitors, run-time statistics and the time vectors. The list is the constant `EXCLUDED_NAMES` in `model_viewer/core/results.py`; change it there. Units come from the unit id: first the spelling of `glx_sqlite.UNIT_NAMES`, then the vendored GT unit table `toolbox/gt_units.py` (753 ids copied from GT 2026; `model_viewer/core/gt_units.py` re-exports it since 2026-12-08), else the id as a number. The GT install is never read at run time.
 
 **Symbols and legend (WP-MV2):** every part and connection icon is drawn as an engineering symbol chosen by its GT template (`model_viewer/gui/symbols.py`, own P&ID-style vector drawings; GT's icon artwork is not used). The main parts have dedicated symbols: pipe (flanged bar), orifice (circle, black outline, white inside), valve (bow-tie with actuator), check valve (one-way triangle against a stop bar), heat exchanger (ring with zig-zag); valves and orifices are GT *connections*, so their symbols sit on the wire. Further categories: boundary, compressor / fan, turbine, heat transfer, mechanical, sensor, actuator, control blocks (gain, Σ, f(x), PID, if/switch, lookup table, signal generator …), result, other. Style: small technical line drawings (dark slate outlines on white, muted blue for flow-path equipment, light grey for control blocks, red only for the selection), one stroke weight; a symbol keeps a readable screen size at any zoom (equipment 22–40 px, control blocks and sensors 18–30 px, connection icons 16–26 px, pipe bars 5–10 px thick) instead of filling its GT box, and clicks, the selection outline and wire ends follow the drawn symbol. No overlaps (`model_viewer/gui/declutter.py`): parts stay at their GT positions; colliding symbols shrink to their minimum size and connection icons slide along their own wire; each label takes the first free spot around its symbol (below, above, right, left, then the corners; main parts first) and is shown only in the hover tooltip when no spot is free. A test checks every level of every model in the database for zero overlaps. A legend in the top-left corner of the map (toolbar toggle **Legend**, click its header to collapse) lists only the categories and wire styles present on the current map level. Labels have a minimum size and a white backing; connection icons are labelled only in the hover tooltip; at low zoom only the main parts keep their label. The Info tab shows a model summary until something is selected; a selected part's wires are drawn red. To give a new GT template its symbol, add it to the matching rules in `symbols.py` (`symbol_for`) and to the expected-category table in `tests/test_model_viewer_symbols.py`.
 
@@ -1041,14 +1071,14 @@ The handoff file between Build and Automation is a flat YAML list. Each entry re
 | `pdm` | PDM number without suffix (e.g. `"011.001.0042"`) |
 | `port` | Port identifier — `"Inlet_N"`, `"Outlet_N"`, or `"cap"` |
 | `port_descr` | Human-readable description used as the port's `DESC` attribute |
-| `dimension` | For straight pipes: `"D=<mm> L=<mm>"` |
+| `dimension` | For straight pipes: `"D=<mm> L=<mm>"`. Decimals are read in full (`D=25.4`, also `D=25,4`); since 2026-12-08 a missing or non-numeric `D=`/`L=` raises a `ValueError` naming the PDM instead of building a pipe from a truncated number |
 | `pnid_name` | P&ID tag; used as GT part name for valves and components |
-| `file_path` | Absolute path to `.gtc` or `.gtsub` file |
+| `file_path` | Absolute path to `.gtc` or `.gtsub` file. When it is empty the run asks for the file: in the GUI a file chooser on the main thread (`PipingOrchestrator(..., select_file_cb=...)`), headless it stops with an error. An empty selection stops before the model is changed (2026-12-08) |
 | `ref` | Named label on a split or merge node |
 | `connect_from` | `ref` of the split point this branch starts from |
 | `connect_to` | `ref` of the merge point this branch ends at |
 | `elevation` | Elevation difference from previous component in mm |
-| `sensor_1` | Instrument tag of attached sensor (up to `sensor_3`) — **fixed 2026-07**: `BuildGTModelFromSolidWorks.py`'s multi-sensor branch did `for x in range(atch_index):` (passing a list to `range()`), raising `TypeError` for any component with more than one attached sensor, i.e. whenever `sensor_2`/`sensor_3` would apply. Now `range(len(atch_index))`. |
+| `sensor_1` | Instrument tag of attached sensor (up to `sensor_3`) — **fixed 2026-07**: `BuildGTModelFromSolidWorks.py`'s multi-sensor branch did `for x in range(atch_index):` (passing a list to `range()`), raising `TypeError` for any component with more than one attached sensor, i.e. whenever `sensor_2`/`sensor_3` would apply. Now `range(len(atch_index))`. Since 2026-12-08 `handle_sensor()` creates one sensor for every `sensor_1` … `sensor_N` entry; before, only the first got one. |
 | `cad_ass_no` | SolidWorks assembly component name (informational) |
 
 ---
@@ -1205,7 +1235,7 @@ One subtlety worth preserving if this is ever refactored: `close()` reads its at
 .venv\Scripts\python.exe -m pytest
 ```
 
-A hermetic pytest suite lives in `tests/` (added 2026-08; 1138 passed and 15 expected failures on 2026-11-03, run with an explicit `--basetemp` on this machine) — no GT-SUITE, no SolidWorks, no license seat. GT-SUITE documents/parts, its object library and the `gtisoft` gateway are replaced by fakes in `tests/conftest.py`; workbooks are generated on the fly. It covers the valve equation matrix (all eight realization × NO/NC combinations), `NAMXYT` selection, the switch travel-rate conversion including the Limiter/Filter branch, DN/G port-size parsing, the Kv path both hand valves and KV filters share — the `FlowPDropSimple` `VOLREF` write and its imposed-flow Δp check — the ball-valve angle sheet and its Cd-table label handling, the filter's two data shapes and the template/comparison routing between them, which workbook sheets count as component data, the three build modes, unit-independence of the Δp/flow fit in both columns, GT session teardown on success/failure/cancellation, the `OperationCancelled` contract, and the Excel cache (equivalence, invalidation, `header`/`engine` keying, mutation isolation).
+A hermetic pytest suite lives in `tests/` (added 2026-08; 2240 passed, no expected failures and no skips on 2026-12-08, run from PowerShell with an explicit `--basetemp` on this machine; from Git Bash Tk does not start and the GUI tests skip, so such a run does not count) — no GT-SUITE, no SolidWorks, no license seat. GT-SUITE documents/parts, its object library and the `gtisoft` gateway are replaced by fakes in `tests/conftest.py`; workbooks are generated on the fly. It covers the valve equation matrix (all eight realization × NO/NC combinations), `NAMXYT` selection, the switch travel-rate conversion including the Limiter/Filter branch, DN/G port-size parsing, the Kv path both hand valves and KV filters share — the `FlowPDropSimple` `VOLREF` write and its imposed-flow Δp check — the ball-valve angle sheet and its Cd-table label handling, the filter's two data shapes and the template/comparison routing between them, which workbook sheets count as component data, the three build modes, unit-independence of the Δp/flow fit in both columns, GT session teardown on success/failure/cancellation, the `OperationCancelled` contract, and the Excel cache (equivalence, invalidation, `header`/`engine` keying, mutation isolation).
 
 **A green run does not prove a generated `.gtc`/`.gtm` is valid in GT-SUITE** — attribute names and units are asserted as the strings we pass to the API, not as things GT-SUITE accepted. See `tests/README.md` for scope, what's deliberately not covered, and the mutation-checking convention (reintroduce the bug, confirm the test fails, revert — this is how the `NormallyOpenClose` misdiagnosis was caught).
 
@@ -1288,6 +1318,22 @@ Sensor values come from the `SN_<name>` node and the sensed part (inlet end of a
 
 New Tab 6: measurement data (`.mf4`/`.mdf`) next to GT results read from the `.glx` without a licence, filters, pairing, difference and export. Details under Tab 6. New pinned dependencies `matplotlib`, `asammdf`, `mplcursors`.
 
+**Shared code instead of copies (WP-R1 to WP-R6, 2026-12-08, owner rulings D-RF-1 to D-RF-5 and Q-RF-1)**
+
+Duplicated code moved into shared modules: one GUI run lifecycle (`gui/runner.TaskRunner`, Tk only on the main thread in every tab), one `.dat` parser (`toolbox/gt_dat.py`, read once per run), one GLX reader (`toolbox/glx_db.py`, with the case-list fallback for GLX files whose `tblsimulationcase` is empty), one unit and DN table (`toolbox/units.py`, `toolbox/gt_units.py`, `°C` as the only spelling), one GT-SUITE loader and session close (`toolbox/gt_session.py`, new setting `gt_version`), one file search (`toolbox/gt_files.py`) and one set of Excel fill-in helpers (`Population/sheet_helpers.py`, `Population/pressure.py`). Behaviour changes, each ruled: the pipe table maps diameters with the library's inner diameters over all its DN sizes (D-RF-2, Q-RF-1); a negative pressure drop is written as it is and listed in the process summary (D-RF-3); the HE and sensor worst-case margins are in `write_results/Pipeline/config.py` (D-RF-4); the Model Viewer selects in the toolbox accent blue (D-RF-5). The first-page `Fluid min density` / `Fluid min mass flow` labels now match the templates. Old import paths remain as re-exports. Register and details: `REFACTORING_PLAN.md`.
+
+**Visualization — GT state names (2026-12-08)**
+
+The Visualization tab lists the state machines of a GLX and the names of their states, read from the `.dat` and checked against the model stored in the GLX. Details under Tab 6, "GT states".
+
+**External review fixes (2026-12-08)**
+
+GLX cache folders are keyed by a hash of the resolved path, archive member, size, time and CRC (two GLX files with the same name no longer share a cache); Piping reads decimal dimensions, creates every listed sensor and asks for a missing file on the main thread; Component Creation extracts results only when the run simulated and deletes the previous results first; the Visualization difference converts or refuses units. Details under Tab 1, Tab 5 (YAML fields), Tab 6 and in `REFACTORING_PLAN.md`.
+
+**Write Results — the 14 known gaps closed; run context (2026-12-08)**
+
+One result interpreter for both backends (`result_interpreter.py`); no signal is dropped (pressure drops and coolant signals kept); `H2` and outlet species recognised; mixture cells filled as composition text with three decimals (format confirmed by the owner 2026-12-09); the time-series export reads the file its mode names; CSV headers carry units; Write Results loads GT-SUITE through the shared loader instead of a hardcoded `v2026`. Component Creation keeps its run state in a `RunContext` instead of module globals. The 14 expected failures are now passing tests; the suite runs 2240 passed, no expected failures. Not yet run against GT-SUITE. Details under Tab 1 ("Run state") and Tab 3 ("One result interpreter", "Time series", "Mixture cells"); register items in `write_results/DECISIONS_AND_WORK_PACKAGES.md`.
+
 ### 2026-11
 
 **Write Results — identity, merge and dispatch (WP-2)**
@@ -1329,7 +1375,7 @@ A run can no longer look complete when it is not. `run_pipeline()` returns a `Ru
 | Bug | Where | Fix |
 |---|---|---|
 | `DN2.4` → 2.0 mm and `DN6.5` → 6.0 mm: `int(float(...))` truncated a fractional nominal onto a table key. `OD6.5` resolved through the `OD6` bore the same way. | `_designation_to_mm()` | Only a whole-number size hits the table. A fractional `DN` falls through to its numeric reading (2.4, 6.5 mm); a fractional `OD` stays unresolved. |
-| `process_pipe_outlet()` always queried the module-level `doc_gtm`, which is `None` on the first component and the previous component's GTM afterwards, so the GTC's own `Outlet_Pipe` kept its template default (the GTM pass was unaffected). | `process_pipe_outlet()` | `ProcessingContext.doc` carries the stage's own document (set in `creating_gtc_model()` and `process_gtm_model()`); the outlet reads `ctx.doc`. Other processors still read the module globals. |
+| `process_pipe_outlet()` always queried the module-level `doc_gtm`, which is `None` on the first component and the previous component's GTM afterwards, so the GTC's own `Outlet_Pipe` kept its template default (the GTM pass was unaffected). | `process_pipe_outlet()` | `ProcessingContext.doc` carries the stage's own document (set in `creating_gtc_model()` and `process_gtm_model()`); the outlet reads `ctx.doc`. Other processors still read the module globals (replaced by `RunContext` on 2026-12-08, see Tab 1). |
 
 **Piping Creation — the SolidWorks executable field is wired (2026-10)**
 
@@ -1924,7 +1970,9 @@ Documented inline: GT-ISE/GT-POST session lifecycle (Component Creation, Write R
 | `run_full()` is dead code | `PipingOrchestrator` | Combined mode is dispatched in `piping_tab.py` instead. |
 | Piping cancellation | Build / Automation phases | Can't be interrupted mid-phase; would require threading callbacks through frozen GT-SUITE API call sites. |
 | `do_comparison` unused | `run_model_generation()` | No GUI toggle; always `True`. |
-| GUI worker threads touch widgets directly | all tabs' `_run()` methods | Only `ProgressReporter` was moved to the Tk thread (2026-10). The tabs still read Entry/Checkbutton values, show `messagebox` dialogs and configure buttons from the worker. Capture inputs before starting the thread and route the rest through `root.after`. |
+| PID export script | `controller_parameter_creation/PID_Controller-Parameter_v02.py` | Not repaired: waits for an explicit controller-to-parameter table from the owner. Still loads GT from a hardcoded `v2025`. |
+| Model labels the result interpreter does not read | `PipeDiams` model | `RX_HE_801` cold species `O2g`/`N2g`; `Inlet-MixtureCO2_molefrac` (no `_`) on `RX_CR_601`/`RX_CR_602`. Needs a label fix in the model or an owner rule. Some datasets also carry another signal's unit (e.g. `MassFlowOut2_kgh` in bar); their values are withheld as unit mismatches. |
+| WD/WS mixture column empty | generic populator | The WD and WS templates have a mixture column the generic populator does not fill. |
 | Guaranteed ownership of a launched GT-ISE | `_start_ise()` | The wait-for-port retry is a mitigation; `get_instance()` can still launch a second instance on a failed handshake, and an instance launched inside a call that raises cannot be closed from here. Needs the gateway launched and owned by this code (see Tab 1), validated on a GT-SUITE machine. |
 | Delete Files default selects every extension, `.gtsub` included | `delete_tab.py` | A confirmation now lists the counts, but the default itself is unchanged until the operator says whether pre-selecting `.gtsub` is intended. |
 | Snapshot baseline has no simulation results | `tests/snapshots/` | See the 2026-10 changelog entry. |
@@ -1932,4 +1980,4 @@ Documented inline: GT-ISE/GT-POST session lifecycle (Component Creation, Write R
 
 ---
 
-*Last updated: October 2026*
+*Last updated: 2026-12-09*

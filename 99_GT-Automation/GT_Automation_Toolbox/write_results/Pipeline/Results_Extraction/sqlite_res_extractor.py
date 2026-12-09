@@ -34,8 +34,8 @@ Mapping decisions (verified in the real PipeDiams database, 2026-12-07)
     unchanged). Geometry is attached by the valve's own long name; `_match_valve_key`
     is not used.
 
-The helper tables below are copies of those in glx_res_extractor.py (which imports GT at
-module level and so cannot be imported here); the tests compare them with the originals.
+The label/position/species/unit/param logic lives in `result_interpreter.py` (shared, no GT
+import) and is re-exported here under the old names.
 """
 from __future__ import annotations
 
@@ -45,9 +45,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from write_results.Pipeline import soc
+from toolbox.gt_dat import last_segment
 from write_results.Pipeline.Population.units import unit_problem
 from write_results.Pipeline.Results_Extraction.glx_dataset_helpers import _norm_key
+from toolbox.glx_db import last_token_after_underscore as _last_token_after_underscore
+from toolbox.glx_db import map_case_label   # noqa: F401  (re-exported: one rule, in glx_db)
 from write_results.Pipeline.Results_Extraction.glx_sqlite import unit_name
 from write_results.Pipeline.Results_Extraction.valve_matching import (
     VALVE_DIAG, VALVE_GROUP_ALIASES, VALVE_GROUP_BY_TOKEN, _extract_valve_id,
@@ -58,248 +60,16 @@ logger = logging.getLogger(__name__)
 _DEG_C = "°C"
 
 # ---------------------------------------------------------------------------
-# Copies of glx_res_extractor helpers (kept identical; a test compares them)
+# The shared interpreter (result_interpreter.py); re-exported under the old names
 # ---------------------------------------------------------------------------
-_UNIT_SUFFIX_MAP = {
-    'w': 'W', 'kw': 'kW', 'mw': 'MW',
-    'c': _DEG_C, 'degc': _DEG_C, '°c': _DEG_C, 'k': 'K',
-    'kgh': 'kg/h', 'kg_h': 'kg/h', 'kgs': 'kg/s', 'kg_s': 'kg/s',
-    'kgm3': 'kg/m^3', 'kg/m3': 'kg/m^3',
-    'm3h': 'm^3/h', 'm3/h': 'm^3/h', 'm3s': 'm^3/s', 'm3/s': 'm^3/s',
-    'bar': 'bar', 'mbar': 'mbar', 'pa': 'Pa', 'kpa': 'kPa', 'mpa': 'MPa',
-    'jkgk': 'J/(kgK)',
-    'j/(kgk)': 'J/(kgK)',
-    'kjkgk': 'kJ/(kgK)',
-    'j/kg-k': 'J/(kgK)',
-}
+from write_results.Pipeline.Results_Extraction.result_interpreter import (   # noqa: E402,F401
+    Entry, build_block, fluid_info_for, fluid_info_from_block,
+    PARAM_BY_UNIT, _UNIT_SUFFIX_MAP, _SPECIES_SET, _SPECIES_RE, _MOLEFRAC_TOKENS, _NO_UNIT,
+    _DEG_C, _now, _source_meta, _infer_unit_from_signal_name, _infer_unit_from_label,
+    _infer_unit_from_labels, _param_from_unit,
+)
 
-PARAM_BY_UNIT = {
-    'w': 'heat', 'kw': 'heat', 'mw': 'heat',
-    'bar': 'pressure', 'pa': 'pressure', 'kpa': 'pressure', 'mpa': 'pressure',
-    '°c': 'temperature', 'c': 'temperature', 'k': 'temperature',
-    'kg/h': 'mass', 'kg/s': 'mass',
-    'm^3/h': 'volumetric', 'm^3/s': 'volumetric',
-    'kg/m^3': 'density',
-    'j/(kgk)': 'specific_heat',
-    'j/kgk': 'specific_heat',
-    'j/kg·k': 'specific_heat',
-    'kj/(kgk)': 'specific_heat',
-    'j/kg-k': 'specific_heat',
-}
-
-_def_tok_re = re.compile(r"_([A-Za-z0-9/\^]+)$")
-
-_SPECIES_SET = {"H2Og", "CO2", "CO", "O2", "N2", "H2Ol", "MeOHl", "MeOHg", "CH4",
-                "CoolantWaterGlycol5050"}
-_SPECIES_RE = re.compile(
-    r'_(H2Og|CO2|CO|O2|N2|H2Ol|MeOHl|MeOHg|CH4|CoolantWaterGlycol5050)_', re.IGNORECASE)
-_MOLEFRAC_TOKENS = ("molefrac", "mole_fraction", "molefra", "molfrac", "molfraction")
-_NO_UNIT = ("no unit", "not unit", "none", "unitless", "-")
-
-
-def _now() -> str:
-    return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
-
-
-def _source_meta(source_file) -> Dict[str, str]:
-    if not source_file:
-        return {}
-    return {"source_file": Path(str(source_file)).name, "source_path": str(source_file)}
-
-
-def _last_token_after_underscore(text: Optional[str]) -> Optional[str]:
-    if not text or '_' not in text:
-        return None
-    m = _def_tok_re.search(text.strip())
-    if m:
-        return m.group(1)
-    return text.rsplit('_', 1)[-1].strip()
-
-
-def _infer_unit_from_signal_name(s: Optional[str]) -> Optional[str]:
-    if not s:
-        return None
-    tok = _last_token_after_underscore(s)
-    if not tok:
-        return None
-    return _UNIT_SUFFIX_MAP.get(tok.lower())
-
-
-def _infer_unit_from_label(label: Optional[str]) -> Optional[str]:
-    tok = _last_token_after_underscore(label)
-    if not tok:
-        return None
-    return _UNIT_SUFFIX_MAP.get(tok.lower()) or tok
-
-
-def _infer_unit_from_labels(labels: List[str]) -> Optional[str]:
-    for lbl in (labels or []):
-        tok = _last_token_after_underscore(lbl)
-        if not tok:
-            continue
-        u = _UNIT_SUFFIX_MAP.get(tok.strip().lower())
-        if u:
-            return u
-    return None
-
-
-def _param_from_unit(unit: Optional[str]) -> Optional[str]:
-    return PARAM_BY_UNIT.get((unit or '').lower())
-
-
-# ---------------------------------------------------------------------------
-# Case labels
-# ---------------------------------------------------------------------------
-def map_case_label(x, case_map: Dict[int, str]) -> str:
-    """Case number -> label, the semantics of `map_case_label` in extract_res_results:
-    the state-of-charge numbers named by soc.extraction_label come first, then the case
-    map, else the plain text is kept. `case_map` is case number -> label (`db.cases()`)."""
-    s = str(x).strip()
-    try:
-        i = int(round(float(s)))
-    except Exception:
-        return s
-    label = soc.extraction_label(i)
-    if label:
-        return label
-    if s.isdigit() and int(s) in case_map:
-        return case_map[int(s)]
-    if i in case_map:
-        return case_map[i]
-    return s
-
-
-# ---------------------------------------------------------------------------
-# The block
-# ---------------------------------------------------------------------------
-# An entry is one GT-POST dataset: (plot label, unit text, {case label: value}).
-Entry = Tuple[str, str, Dict[str, Any]]
-
-
-def build_block(part_name: str, long_name: str, entries: Iterable[Entry], *,
-                source_file: Optional[str], resolved_via: str,
-                group: str = "RLTCreator", folder: str = "Main",
-                valve_data_all: Optional[Dict[str, Any]] = None,
-                whitelist: Optional[List[str]] = None,
-                blacklist: Optional[List[str]] = None) -> Dict[str, Any]:
-    """`{"cases": ..., "meta": ...}` for one part from its datasets, with exactly the
-    label-only position, species, unit-check and parameter logic of extract_res_results.
-
-    `entries` are in dataset order; the case keys are final labels (already mapped).
-    `valve_data_all` is the output of `valve_data_from_db` (attached like the original).
-    """
-    entries = list(entries)
-    block: Dict[str, Any] = {"cases": {}, "meta": {}}
-    meta = block["meta"]
-    meta.update({
-        "created": _now(),
-        **_source_meta(source_file),
-        "group": group,
-        "folder": folder,
-        "component": part_name,
-        "component_long": long_name,
-        "resolved_via": resolved_via,
-        "plot_labels": [],
-        "plots": {},
-        "valve": {},
-        "positions": [],
-    })
-
-    if valve_data_all:
-        # By the valve's own long name only (WP-4 precise matching, see the docstring).
-        if valve_data_all.get(long_name):
-            meta["valve"] = valve_data_all[long_name]
-        elif VALVE_DIAG:
-            logger.warning(f"[VALVE] No valve attach for long='{long_name}'. "
-                           f"Keys available: {list(valve_data_all.keys())}")
-
-    ordered: List[str] = []
-    seen = set()
-    for label, _unit, _values in entries:
-        if not label:
-            continue
-        if label not in seen:
-            seen.add(label)
-            ordered.append(label)
-    meta["plot_labels"] = ordered
-
-    wl = [s.lower() for s in (whitelist or [])]
-    bl = [s.lower() for s in (blacklist or [])]
-    positions_seen: set = set()
-
-    for idx, (plot_label, unit_text, values) in enumerate(entries):
-        plot_label = plot_label or ""
-        ds_short = (_norm_key(plot_label).split() or [""])[0]
-        if wl and ds_short not in wl:
-            continue
-        if bl and ds_short in bl:
-            continue
-
-        case_keys = list(values.keys())
-        y_vals = [values[k] for k in case_keys]
-
-        raw_unit = unit_text
-        if raw_unit and str(raw_unit).strip().lower() in _NO_UNIT:
-            raw_unit = ""
-        unit = (raw_unit or _infer_unit_from_signal_name(plot_label)
-                or _infer_unit_from_label(plot_label)
-                or _infer_unit_from_labels(meta["plot_labels"])
-                or "")
-
-        # Position from the plot label ONLY.
-        label_lower = plot_label.lower()
-        side_tok = 'Hot' if 'hot' in label_lower else ('Cold' if 'cold' in label_lower else '')
-        pos_tok = 'Inlet' if 'inlet' in label_lower else ('Outlet' if 'outlet' in label_lower else '')
-        if side_tok and pos_tok:
-            position = f'{side_tok}-{pos_tok}'
-        else:
-            position = side_tok or pos_tok or ''
-        if position:
-            positions_seen.add(position)
-
-        # Species datasets (`Hot_Mixture_H2Og_molefrac`).
-        m = _SPECIES_RE.search(plot_label)
-        is_molefrac = any(label_lower.endswith(tok) or f"_{tok}" in label_lower
-                          for tok in _MOLEFRAC_TOKENS)
-        if m and is_molefrac:
-            species_token = m.group(1)
-            species = next((s for s in _SPECIES_SET if s.lower() == species_token.lower()),
-                           species_token)
-            if "hot" in label_lower:
-                species_pos = "Hot_Mixture"
-            elif "cold" in label_lower:
-                species_pos = "Cold_Mixture"
-            else:
-                species_pos = "Inlet_Mixture"
-            for case_key, y_i in zip(case_keys, y_vals):
-                bucket = block["cases"].setdefault(str(case_key).strip(), {})
-                sp_map = bucket.setdefault("species", {}).setdefault(species_pos, {})
-                try:
-                    sp_map[species] = float(y_i) if y_i is not None else None
-                except Exception:
-                    sp_map[species] = y_i
-            # As in the original, `positions` is only refreshed by non-species datasets.
-            continue
-
-        param_key = _param_from_unit(unit)
-
-        problem = unit_problem(plot_label, unit) if raw_unit else None
-        if problem:
-            issues = meta.setdefault("unit_issues", [])
-            if problem not in issues:
-                issues.append(problem)
-            y_vals = [None] * len(y_vals)
-
-        for case_key, y_i in zip(case_keys, y_vals):
-            bucket = block["cases"].setdefault(str(case_key).strip(), {})
-            pmap = bucket.setdefault(position, {})
-            key = param_key or (ds_short or f"sig{idx:02d}")
-            if key not in pmap:
-                pmap[key] = {"value": y_i, "unit": unit, "signal": plot_label}
-
-        meta["positions"] = sorted(positions_seen)
-
-    return block
+# Case labels: `map_case_label` (imported above) is the one rule, in toolbox/glx_db.
 
 
 # ---------------------------------------------------------------------------
@@ -332,7 +102,7 @@ def find_valve_connection(long_name: str, dat_items: Dict[str, Tuple[str, str, s
     for template, name, *_ in dat_items.values():
         if template not in _VALVE_TEMPLATES or not name:
             continue
-        if name.startswith(long_name + "%") or rx.search(name.rpartition("%")[2]):
+        if name.startswith(long_name + "%") or rx.search(last_segment(name)):
             found.add(name)
     if len(found) == 1:
         return next(iter(found)), ""

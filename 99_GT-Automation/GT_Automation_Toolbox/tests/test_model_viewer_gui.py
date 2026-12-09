@@ -16,6 +16,7 @@ import pytest
 from mv_tk import get_root
 
 from model_viewer.gui.viewer_window import open_viewer, part_role
+from model_viewer.gui import palette
 from test_model_viewer_results import make_glx
 
 DAT = """\
@@ -255,10 +256,10 @@ def test_selection_marks_connected_wires(root, tmp_path):
         v.select_part("10")                          # Pipe-1 is the start of link 20
         items = cv.find_withtag("selwire")
         assert len(items) == 1
-        assert cv.itemcget(items[0], "fill") == "#D64545" and float(cv.itemcget(items[0], "width")) == 1.5
+        assert cv.itemcget(items[0], "fill") == palette.SELECT_COLOUR and float(cv.itemcget(items[0], "width")) == 1.5
         # the part at the other end (Boundary-1) is outlined lightly, the selected one in red
         outlines = sorted(cv.itemcget(i, "outline") for i in cv.find_withtag("sel"))
-        assert outlines == sorted(["#D64545", "#F2B8B8"])
+        assert outlines == sorted([palette.SELECT_COLOUR, palette.SELECT_LIGHT])
         v.map.select(None)
         assert not cv.find_withtag("selwire") and not cv.find_withtag("sel")
         # the connection icon has no permanent label; its tooltip names it

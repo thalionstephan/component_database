@@ -288,24 +288,8 @@ class TestReactor:
 
 
 class TestMixtureOutputToday:
-    """No mixture cell is written for any family today, although the extractor does
-    capture the species. The cause is one chain: the extractor routes every
-    '..._<species>_molefrac' plot into case['species'] and never into the parameter
-    map; the heater and compressor look for those names in the parameter map; the
-    reactor and the HE need fluid information the orchestrator always passes empty.
-    Pinned here as the present state; the expected output is the acceptance file's."""
-
-    @pytest.mark.parametrize("component, sheet, header", [
-        (fam.HT, "OperatingPoints", "Mixture [mole fraction]"),
-        (fam.CO, "OperatingPoints", "Mixture [molefraction]"),
-        (fam.HE, "OperatingPoints-HotSide", "Mixture [mole fraction]"),
-        (fam.HE, "OperatingPoints-ColdSide", "Mixture [mole fraction]"),
-        (fam.CR, "OperatingPoints", "Mixture inlet [mole fraction]"),
-        (fam.CR, "OperatingPoints", "Mixture outlet [molefraction]")])
-    def test_the_mixture_column_is_empty(self, ran, component, sheet, header):
-        found = sheet_values(path_of(ran, component), sheet)
-
-        assert all(header not in values for values in found.values())
+    """The species reach the extracted block; since WP-4 (I-20) the mixture cells are
+    written from them (the cell content is tested in the acceptance file)."""
 
     def test_the_species_are_in_the_extracted_block(self, ran):
         """What is lost is lost after extraction, not in it."""
@@ -369,9 +353,8 @@ class TestTemplateHeaderCompatibility:
                       co["DensityInlet_kgm3"][1])
 
     def test_the_compressor_writer_matches_the_real_coolant_headers(self):
-        """The coolant columns stay empty in a run until WP-4 (the extractor loses the
-        signals), so the header match is checked on the writer alone: given the values, the
-        real header wordings reach them, the pressure as gauge."""
+        """The writer alone: given the values, the real coolant header wordings reach them,
+        the pressure as gauge (in a run the values arrive since WP-4 fixed I-19)."""
         import openpyxl
         from write_results.Pipeline.Population import compressor_populator as compressor
         from write_results.Pipeline.Population import template_populator as tp
@@ -541,28 +524,19 @@ class TestHeatExchangerIdentityIsTheRuns:
 # header that is listed and gets filled fails it too, so the list cannot go stale.
 EXPLAINED_EMPTY = {
     (fam.HT, "OperatingPoints"): {
-        "Mixture [mole fraction]": "I-20 WP-4: no populator receives the extracted species",
         "Temperature at outlet [\u00b0C]": "I-30: the real heater has no outlet-temperature signal, "
                                          "reported unavailable",
     },
     (fam.CO, "OperatingPoints"): {
-        "Mixture [molefraction]": "I-20 WP-4: no populator receives the extracted species",
         "Coolant heat [W]": "I-23: no source signal is identified for it, reported unavailable",
-        "Coolant temperature at inlet [C]": "I-19 WP-4: lost to the first-wins collision",
-        "Coolant pressure at inlet [barg]": "I-19 WP-4: lost to the first-wins collision",
-        "Coolant mass flow [kg/h]": "I-19 WP-4: lost to the first-wins collision",
     },
     (fam.HE, "OperatingPoints-HotSide"): {
-        "Mixture [mole fraction]": "I-20 WP-4: no populator receives the extracted species",
     },
     (fam.HE, "OperatingPoints-ColdSide"): {
-        "Mixture [mole fraction]": "I-20 WP-4: no populator receives the extracted species",
         "cp inlet [W/(mK)]": "I-24: the header names a conductivity unit; label or quantity "
                              "not established, so no signal is mapped",
     },
     (fam.CR, "OperatingPoints"): {
-        "Mixture inlet [mole fraction]": "I-20 WP-4: no populator receives the extracted species",
-        "Mixture outlet [molefraction]": "I-20 WP-4: no populator receives the extracted species",
         "Density inlet [kg/m3]": "I-25: second density column, side/position/meaning not "
                                  "established, so it is not copied from the first",
     },

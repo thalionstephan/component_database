@@ -20,16 +20,17 @@ from copy import deepcopy
 
 #%% GT-Automation
 class PipingAutomation:
-    def __init__(self):
+    def __init__(self, select_file=None):
+        # select_file(title) -> path; default is the Tk dialog (SelectValve).
+        if select_file is not None:
+            self.select_file = select_file
         self.initialize_gt_environment()
         self.initialize_variable()
         
     def initialize_gt_environment(self):
         """Initialize GT-SUITE environment and documents"""
-        gtihome = os.environ['GTIHOME']
-        desiredVersionPath = os.path.abspath(gtihome + '/v2026/GTsuite/ext/gtsuite.jar')
-        sys.path.append(desiredVersionPath)
-        from gtisoft.core.application import Application
+        from toolbox.gt_session import load_gt_api
+        Application = load_gt_api()
         self.app = Application.get_instance(25125)
         self.UNITS = self.app.gtt.units
         self.UNIT_CATEGORIES = self.app.gtt.unit_categories
@@ -42,8 +43,10 @@ class PipingAutomation:
             'Init_Condesate', 'Init_CW-EL', 'Init_CW-HT', 'Init_CW-LT', 
             'Init_LNG', 'Init_N2', 'Init_PW', 'Init_REF', 'Init_SeloxAir'
         ]
-        self.dia_pattern = re.compile(r'D=(\d+)')
-        self.len_pattern = re.compile(r'L=(\d+)')
+        # SolidWorks exporter writes str(round(x, 2)), e.g. "D=37.2 L=125.5"
+        # (BuildGTModelFromSolidWorks.py); a comma decimal is tolerated.
+        self.dia_pattern = re.compile(r'\bD=(\d+(?:[.,]\d+)?)(?![\w.,])')
+        self.len_pattern = re.compile(r'\bL=(\d+(?:[.,]\d+)?)(?![\w.,])')
         self.h_space, self.v_space = 100, 250
         self.dis_x, self.dis_y = 100, 200
         self.PORT = 1
@@ -195,6 +198,23 @@ class PipingAutomation:
         root.destroy() # Destroy the Toplevel window
         return file_path
     
+    def select_file(self, title):
+        """Default file selector: the Tk dialog. Replaceable per instance."""
+        return self.SelectValve(title)
+
+    def _require_file_path(self, pdm):
+        """Return pdm['file_path'], asking select_file when empty; raise when
+        nothing was selected. Stores the result in pdm['file_path']."""
+        name = pdm.get('pdm', '')
+        path = pdm.get('file_path', '')
+        if not path:
+            path = self.select_file(name)
+        if not path:
+            raise ValueError(f"No GTC/GTSUB file selected for PDM '{name}' "
+                             f"(pnid '{pdm.get('pnid_name', '')}'); nothing was created.")
+        pdm['file_path'] = path
+        return path
+
     def SelectValve(self, PDM):
         root = tk.Tk()
         root.withdraw()
@@ -268,25 +288,22 @@ class PipingAutomation:
         y = previous_part.location_y
         return x, y, previous_part
     
-    def DiameterLength(self, text):
-        dia_match = self.dia_pattern.search(text)
-        len_match = self.len_pattern.search(text)
-        
-        if dia_match:
-            diameter = float(dia_match.group(1))
-        else:
-            print("D=xx value is not written corrctly")
-                
-        if len_match:
-            length = float(len_match.group(1))
-        else:
-            print("L=xx value is not written corrctly")
-        return diameter, length
+    def DiameterLength(self, text, pdm=''):
+        where = f"PDM '{pdm}'" if pdm else "straight pipe"
+        if not isinstance(text, str):
+            raise ValueError(f"{where}: dimension is missing; expected 'D=<mm> L=<mm>', got {text!r}")
+        values = []
+        for key, pattern in (('D', self.dia_pattern), ('L', self.len_pattern)):
+            match = pattern.search(text)
+            if not match:
+                raise ValueError(f"{where}: '{key}=<number>' missing or not a number in dimension {text!r}")
+            values.append(float(match.group(1).replace(',', '.')))
+        return values[0], values[1]
     
     def CreateStraightPipe(self, comp_struc, Previous_part, x, y):
         text = comp_struc.get('dimension')
-        [D,L] = self.DiameterLength(text)
         PDM_no = comp_struc.get('pdm')
+        [D,L] = self.DiameterLength(text, PDM_no)
         copy_object = self.CompLib.objects.get_object('PipeRound','PlainPipe')
         copy_object = self.doc.objects.create_object(copy_object.template_name, copy_object.object_name)
         copy_object.object_name = PDM_no
@@ -613,9 +630,7 @@ class PipingAutomation:
         else:
             x, y, previous_part = self.CheckPreviousPart()
         PDM_gtsub = pdm.get('pdm', '')
-        gtsub_file_path = pdm.get('file_path', '')
-        if not gtsub_file_path:
-            self.SelectValve(PDM_gtsub)
+        gtsub_file_path = self._require_file_path(pdm)
         ExtSub = self.CreateExtSubAss(PDM_gtsub, gtsub_file_path, x, y)
         self.part_list.append(ExtSub)
         # self.object_list.append(ExtSub)
@@ -633,10 +648,7 @@ class PipingAutomation:
             x, y, previous_part = self.CheckPreviousPart()
         PDM_gtc = pdm.get('pdm', '')
         pnid_name = pdm.get('pnid_name','')
-        gtc_file_path = pdm.get('file_path', '')
-        if not gtc_file_path:
-            gtc_file_path = self.SelectValve(PDM_gtc)
-            pdm['file_path'] = gtc_file_path
+        self._require_file_path(pdm)
         valve = self.CreateGTC(pdm, previous_part, x, y)
         self.part_list.append(valve)
         self.part_no += 1
@@ -684,23 +696,18 @@ class PipingAutomation:
         self.handle_link(previous_part, self.part_list[-1])
         
     def handle_sensor(self, pdm):
-        sensor_name = pdm.get('sensor_1')
-        temp_pipe = pdm.get('pdm')
-        x, y, previous_part = self.CheckPreviousPart()
-        sens_temp = self.AddSensor(sensor_name, self.Node_no, self.part_list[-1], self.PORT, x-self.h_space, y)
-        self.Node_no += 1
-        self.PORT += 1
-        
-        #check for the other sensor if there is any
-        if pdm.get('sensor_2'):
-            sensor_name = pdm.get('sensor_1')
-            temp_pipe = pdm.get('pdm')
+        # The exporter writes sensor_1, sensor_2, sensor_3 ...; each has its own name.
+        index = 1
+        while f'sensor_{index}' in pdm:
+            sensor_name = pdm.get(f'sensor_{index}')
+            index += 1
+            if not sensor_name:
+                continue
             x, y, previous_part = self.CheckPreviousPart()
-            sens_temp = self.AddSensor(sensor_name, self.Node_no, self.part_list[-1], self.PORT, x-self.h_space, y)
+            self.AddSensor(sensor_name, self.Node_no, self.part_list[-1], self.PORT, x-self.h_space, y)
             self.Node_no += 1
             self.PORT += 1
-            
-    
+
     def save_results(self):
         """Save the generated GTSUB file"""
         file_name = self.get_user_input('Give a name to the .gtsub') + '.gtsub'

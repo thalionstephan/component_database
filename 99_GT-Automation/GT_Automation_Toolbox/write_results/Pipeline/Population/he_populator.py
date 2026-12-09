@@ -13,8 +13,10 @@ from typing import Any, Dict, List, Tuple
 logger = logging.getLogger(__name__)
 
 # Import configuration (boiling tables, offsets, fluid codes, etc.)
-from write_results.Pipeline.Population.sheet_helpers import (canonical_columns, header_key, header_text_columns, label_rows, norm_label)
-from write_results.Pipeline.Population.pressure import to_bara, to_barg
+from write_results.Pipeline.Population.sheet_helpers import (
+    header_key, header_text_columns, op_row, op_row_index, report_issue, report_negative_drop,
+    write_label_values)
+from write_results.Pipeline.Population.pressure import pressure_drop, to_bara, to_barg
 from write_results.Pipeline.config import (
     BOILING_TABLE_WATER,
     BOILING_TABLE_METHANOL,
@@ -23,7 +25,6 @@ from write_results.Pipeline.config import (
     FLUID_CODE_MAP,
     PROJECT,
     PID_REVISION,
-    PID_NUMBER,
     GLX_FILE_BoL,
     GLX_FILE_EoL,
 )
@@ -99,19 +100,6 @@ def detect_phase_transition(fluid: str, t_in: float, t_out: float, p_abs: float)
     return ("No", "n/a")
 
 
-def find_row_by_state_and_op(ws, system_state: str, op: str) -> int | None:
-    """
-    Template-dynamic row-finder. Option 2:
-    Search entire sheet for the row where column A = state and column B = op.
-    """
-    for r in range(1, ws.max_row + 1):
-        s = ws.cell(r, 1).value
-        o = ws.cell(r, 2).value
-        if s == system_state and str(o).strip() == str(op).strip():
-            return r
-    return None
-
-
 # ======================================================================
 # END OF BLOCK A
 # Next: BLOCK B (Dynamic Header Mapping Interfaces)
@@ -121,47 +109,6 @@ def find_row_by_state_and_op(ws, system_state: str, op: str) -> int | None:
 # BLOCK B â€” Dynamic Header Mapping Interfaces
 # Uses excel_io mapping helpers to map template headers to column indices
 # ======================================================================
-
-def get_header_map_for_sheet(ws, helpers) -> Dict[str, int]:
-    """
-    Wraps helpers['map_horizontal_headers'] for this worksheet.
-
-    The helper function from excel_io is expected to:
-      â†’ scan the header row of the given worksheet
-      â†’ return:  { "Header Name": column_index, ... }
-
-    This wrapper ensures:
-      â†’ consistent type handling
-      â†’ graceful fallback if helper missing
-    """
-    if helpers and "map_horizontal_headers" in helpers:
-        return header_text_columns(ws)
-    return {}  # fallback (should not happen in proper orchestrator usage)
-
-
-def resolve_target_column(header_map: Dict[str, int], label: str) -> int | None:
-    """
-    Given a dynamic template header map and a logical label,
-    return the column index inside Excel.
-    If the label is not found, return None.
-    """
-    return header_map.get(label)
-
-
-def resolve_target_row(ws, system_state: str, operating_point: str) -> int | None:
-    """
-    Template-driven row finder (Option 2):
-    Find the row where:
-        column A == system_state (e.g. "BoL", "EoL")
-        column B == operating_point (e.g. "10", "20")
-    """
-    for r in range(1, ws.max_row + 1):
-        s = ws.cell(r, 1).value
-        op = ws.cell(r, 2).value
-        if s == system_state and str(op).strip() == str(operating_point).strip():
-            return r
-    return None
-
 
 # ======================================================================
 # EXPLANATION:
@@ -230,7 +177,7 @@ def extract_op_data(component_obj: Dict[str, Any]) -> Tuple[List[dict], List[dic
         # dp (Hot)
         pi = hot_entry["Pressure inlet [barg]"]
         po = hot_entry["Pressure outlet [barg]"]
-        hot_entry["Pressure drop [bar]"] = (pi - po) if (pi is not None and po is not None) else None
+        hot_entry["Pressure drop [bar]"] = pressure_drop(pi, po)
 
         hot_rows.append(hot_entry)
 
@@ -257,7 +204,7 @@ def extract_op_data(component_obj: Dict[str, Any]) -> Tuple[List[dict], List[dic
         # dp (Cold)
         pi = cold_entry["Pressure inlet [barg]"]
         po = cold_entry["Pressure outlet [barg]"]
-        cold_entry["Pressure drop [bar]"] = (pi - po) if (pi is not None and po is not None) else None
+        cold_entry["Pressure drop [bar]"] = pressure_drop(pi, po)
 
         cold_rows.append(cold_entry)
 
@@ -471,11 +418,11 @@ def _report_unfilled_same_quantity(ws, rows, helpers):
     if not rows:
         return
     written = {header_key(k): k for k in rows[0] if k not in ("System state", "Operating point")}
-    sink = (helpers or {}).get("issues") or {}
     for text in header_text_columns(ws):
         if text not in rows[0] and header_key(text) in written:
-            sink.setdefault("list", []).append(
-                f"unit|'{text}' names the quantity the heat exchanger writes as "
+            report_issue(
+                helpers, "unit",
+                f"'{text}' names the quantity the heat exchanger writes as "
                 f"'{written[header_key(text)]}' but its unit differs; no value is written")
 
 
@@ -499,8 +446,10 @@ def write_operating_points(
     # ------------------------------------------------------------
     # 1. Header mapping via excel_io helpers
     # ------------------------------------------------------------
-    map_hot = get_header_map_for_sheet(ws_hot, helpers)
-    map_cold = get_header_map_for_sheet(ws_cold, helpers)
+    map_hot = header_text_columns(ws_hot)
+    map_cold = header_text_columns(ws_cold)
+    hot_op_rows = op_row_index(ws_hot)
+    cold_op_rows = op_row_index(ws_cold)
 
     _report_unfilled_same_quantity(ws_hot, hot_rows, helpers)
     _report_unfilled_same_quantity(ws_cold, cold_rows, helpers)
@@ -512,7 +461,7 @@ def write_operating_points(
         system_state = entry["System state"]
         op_point     = entry["Operating point"]
 
-        row_index = resolve_target_row(ws_hot, system_state, op_point)
+        row_index = op_row(hot_op_rows, system_state, op_point)
         if row_index is None:
             # Skip: template does not define such row
             continue
@@ -522,6 +471,7 @@ def write_operating_points(
             if label in map_hot:
                 col = map_hot[label]
                 ws_hot.cell(row=row_index, column=col).value = value
+                report_negative_drop(helpers, "Hot " + label, system_state, op_point, value)
 
     # ------------------------------------------------------------
     # 3. Write COLD-SIDE operating points
@@ -530,7 +480,7 @@ def write_operating_points(
         system_state = entry["System state"]
         op_point     = entry["Operating point"]
 
-        row_index = resolve_target_row(ws_cold, system_state, op_point)
+        row_index = op_row(cold_op_rows, system_state, op_point)
         if row_index is None:
             continue
 
@@ -538,6 +488,7 @@ def write_operating_points(
             if label in map_cold:
                 col = map_cold[label]
                 ws_cold.cell(row=row_index, column=col).value = value
+                report_negative_drop(helpers, "Cold " + label, system_state, op_point, value)
 
     # Finished â€” OP sheets fully written
     return
@@ -667,22 +618,7 @@ def write_general_information(
       â€¢ Row number comes from template header mapping
     """
 
-    # ------------------------------------------------------------
-    # Dynamic column/row header mapping for the GI sheet
-    # ------------------------------------------------------------
-    header_map = label_rows(ws_info)
-
-    # ------------------------------------------------------------
-    # Write values
-    # ------------------------------------------------------------
-    for label, value in triples:
-        label = norm_label(label)          # label_rows() keys are normalised
-        if label not in header_map:
-            # Template does not contain this field â†’ skip silently
-            continue
-
-        row_index = header_map[label]
-        ws_info.cell(row=row_index, column=2).value = value
+    write_label_values(ws_info, triples)
 
     # Done; GI sheet is now dynamically populated
     return
@@ -703,6 +639,7 @@ def populate_he(
     project=None,
     pid_revision=None,
     pid_number=None,
+    fluid_info_by_component_and_case=None,
 ):
     """
     FINAL ENTRY POINT.
@@ -780,6 +717,19 @@ def populate_he(
         cold_rows=cold_rows,
         helpers=helpers
     )
+
+    # ------------------------------------------------------------
+    # 5b. Mixture columns: hot side from the hot composition, cold side from the cold one
+    # ------------------------------------------------------------
+    comp_long = (component_obj.get("meta") or {}).get("component_long", "")
+    case_by_state_op = {}
+    for case_key in (component_obj.get("cases") or {}):
+        state, _, op = case_key.partition("_")
+        case_by_state_op[(state, op)] = case_key
+    write_mix = (helpers or {}).get("write_mixture_columns")
+    if write_mix is not None:
+        write_mix(ws_hot, case_by_state_op, comp_long, "hot", fluid_info_by_component_and_case)
+        write_mix(ws_cold, case_by_state_op, comp_long, "cold", fluid_info_by_component_and_case)
 
     # ------------------------------------------------------------
     # 6. Write GeneralInformation â†’ Block G

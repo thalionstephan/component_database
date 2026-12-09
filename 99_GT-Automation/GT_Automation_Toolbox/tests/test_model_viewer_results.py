@@ -162,14 +162,14 @@ class TestSynthetic:
     def test_skipped_is_the_glxdb_dict(self, mr):
         assert mr.skipped is mr._db.skipped
 
-    def test_close_closes_own_connection_and_removes_cache(self, tmp_path):
+    def test_close_closes_the_connection_and_removes_cache(self, tmp_path):
         glx = make_glx(tmp_path)
         m = rs.ModelResults(glx, PARTS, cache_dir=tmp_path / "c2", keep=False)
         m.cases()
         db_path = m._db.db_path
-        assert m._ro is not None and db_path.exists()
+        assert m._db._con is not None and db_path.exists()
         m.close()
-        assert m._ro is None and not db_path.exists()
+        assert m._db._con is None and not db_path.exists()
         m.close()                                                   # idempotent
 
 

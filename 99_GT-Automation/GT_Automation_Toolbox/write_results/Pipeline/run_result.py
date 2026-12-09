@@ -76,13 +76,6 @@ class RunResult:
     def counts(self) -> Dict[str, Counts]:
         return {name: getattr(self, name) for name in CATEGORIES}
 
-    def as_summary_fields(self) -> Dict[str, object]:
-        return {
-            "status": self.status,
-            "counts": {name: c.as_dict() for name, c in self.counts().items()},
-            "errors": list(self.errors),
-        }
-
 
 def reconciliation_errors(counts: Dict[str, Counts]) -> List[str]:
     """One message per category whose counts do not add up."""

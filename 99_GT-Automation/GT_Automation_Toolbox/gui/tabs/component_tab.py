@@ -1,13 +1,12 @@
-import threading
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+from tkinter import ttk, messagebox
 
 from component_creation.core.component_creation_core import run_model_generation
 from component_creation.config import (
     DEFAULT_ROOT, DEFAULT_MAPPING,
     DEFAULT_PORT_ISE, DEFAULT_PORT_POST,
 )
-from toolbox.progress import OperationCancelled
+from gui.runner import TaskRunner
 from gui.style import (
     PAD_X, PAD_Y, action_bar, form_row, primary_button, secondary_button,
     section, status_row,
@@ -38,6 +37,8 @@ class ComponentTab(ttk.Frame):
         super().__init__(master)
         self._app = app
         self._build()
+        self._runner = TaskRunner(self._app, self._progress, self._status,
+                                  self._run_btn, name="Generation")
 
     def _build(self):
         self.columnconfigure(0, weight=1)
@@ -48,21 +49,19 @@ class ComponentTab(ttk.Frame):
 
         self._root_entry = form_row(
             paths, 0, "Root folder", ttk.Entry(paths),
-            browse=lambda: self._browse_folder(self._root_entry))
-        self._root_entry.insert(0, DEFAULT_ROOT)
+            browse="dir", default=DEFAULT_ROOT)
 
         self._map_entry = form_row(
             paths, 1, "Mapping file", ttk.Entry(paths),
-            browse=lambda: self._browse_file(self._map_entry))
-        self._map_entry.insert(0, DEFAULT_MAPPING)
+            browse="open", default=DEFAULT_MAPPING)
 
-        self._port_ise = form_row(paths, 2, "ISE port", ttk.Entry(paths, width=10))
-        self._port_ise.insert(0, DEFAULT_PORT_ISE)
-        self._port_ise.grid_configure(sticky="w")
+        self._port_ise = form_row(
+            paths, 2, "ISE port", ttk.Entry(paths),
+            default=DEFAULT_PORT_ISE, width=10)
 
-        self._port_post = form_row(paths, 3, "POST port", ttk.Entry(paths, width=10))
-        self._port_post.insert(0, DEFAULT_PORT_POST)
-        self._port_post.grid_configure(sticky="w")
+        self._port_post = form_row(
+            paths, 3, "POST port", ttk.Entry(paths),
+            default=DEFAULT_PORT_POST, width=10)
 
         # --- Options ---------------------------------------------------------
         opts = section(self, "Options")
@@ -117,63 +116,54 @@ class ComponentTab(ttk.Frame):
         bar.grid(row=4, column=0, sticky="w", padx=PAD_X, pady=PAD_Y)
 
     def _start(self):
-        if self._app.is_running():
-            messagebox.showwarning("Warning", "Process already running!")
+        """Read the form on the main thread, then run the job in a worker."""
+        if self._runner.busy():
             return
-        self._progress["value"] = 0
-        self._status.config(text="Starting...")
-        self._app.start_run()
-        self._run_btn.config(state="disabled")
-        threading.Thread(target=self._run, daemon=True).start()
 
-    def _run(self):
-        reporter = self._app.make_reporter(self._progress, self._status)
-        try:
-            overwrite_mode = self._var_overwrite.get()
-            selected = [k for k, v in self._comp_vars.items() if v.get()]
-            if not selected:
-                messagebox.showwarning("Warning", "No components selected!")
+        root = self._root_entry.get()
+        mapping = self._map_entry.get()
+        overwrite_mode = self._var_overwrite.get()
+        selected = [k for k, v in self._comp_vars.items() if v.get()]
+        do_generation = self._var_generate.get()
+        do_simulation = self._var_simulate.get()
+        delete_sim = self._var_delete_sim.get()
+
+        if not selected:
+            messagebox.showwarning("Warning", "No components selected!")
+            return
+
+        ports = []
+        for text in (self._port_ise.get(), self._port_post.get()):
+            try:
+                ports.append(int(text))
+            except ValueError:
+                messagebox.showerror("Invalid input",
+                                     f"Port must be a whole number: {text!r}")
                 return
+        port_ise, port_post = ports
 
-            results = run_model_generation(
-                self._root_entry.get(),
+        def work(reporter):
+            return run_model_generation(
+                root,
                 selected,
                 overwrite_mode,
-                int(self._port_ise.get()),
-                int(self._port_post.get()),
-                self._map_entry.get(),
+                port_ise,
+                port_post,
+                mapping,
                 reporter.update,
                 {
-                    "do_generation": self._var_generate.get(),
-                    "do_simulation": self._var_simulate.get(),
+                    "do_generation": do_generation,
+                    "do_simulation": do_simulation,
                     "do_comparison": True,
                 },
-                delete_sim_files=self._var_delete_sim.get(),
+                delete_sim_files=delete_sim,
             )
+
+        def done(results):
             self._app.show_result_window("Generation Results", results)
-        except OperationCancelled:
-            # Cancelling is something the user asked for, not a failure —
-            # don't report it as a red error dialog.
-            self._status.config(text="Cancelled")
-            messagebox.showinfo("Cancelled", "Generation cancelled by user.")
-        except Exception as e:
-            messagebox.showerror("Error", str(e))
-        finally:
-            self._app.finish_run()
-            self._run_btn.config(state="normal")
+
+        self._runner.launch(work, done)
 
     def _toggle_all(self, state: bool) -> None:
         for var in self._comp_vars.values():
             var.set(state)
-
-    def _browse_folder(self, entry):
-        path = filedialog.askdirectory()
-        if path:
-            entry.delete(0, tk.END)
-            entry.insert(0, path)
-
-    def _browse_file(self, entry):
-        path = filedialog.askopenfilename()
-        if path:
-            entry.delete(0, tk.END)
-            entry.insert(0, path)

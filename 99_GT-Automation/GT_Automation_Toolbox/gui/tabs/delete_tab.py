@@ -1,12 +1,13 @@
 import os
-import threading
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+from tkinter import ttk, messagebox
 
 from delete_files.core.delete_files_core import (
     delete_files, find_files, summarize_by_extension,
 )
 from component_creation.config import DEFAULT_ROOT
+from gui import style
+from gui.runner import TaskRunner
 from gui.style import (
     PAD_X, PAD_Y, SECTION_PAD, action_bar, danger_button, form_row, hint_label,
     secondary_button, section, status_row,
@@ -30,10 +31,8 @@ class DeleteTab(ttk.Frame):
         # Root folder
         root_sec = section(self, "Root folder")
         root_sec.grid(row=0, column=0, sticky="ew", pady=(0, SECTION_PAD))
-        self._root_entry = ttk.Entry(root_sec)
-        self._root_entry.insert(0, DEFAULT_ROOT)
-        form_row(root_sec, 0, "Root folder", self._root_entry,
-                 browse=lambda: self._browse_folder(self._root_entry))
+        self._root_entry = form_row(root_sec, 0, "Root folder", browse="dir",
+                                    default=DEFAULT_ROOT)
 
         self._ext_vars = {}
 
@@ -59,6 +58,9 @@ class DeleteTab(ttk.Frame):
         cancel_btn = secondary_button(self, "Cancel", self._app.cancel)
         action_bar(self, self._run_btn, cancel_btn).grid(row=4, column=0, sticky="w")
 
+        self._runner = TaskRunner(self._app, self._progress, self._status,
+                                  self._run_btn, name="Deletion")
+
     def _add_checks(self, parent, extensions, default):
         parent.columnconfigure(1, weight=0)  # keep the checkboxes together
         for idx, ext in enumerate(extensions):
@@ -68,17 +70,35 @@ class DeleteTab(ttk.Frame):
                 row=0, column=idx, sticky="w", padx=(0, PAD_X * 2), pady=PAD_Y)
 
     def _start(self):
-        if self._app.is_running():
-            messagebox.showwarning("Warning", "Another process is already running!")
+        if self._runner.busy():
             return
         approved = self._confirm_deletion()
         if approved is None:
             return
-        self._app.start_run()
-        self._progress["value"] = 0
-        self._status.config(text="Starting...")
-        self._run_btn.config(state="disabled")
-        threading.Thread(target=self._run, args=(approved,), daemon=True).start()
+        root, extensions, files = approved
+
+        def work(reporter):
+            # Exactly what the preview showed: no rescan, and the controls are
+            # not read again.
+            results = delete_files(
+                root_folder=root,
+                extensions=extensions,
+                progress_callback=reporter.update,
+                cancel_callback=reporter.is_cancelled,
+                files=files,
+            )
+            deleted = sum(1 for r in results if r.get("status") == "Deleted")
+            return deleted, results
+
+        def done(result):
+            deleted, results = result
+            rows = [(r.get("file"), r.get("status")) for r in results]
+            style.table_window(self, "Delete Results",
+                               [("File", 850), ("Status", 120)], rows,
+                               geometry="1000x600")
+            messagebox.showinfo("Finished", f"{deleted} files deleted.")
+
+        self._runner.launch(work, done)
 
     def _confirm_deletion(self):
         """
@@ -117,48 +137,3 @@ class DeleteTab(ttk.Frame):
             default="no",
         )
         return (root, extensions, files) if confirmed else None
-
-    def _run(self, approved):
-        reporter = self._app.make_reporter(self._progress, self._status)
-        try:
-            root, extensions, files = approved
-
-            # Exactly what the preview showed: no rescan, and the controls are
-            # not read again.
-            results = delete_files(
-                root_folder=root,
-                extensions=extensions,
-                progress_callback=reporter.update,
-                cancel_callback=reporter.is_cancelled,
-                files=files,
-            )
-            self._show_results(results)
-        except Exception as e:
-            messagebox.showerror("Error", str(e))
-        finally:
-            self._app.finish_run()
-            self._run_btn.config(state="normal")
-
-    def _show_results(self, results: list) -> None:
-        win = tk.Toplevel(self._app.root)
-        win.title("Delete Results")
-        win.geometry("1000x600")
-
-        cols = ("File", "Status")
-        tree = ttk.Treeview(win, columns=cols, show="headings")
-        tree.heading("File", text="File")
-        tree.heading("Status", text="Status")
-        tree.column("File", width=850)
-        tree.column("Status", width=120)
-        for r in results:
-            tree.insert("", "end", values=(r.get("file"), r.get("status")))
-        tree.pack(fill="both", expand=True)
-
-        deleted = sum(1 for r in results if r.get("status") == "Deleted")
-        messagebox.showinfo("Finished", f"{deleted} files deleted.")
-
-    def _browse_folder(self, entry):
-        path = filedialog.askdirectory()
-        if path:
-            entry.delete(0, tk.END)
-            entry.insert(0, path)

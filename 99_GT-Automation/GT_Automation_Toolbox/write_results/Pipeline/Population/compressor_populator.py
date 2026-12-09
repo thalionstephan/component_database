@@ -3,10 +3,11 @@
 # ======================================================================
 
 from __future__ import annotations
-from typing import Dict, Any, Optional
+from typing import Dict, Any
 
 from write_results.Pipeline.Population.pressure import gauge_if_absolute, to_barg
-from write_results.Pipeline.Population.sheet_helpers import write_number
+from write_results.Pipeline.Population.sheet_helpers import (
+    op_row, op_row_index, report_negative_drop, write_label_values, write_number)
 
 
 def is_compressor(component_obj: Dict[str, Any]) -> bool:
@@ -72,9 +73,6 @@ def extract_compressor_operating_points(
             "MassFlow_kgh": None,
 
             # -------- Mixture (Fluid) --------
-            "Mixture_O2_molefrac": None,
-            "Mixture_N2_molefrac": None,
-            "Mixture_H2Og_molefrac": None,
 
             # -------- Coolant --------
             "Coolant_TemperatureInlet_C": None,
@@ -267,64 +265,25 @@ def write_compressor_operating_points(
     map_headers = helpers["map_horizontal_headers"]
     header_map = map_headers(ws, COMPRESSOR_OP_LABELS, diag=diag)
 
-    for r in range(2, ws.max_row + 1):
-        state = ws.cell(r, 1).value
-        op = ws.cell(r, 2).value
+    op_rows = op_row_index(ws)
+    for e in rows:
+        r = op_row(op_rows, e["State"], e["OP"])
+        if r is None:
+            continue
 
-        for e in rows:
-            if e["State"] == state and str(e["OP"]) == str(op):
+        for col, label in header_map.items():
+            val = e.get(label)
 
-                for col, label in header_map.items():
-                    val = e.get(label)
+            # Absolute pressures become gauge; the coolant pressure drop is only
+            # re-expressed in mbar, never offset.
+            val = gauge_if_absolute(label, val)
 
-                    # Absolute pressures become gauge; the coolant pressure drop is only
-                    # re-expressed in mbar, never offset.
-                    val = gauge_if_absolute(label, val)
+            report_negative_drop(helpers, label, e["State"], e["OP"], val)   # in bar, as delivered
+            if label == "Coolant_PressureDrop_bar" and val is not None:
+                val = val * 1000.0  # bar → mbar
 
-                    if label == "Coolant_PressureDrop_bar" and val is not None:
-                        val = val * 1000.0  # bar → mbar
-
-                    if val is not None:
-                        ws.cell(r, col, val)
-                        
-# ======================================================================
-# BLOCK F — Compressor Mixture Writer (Dynamic)
-# ======================================================================
-
-COMPRESSOR_MIXTURE_LABELS = [
-    "Mixture_O2_molefrac",
-    "Mixture_N2_molefrac",
-    "Mixture_H2Og_molefrac",
-]
-
-
-def write_compressor_mixtures(
-    ws,
-    *,
-    rows,
-    helpers,
-    diag: bool = False,
-):
-    """
-    Writes compressor fluid mixture mole fractions per OperatingPoint.
-    """
-
-    map_headers = helpers["map_horizontal_headers"]
-    header_map = map_headers(ws, COMPRESSOR_MIXTURE_LABELS, diag=diag)
-
-    if not header_map:
-        return
-
-    for r in range(2, ws.max_row + 1):
-        state = ws.cell(r, 1).value
-        op = ws.cell(r, 2).value
-
-        for row in rows:
-            if row["State"] == state and str(row["OP"]) == str(op):
-                for col, label in header_map.items():
-                    val = row.get(label)
-                    if val is not None:
-                        write_number(ws, r, col, float(val), "0.0000")
+            if val is not None:
+                ws.cell(r, col, val)
                         
 # ======================================================================
 # BLOCK G — Compressor GeneralInformation Writer
@@ -337,7 +296,7 @@ def write_compressor_general_information(
     helpers,
     diag: bool = False,
 ):
-    helpers["write_first_page"](ws_info, triples, diag=diag)
+    write_label_values(ws_info, triples)
     
 # ======================================================================
 # BLOCK H — Main Orchestrator (populate_compressor)
@@ -353,6 +312,7 @@ def populate_compressor(
     helpers,
     diag: bool = False,
     fluid_name_map=None,
+    fluid_info_by_component_and_case=None,
 ):
 
     rows, index_map, raw = extract_compressor_operating_points(
@@ -389,9 +349,11 @@ def populate_compressor(
             diag=diag,
         )
 
-        write_compressor_mixtures(
+        # BLOCK F: the mixture column carries the composition string of the case's inlet.
+        helpers["write_mixture_columns"](
             ws_op,
-            rows=rows,
-            helpers=helpers,
-            diag=diag,
+            index_map,
+            (component_obj.get("meta") or {}).get("component_long", ""),
+            "inlet",
+            fluid_info_by_component_and_case,
         )

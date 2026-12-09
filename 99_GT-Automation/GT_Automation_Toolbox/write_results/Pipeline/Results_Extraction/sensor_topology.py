@@ -18,22 +18,21 @@ Phase 2 (reading values from GT-POST for the traced part) is NOT here.
 """
 from __future__ import annotations
 
-import codecs
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Optional
 
+from toolbox.gt_units import unit_name
+from toolbox.gt_dat import (
+    DatModel, DatRecord, last_segment, read_dat_text, split_endpoint, split_instance,
+)
+
 DEFAULT_SENSOR_TYPES = ("P", "T", "F", "H", "G", "L", "S", "B")
 MAX_DEPTH = 10  # deeper than any real control chain; guards against loops
 
-# GT unit ids seen in SensorConn `unitDef1`. Unknown ids keep their number.
-UNIT_NAMES = {
-    "25": "bar", "32": "K", "79": "kg/s", "264": "%", "265": "fraction",
-    "104": "kW", "102": "W", "130": "J/kg-K",
-    "74": "L/s",  # confirmed in GT units.json (VOLUME FLOW)
-}
+# GT unit ids seen in SensorConn `unitDef1` are named by toolbox/gt_units.py (one table).
 
 # Unit ids a sensor type may legitimately carry. L, S, B: not checked.
 EXPECTED_UNITS = {"P": {"25"}, "T": {"32"}, "F": {"79"}, "H": {"264"}, "G": {"265"}}
@@ -41,9 +40,7 @@ EXPECTED_UNITS = {"P": {"25"}, "T": {"32"}, "F": {"79"}, "H": {"264"}, "G": {"26
 # Why not `(SN_)?` in the regex: "SN_F2_L_401" would then match with "SN" as
 # the 2-4 letter prefix. The prefix is stripped first (see parse_sensor_name).
 _NAME_RE = re.compile(r"^[A-Z]{2,4}_[A-Z0-9]{2}_([A-Z])_\d{3}$")
-_RECORD_RE = re.compile(r"^\d+ \d{12} ")
 _CONTROL_CONNS = {"PhantomControlConn", "UnitControlConn"}
-_ENCODING_RE = re.compile(r"^\|\s*ENCODING:\s*\S*?\((\d+)\)", re.M)
 
 
 @dataclass
@@ -91,24 +88,18 @@ class SensorMap:
     sensors: dict[str, Sensor] = field(default_factory=dict)
     problems: list[Problem] = field(default_factory=list)
     source_file: str = ""
+    # The model the map was built from, so later phases do not read the file again.
+    dat: Optional[DatModel] = field(default=None, repr=False, compare=False)
 
 
-@dataclass
-class _Item:
-    id: str
-    template: str
-    name: str
-    from_id: str = ""
-    from_port: str = ""
-    to_id: str = ""
-    to_port: str = ""
-    attrs: str = ""
+# Old name of the record type; the one parser lives in toolbox.gt_dat (WP-R2).
+_Item = DatRecord
 
 
 def parse_sensor_name(name: str):
     """'SN_AT_F2_G_801-H2' -> ('AT_F2_G_801', 'G', 'H2'); None if not a sensor name.
     Only the last '%' segment is looked at (instance prefixes are ignored)."""
-    seg = name.strip().split("%")[-1]
+    seg = last_segment(name.strip())
     if seg.startswith("SN_"):
         seg = seg[3:]
     base, _, suffix = seg.partition("-")
@@ -117,67 +108,37 @@ def parse_sensor_name(name: str):
 
 
 def _split_instance(full: str) -> str:
-    return full.rpartition("%")[0]
+    return split_instance(full)[0]
 
 
-def _endpoint(tok: str) -> tuple[str, str]:
-    ident, _, port = tok.partition(".")  # a missing port is legal
-    return ident, port
+# Old private names, kept for importers; the implementations are in toolbox.gt_dat.
+_endpoint = split_endpoint
+_read_text = read_dat_text
 
 
-def _read_text(path: Path) -> str:
-    raw = path.read_bytes()
-    enc = "cp1252"
-    m = _ENCODING_RE.search(raw[:4000].decode("ascii", "replace"))
-    if m:
-        try:
-            enc = codecs.lookup(f"cp{m.group(1)}").name
-        except LookupError:
-            pass
-    return raw.decode(enc, "replace")
+def _parse(text: str):
+    """(items by id with the first record winning, every record) of a `.dat` text."""
+    model = DatModel.from_text(text)
+    return model.items, model.records
 
 
-def _parse(text: str) -> tuple[dict[str, _Item], list[_Item]]:
-    # `items` answers "what is id N" (first wins); `records` keeps every line:
-    # GT repeats a SensorConn id once per receiver when one sensor feeds several.
-    items: dict[str, _Item] = {}
-    records: list[_Item] = []
-    for line in text.splitlines():
-        if not _RECORD_RE.match(line):
-            continue  # header, NameValuePairs, XML, template counts
-        head = line.split(None, 4)
-        if len(head) < 4:
-            continue
-        rid, tmpl, rest = head[0], head[2], (head[4] if len(head) > 4 else "")
-        if tmpl.endswith("Conn"):
-            f = rest.split()
-            if len(f) < 3:
-                continue
-            fid, fport = _endpoint(f[0])
-            tid, tport = _endpoint(f[1])
-            attrs = rest.split("}", 1)[1] if "}" in rest else ""
-            it = _Item(rid, tmpl, f[2], fid, fport, tid, tport, attrs)
-        else:
-            f = rest.split()
-            it = _Item(rid, tmpl, f[0] if f and not f[0].startswith("{") else "")
-        items.setdefault(rid, it)
-        records.append(it)
-    return items, records
+def read_dat_items(dat) -> dict[str, tuple[str, str, str, str]]:
+    """Every record of a GT `.dat` as `id -> (template, name, from_id, to_id)`; the last
+    two are empty for non-connection records. First record wins for a repeated id
+    (WP-9 S2: the SQLite extractor resolves valve connections from this).
+    `dat` is a path or an already loaded `DatModel` (then nothing is read)."""
+    return _model(dat).dat_items()
 
 
-def read_dat_items(path) -> dict[str, tuple[str, str, str, str]]:
-    """Every record of a GT `.dat` as `id -> (template, name, from_id, to_id)`; the
-    last two are empty for non-connection records. First record wins for a repeated id
-    (WP-9 S2: the SQLite extractor resolves valve connections from this)."""
-    items, _ = _parse(_read_text(Path(path)))
-    return {i: (it.template, it.name, it.from_id, it.to_id) for i, it in items.items()}
+def _model(dat) -> DatModel:
+    return dat if isinstance(dat, DatModel) else DatModel.load(Path(dat))
 
 
 def _signal_from(items: dict[str, _Item], sc: _Item, sensor: str) -> SensedSignal:
     sensed = items.get(sc.from_id)
-    loc = re.search(r"SENSLOC=(\S+)", sc.attrs)
-    unit = re.search(r"unitDef1=(\d+)", sc.attrs)
-    uid = unit.group(1) if unit else ""
+    loc = sc.attrs.get("SENSLOC")
+    unit = re.match(r"\d+", sc.attrs.get("unitDef1", ""))
+    uid = unit.group(0) if unit else ""
     adjacent = None
     if sensed is not None and sensed.template.endswith("Conn"):
         a, b = items.get(sensed.from_id), items.get(sensed.to_id)
@@ -189,24 +150,21 @@ def _signal_from(items: dict[str, _Item], sc: _Item, sensor: str) -> SensedSigna
         part_id=sc.from_id,
         part_name=sensed.name if sensed else "",
         part_template=sensed.template if sensed else "",
-        signal=sc.from_port, location=loc.group(1) if loc else "",
-        unit_id=uid, unit_name=UNIT_NAMES.get(uid, uid),
+        signal=sc.from_port, location=loc or "",
+        unit_id=uid, unit_name=unit_name(uid),
         channel=channel, conn_id=sc.id, adjacent=adjacent)
 
 
-def build_sensor_map(dat_path, *, sensor_types=DEFAULT_SENSOR_TYPES) -> SensorMap:
-    path = Path(dat_path)
-    items, records = _parse(_read_text(path))
-    result = SensorMap(source_file=str(path))
+def build_sensor_map(dat, *, sensor_types=DEFAULT_SENSOR_TYPES) -> SensorMap:
+    """`dat` is the path of a `.dat` or an already loaded `DatModel` (then nothing is read)."""
+    model = _model(dat)
+    items, records = model.items, model.records
+    result = SensorMap(source_file=str(model.path) if model.path is not None else "",
+                       dat=model)
 
-    sens_in: dict[str, list[_Item]] = defaultdict(list)
-    ctrl_in: dict[str, list[str]] = defaultdict(list)
+    sens_in = _InboundView(model, ("SensorConn",), lambda r: r)
+    ctrl_in = _InboundView(model, tuple(_CONTROL_CONNS), lambda r: r.from_id)
     named_conns: dict[str, list[_Item]] = defaultdict(list)
-    for it in records:
-        if it.template == "SensorConn":
-            sens_in[it.to_id].append(it)
-        elif it.template in _CONTROL_CONNS:
-            ctrl_in[it.to_id].append(it.from_id)
     # Iterate in file order (dict keeps insertion order) so output is stable.
     candidates: dict[str, list[_Item]] = defaultdict(list)
     for it in records:
@@ -308,6 +266,16 @@ def _fold_aliases(result: SensorMap) -> None:
             result.problems.append(Problem(base, "conflict",
                 f"alias {alias.node or name} traces to {sorted(key(alias))} but "
                 f"{target.node or base} traces to {sorted(key(target))}"))
+
+
+class _InboundView:
+    """`.get(part_id, default)` over `DatModel.inbound` for some connection templates."""
+
+    def __init__(self, model: DatModel, templates, pick):
+        self._model, self._templates, self._pick = model, templates, pick
+
+    def get(self, pid, default=None):
+        return [self._pick(r) for r in self._model.inbound(pid, self._templates)] or default
 
 
 class _Walk:

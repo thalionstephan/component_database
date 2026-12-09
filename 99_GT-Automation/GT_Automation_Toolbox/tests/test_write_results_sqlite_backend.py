@@ -354,7 +354,7 @@ class TestPipes:
         assert a[11] == pytest.approx(300.0 - 273.15) and a[12] == pytest.approx(1.0)
         assert a[13] == pytest.approx(15.0 * 3.6)
         assert a[14] is None and a[15] is None and a[16] is None      # no time traces in this fake
-        assert a[5] == pytest.approx(120.0) and a[4] == 100          # last case dp_il, DN by map_dn(120)
+        assert a[5] == pytest.approx(120.0) and a[4] == 125          # last case dp_il; DN by inner diameter (D-RF-2): 120 mm is nearest DN125 (131.7), not DN100 (107.1)
         assert rows["PB202"][5] == pytest.approx(61.0)               # found by its suffix `Exh-PB202`
 
     def test_ambiguous_and_missing_diameters_are_reported(self, sq):

@@ -62,6 +62,30 @@ class UiQueue:
     def post(self, fn) -> None:
         self._queue.put(fn)
 
+    def call(self, fn):
+        """Run `fn` on the main thread and return its result to the calling worker,
+        which waits until it has run (e.g. a dialog that asks the user something
+        in the middle of a run). On the main thread `fn` runs directly. An
+        exception raised by `fn` is re-raised in the caller."""
+        if threading.current_thread() is threading.main_thread():
+            return fn()
+        box: dict = {}
+        done = threading.Event()
+
+        def run() -> None:
+            try:
+                box["value"] = fn()
+            except BaseException as exc:      # handed back to the worker below
+                box["error"] = exc
+            finally:
+                done.set()
+
+        self.post(run)
+        done.wait()
+        if "error" in box:
+            raise box["error"]
+        return box.get("value")
+
     def _poll(self) -> None:
         for _ in range(self._batch):
             try:

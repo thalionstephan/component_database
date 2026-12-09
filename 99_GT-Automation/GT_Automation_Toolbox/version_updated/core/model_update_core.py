@@ -4,6 +4,8 @@ import glob
 import re
 from pathlib import Path
 
+from toolbox.gt_session import close_session, load_gt_api
+
 
 def _close_gt_session(gt_app) -> None:
     """
@@ -20,21 +22,8 @@ def _close_gt_session(gt_app) -> None:
     """
     if gt_app is None:
         return
-
-    try:
-        for name in list(gt_app.documents.keys()):
-            try:
-                gt_app.documents[name].close()
-            except Exception:
-                print(f"[WARNING] Could not close document: {name}")
-    except Exception:
-        print("[WARNING] Could not enumerate open documents.")
-
-    try:
-        gt_app.close(force=True)
+    if close_session(gt_app, log=print, label="GT-SUITE"):
         print("[INFO] GT-SUITE session closed.")
-    except Exception:
-        print("[WARNING] Could not close GT-SUITE application session.")
 
 
 def _replacement_path(file, version_pattern) -> str:
@@ -95,18 +84,7 @@ def run_model_update(
     # irreversible, so a missing GTIHOME or a broken gtisoft import must fail
     # here rather than after files have already been removed with no way to
     # regenerate them.
-    gtihome = os.environ.get('GTIHOME')
-    if not gtihome:
-        raise Exception("GTIHOME environment variable is not set")
-
-    desiredVersionPath = os.path.abspath(
-        gtihome + '/v2026/GTsuite/ext/gtsuite.jar'
-    )
-
-    if desiredVersionPath not in sys.path:
-        sys.path.append(desiredVersionPath)
-
-    from gtisoft.core.application import Application
+    Application = load_gt_api()
 
     app = Application.get_instance(port)
 

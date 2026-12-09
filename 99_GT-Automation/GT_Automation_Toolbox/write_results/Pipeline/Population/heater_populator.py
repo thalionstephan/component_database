@@ -3,10 +3,11 @@
 # ======================================================================
 
 from __future__ import annotations
-from typing import Dict, Any, Optional
+from typing import Dict, Any
 
 from write_results.Pipeline.Population.pressure import gauge_if_absolute, to_barg
-from write_results.Pipeline.Population.sheet_helpers import write_number
+from write_results.Pipeline.Population.sheet_helpers import (
+    op_row, op_row_index, report_negative_drop, write_label_values, write_number)
 
 
 def is_heater(component_obj: Dict[str, Any]) -> bool:
@@ -70,8 +71,6 @@ def extract_heater_operating_points(
             "Heat_W": None,
             "cpInlet_JkgK": None,
 
-            # --- Mixture (single column!) ---
-            "Mixture_MeOHl_molefraction": None,
         }
 
         for _pos, param_map in (pos_map or {}).items():
@@ -211,55 +210,21 @@ def write_heater_operating_points(
     map_headers = helpers["map_horizontal_headers"]
     header_map = map_headers(ws, HEATER_OP_LABELS, diag=diag)
 
-    for r in range(2, ws.max_row + 1):
-        state = ws.cell(r, 1).value
-        op = ws.cell(r, 2).value
+    op_rows = op_row_index(ws)
+    for row in rows:
+        r = op_row(op_rows, row["State"], row["OP"])
+        if r is None:
+            continue
 
-        for row in rows:
-            if row["State"] == state and str(row["OP"]) == str(op):
+        for col, label in header_map.items():
+            val = row.get(label)
 
-                for col, label in header_map.items():
-                    val = row.get(label)
+            # Absolute pressures become gauge; a pressure drop stays in bar.
+            val = gauge_if_absolute(label, val)
 
-                    # Absolute pressures become gauge; a pressure drop stays in bar.
-                    val = gauge_if_absolute(label, val)
-
-                    if val is not None:
-                        ws.cell(r, col, val)
-                        
-# ======================================================================
-# BLOCK F — Heater Mixture Writer
-# ======================================================================
-
-HEATER_MIXTURE_LABELS = [
-    "Mixture_MeOHl_molefraction",
-]
-
-
-def write_heater_mixtures(
-    ws,
-    *,
-    rows,
-    helpers,
-    diag: bool = False,
-):
-
-    map_headers = helpers["map_horizontal_headers"]
-    header_map = map_headers(ws, HEATER_MIXTURE_LABELS, diag=diag)
-
-    if not header_map:
-        return
-
-    for r in range(2, ws.max_row + 1):
-        state = ws.cell(r, 1).value
-        op = ws.cell(r, 2).value
-
-        for row in rows:
-            if row["State"] == state and str(row["OP"]) == str(op):
-                for col, label in header_map.items():
-                    val = row.get(label)
-                    if val is not None:
-                        write_number(ws, r, col, float(val), "0.0000")
+            if val is not None:
+                ws.cell(r, col, val)
+                report_negative_drop(helpers, label, row["State"], row["OP"], val)
                         
 # ======================================================================
 # BLOCK G — Heater GeneralInformation Writer
@@ -272,7 +237,7 @@ def write_heater_general_information(
     helpers,
     diag: bool = False,
 ):
-    helpers["write_first_page"](ws_info, triples, diag=diag)
+    write_label_values(ws_info, triples)
 
 
 
@@ -291,6 +256,7 @@ def populate_heater(
     helpers,
     diag: bool = False,
     fluid_name_map=None,
+    fluid_info_by_component_and_case=None,
 ):
 
     rows, index_map, raw = extract_heater_operating_points(
@@ -327,9 +293,11 @@ def populate_heater(
             diag=diag,
         )
 
-        write_heater_mixtures(
+        # BLOCK F: the mixture column carries the composition string of the case's inlet.
+        helpers["write_mixture_columns"](
             ws_op,
-            rows=rows,
-            helpers=helpers,
-            diag=diag,
+            index_map,
+            (component_obj.get("meta") or {}).get("component_long", ""),
+            "inlet",
+            fluid_info_by_component_and_case,
         )

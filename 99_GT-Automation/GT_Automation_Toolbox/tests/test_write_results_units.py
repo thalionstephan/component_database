@@ -20,6 +20,7 @@ import write_results_families as fam
 import write_results_world as world_mod
 from glx_fakes import FakePart, dataset
 from write_results.Pipeline.Population import template_populator as tp
+from write_results.Pipeline.Population.sheet_helpers import header_key
 from write_results.Pipeline.Population.units import (
     bracket_unit, canonical, header_problem, signal_unit, unit_problem,
 )
@@ -219,7 +220,7 @@ class TestRealTemplates:
                     continue
                 for column in range(3, ws.max_column + 1):
                     header = ws.cell(1, column).value
-                    label = tp.VAR_TO_LABEL.get(tp.normalize_header(header)) if header else None
+                    label = tp.VAR_TO_LABEL.get(header_key(header)) if header else None
                     if label and header_problem(label, header):
                         problems.setdefault(path.name, []).append(str(header))
 

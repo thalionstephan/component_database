@@ -1,4 +1,4 @@
-"""Write Results must put gtsuite.jar on sys.path itself before importing gtisoft."""
+"""Write Results loads gtsuite.jar through the shared loader (gt_version) before importing gtisoft."""
 import sys
 
 import pytest
@@ -8,9 +8,11 @@ class _Sentinel(Exception):
     pass
 
 
-def test_run_pipeline_bootstraps_the_vendor_path(tmp_path, monkeypatch):
-    # A directory named gtsuite.jar stands in for the jar as a path entry.
-    pkg = tmp_path / "v2026" / "GTsuite" / "ext" / "gtsuite.jar" / "gtisoft" / "core"
+@pytest.mark.parametrize("version", ["v2026", "v2027"])
+def test_run_pipeline_bootstraps_the_vendor_path(tmp_path, monkeypatch, version):
+    # A directory named gtsuite.jar stands in for the jar as a path entry. The version
+    # folder is the `gt_version` setting, never a hardcoded one.
+    pkg = tmp_path / version / "GTsuite" / "ext" / "gtsuite.jar" / "gtisoft" / "core"
     pkg.mkdir(parents=True)
     (pkg.parent / "__init__.py").write_text("")
     (pkg / "__init__.py").write_text("")
@@ -22,6 +24,8 @@ def test_run_pipeline_bootstraps_the_vendor_path(tmp_path, monkeypatch):
     )
 
     monkeypatch.setenv("GTIHOME", str(tmp_path))
+    import toolbox.gt_session as gs
+    monkeypatch.setattr(gs, "_default_version", lambda: version)
     # Drop any real vendor jar an earlier test appended, so only ours can win.
     monkeypatch.setattr(sys, "path", [p for p in sys.path if "gtsuite.jar" not in p])
     for name in ("gtisoft", "gtisoft.core", "gtisoft.core.application"):

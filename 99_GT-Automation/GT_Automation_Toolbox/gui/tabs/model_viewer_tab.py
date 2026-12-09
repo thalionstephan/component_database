@@ -10,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
+from gui import style
 from model_viewer.core.discovery import ModelEntry, find_models, glx_for_dat
 from write_results.Pipeline.Results_Extraction.sensor_topology import dat_for_glx
 
@@ -56,57 +57,44 @@ class ModelViewerTab(ttk.Frame):
         settings = getattr(self._app, "_settings", None) or getattr(self._app, "settings", None)
         self._settings = settings
 
-        top = ttk.Frame(self)
-        top.pack(fill="x", padx=8, pady=(8, 2))
-        ttk.Label(top, text="Root folder:").pack(side="left")
+        pad = {"padx": style.PAD_X, "pady": style.PAD_Y}
+        form = style.section(self, "Models")
+        form.pack(fill="x", padx=style.PAD_X, pady=(style.PAD_Y, 0))
         self._root_var = tk.StringVar(value=getattr(settings, "root_dir", "") or "")
-        self._root_entry = ttk.Entry(top, textvariable=self._root_var)
-        self._root_entry.pack(side="left", fill="x", expand=True, padx=4)
-        ttk.Button(top, text="Browse...", command=self._browse).pack(side="left")
-        self._scan_btn = ttk.Button(top, text="Scan", command=self._scan)
-        self._scan_btn.pack(side="left", padx=(6, 0))
-        self._cancel_btn = ttk.Button(top, text="Cancel", command=self._cancel_scan,
-                                      state="disabled")
-        self._cancel_btn.pack(side="left", padx=(4, 0))
-
-        mid = ttk.Frame(self)
-        mid.pack(fill="x", padx=8, pady=2)
-        ttk.Label(mid, text="Filter:").pack(side="left")
+        self._root_entry = style.form_row(
+            form, 0, "Root folder", ttk.Entry(form, textvariable=self._root_var),
+            browse=style.browse_into(self._root_var, "dir"))
         self._filter_var = tk.StringVar()
         self._filter_var.trace_add("write", lambda *_: self._refill())
-        ttk.Entry(mid, textvariable=self._filter_var).pack(side="left", fill="x",
-                                                           expand=True, padx=4)
+        style.form_row(form, 1, "Filter", ttk.Entry(form, textvariable=self._filter_var))
         self._count_var = tk.StringVar(value="0 models")
-        ttk.Label(mid, textvariable=self._count_var, width=14, anchor="e").pack(side="left")
+        ttk.Label(form, textvariable=self._count_var, width=14, anchor="e").grid(
+            row=1, column=2, sticky="e", padx=(style.PAD_X, 0), pady=style.PAD_Y)
 
-        frame = ttk.Frame(self)
-        frame.pack(fill="both", expand=True, padx=8, pady=2)
-        self._tree = ttk.Treeview(frame, columns=[c for c, _ in _COLUMNS],
-                                  show="headings", selectmode="browse", height=14)
+        self._scan_btn = style.primary_button(self, "Scan", self._scan)
+        self._cancel_btn = style.secondary_button(self, "Cancel", self._cancel_scan,
+                                                  state="disabled")
+        style.action_bar(self, self._scan_btn, self._cancel_btn).pack(anchor="w", **pad)
+
+        frame, self._tree = style.scrolled(
+            self, lambda m: ttk.Treeview(m, columns=[c for c, _ in _COLUMNS],
+                                         show="headings", selectmode="browse", height=14))
         for name, width in _COLUMNS:
             self._tree.heading(name, text=name)
             self._tree.column(name, width=width,
                               anchor="e" if name.endswith(")") else "w")
-        sb = ttk.Scrollbar(frame, orient="vertical", command=self._tree.yview)
-        self._tree.configure(yscrollcommand=sb.set)
-        self._tree.pack(side="left", fill="both", expand=True)
-        sb.pack(side="left", fill="y")
+        frame.pack(fill="both", expand=True, **pad)
         self._tree.bind("<Double-1>", lambda _e: self._open_selected())
 
         bottom = ttk.Frame(self)
-        bottom.pack(fill="x", padx=8, pady=(2, 8))
-        ttk.Button(bottom, text="Open", command=self._open_selected).pack(side="left")
-        ttk.Button(bottom, text="Open file...",
-                   command=self._open_file).pack(side="left", padx=6)
+        bottom.pack(fill="x", padx=style.PAD_X, pady=(style.PAD_Y, style.SECTION_PAD))
+        style.secondary_button(bottom, "Open", self._open_selected).pack(side="left")
+        style.secondary_button(bottom, "Open file…", self._open_file).pack(
+            side="left", padx=style.PAD_X)
         self._status_var = tk.StringVar(value="Choose a root folder and press Scan.")
-        ttk.Label(bottom, textvariable=self._status_var).pack(side="left", padx=8)
+        ttk.Label(bottom, textvariable=self._status_var).pack(side="left", padx=style.PAD_X)
 
     # ------------------------------------------------------------------ scan
-
-    def _browse(self) -> None:
-        d = filedialog.askdirectory(initialdir=self._root_var.get() or None)
-        if d:
-            self._root_var.set(d)
 
     def _scan(self) -> None:
         if self._scanning:

@@ -47,10 +47,12 @@ class TestTimeSeriesExportOutcome:
 
     @pytest.fixture
     def extraction(self, world, monkeypatch):
-        """Make the extraction return the given data. The CSV writer stays real."""
+        """Make the BoL extraction return the given data (the EoL file has none: since
+        WP-6 mode "all" reads both files). The CSV writer stays real."""
         def give(data):
             monkeypatch.setattr(world.orch, "extract_sensor_timeseries",
-                                lambda *, doc, sensor_names, case_mode: data)
+                                lambda *, doc, sensor_names, case_mode:
+                                data if doc.label == "BoL" else {})
         return give
 
     def test_confirmed_exports_are_counted_and_empty_series_are_skipped_not_failed(
@@ -313,8 +315,8 @@ class TestPipeWrittenFromTheSavedTable:
 # ----------------------------------------------------------------------
 
 class TestGuiThreading:
-    """`ResultsTab._run` is the worker; `_finish` is what runs on the Tk main
-    thread. A real Tk window is not created: the tab is built without __init__
+    """`ResultsTab._start` hands the run to the shared `TaskRunner`: its worker
+    thread runs the pipeline, and the posted finish runs on the Tk main thread. A real Tk window is not created: the tab is built without __init__
     and given recording stand-ins for the widgets."""
 
     @pytest.fixture
@@ -335,26 +337,32 @@ class TestGuiThreading:
         tab._do_ts = getter(False)
         tab._port_post = getter("25335")
         tab._get_ts_mode = lambda: "all"
-        tab._progress = object()
+        tab._progress = {}
         tab._status = SimpleNamespace(config=lambda **kw: state.update(status=kw.get("text")))
         tab._run_btn = SimpleNamespace(config=lambda **kw: state.update(button=kw.get("state")))
         tab._app = SimpleNamespace(
+            is_running=lambda: False,
+            start_run=lambda: None,
             make_reporter=lambda *a: SimpleNamespace(update=lambda *x: None),
             finish_run=lambda: state.update(finished=state["finished"] + 1),
             ui=SimpleNamespace(post=scheduled.append))
 
+        from gui import runner
+        tab._runner = runner.TaskRunner(tab._app, tab._progress, tab._status,
+                                        tab._run_btn, name="Pipeline")
+
         for name, kind in (("showinfo", "info"), ("showwarning", "warning"), ("showerror", "error")):
-            monkeypatch.setattr(results_tab.messagebox, name,
-                                lambda title, text, _k=kind: dialogs.append(
-                                    (_k, text, threading.current_thread())))
+            for module in (results_tab, runner):
+                monkeypatch.setattr(module.messagebox, name,
+                                    lambda title, text, _k=kind: dialogs.append(
+                                        (_k, text, threading.current_thread())))
         return tab, results_tab, scheduled, dialogs, state
 
     def _run_in_worker(self, tab):
-        params = tab._collect_params()                 # the form is read on this (main) thread
-        reporter = tab._app.make_reporter(None, None)
-        worker = threading.Thread(target=tab._run, args=(params, reporter))
-        worker.start()
-        worker.join()
+        before = set(threading.enumerate())
+        tab._start()                                   # the form is read on this (main) thread
+        for worker in set(threading.enumerate()) - before:
+            worker.join(timeout=10)
 
     def test_the_worker_shows_nothing_and_schedules_one_finish(self, tab, monkeypatch):
         tab, results_tab, scheduled, dialogs, state = tab
@@ -363,7 +371,7 @@ class TestGuiThreading:
 
         self._run_in_worker(tab)
 
-        assert dialogs == [] and state["finished"] == 0 and state["button"] is None
+        assert dialogs == [] and state["finished"] == 0 and state["button"] == "disabled"
         assert len(scheduled) == 1
 
     def test_the_dialog_and_the_release_happen_on_the_main_thread(self, tab, monkeypatch):

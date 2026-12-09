@@ -99,10 +99,13 @@ class TestTimeSeriesDocumentSelection:
                             lambda data, *, base_dir: None)
         return seen
 
-    @pytest.mark.parametrize("mode", ["all", "bol", "bol100", "eol", "eol100"])
-    def test_only_the_bol_document_reaches_extraction_in_every_mode(self, world, recorded, mode):
+    # WP-6 (I-5): each export mode reads the file it names; "all" reads both.
+    @pytest.mark.parametrize("mode, docs", [
+        ("all", ["BoL", "EoL"]), ("bol", ["BoL"]), ("bol100", ["BoL"]),
+        ("eol", ["EoL"]), ("eol100", ["EoL"])])
+    def test_each_mode_reads_the_document_it_names(self, world, recorded, mode, docs):
         run(world, extract_time_series=True, ts_case_mode=mode)
 
-        assert recorded == [(mode, "BoL")]
+        assert recorded == [(mode, d) for d in docs]
 
 

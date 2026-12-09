@@ -8,10 +8,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from toolbox.gt_files import DEFAULT_PRUNE, find_files
+
 log = logging.getLogger(__name__)
 
 # Folders that never hold models but can hold thousands of files.
-_PRUNE = frozenset({".git", ".venv", "venv", "__pycache__", "node_modules", ".claude"})
+_PRUNE = DEFAULT_PRUNE
 
 
 @dataclass
@@ -46,11 +48,10 @@ def find_models(root, cancel: Callable[[], bool] | None = None) -> list[ModelEnt
         # unreadable directory: skip it, the scan goes on
         log.debug("skipping unreadable directory: %s", exc)
 
-    for dirpath, dirnames, filenames in os.walk(str(root), onerror=on_error):
-        if cancel is not None and cancel():
-            break
-        # in-place edit is the only way to stop os.walk descending
-        dirnames[:] = [d for d in dirnames if d not in _PRUNE]
+    by_dir: dict[str, list[str]] = {}
+    for path in find_files(root, (".dat", ".glx"), prune=_PRUNE, cancel=cancel, onerror=on_error):
+        by_dir.setdefault(os.path.dirname(path), []).append(os.path.basename(path))
+    for dirpath, filenames in by_dir.items():
         glx_by_stem: dict[str, str] = {}
         for f in sorted(filenames):
             stem, suffix = os.path.splitext(f)

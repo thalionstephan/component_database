@@ -86,9 +86,8 @@ if before_port:
 java_before = java_pids()
 rec('java_before', pids=java_before)
 
-jar = os.path.join(os.environ['GTIHOME'], 'v2026', 'GTsuite', 'ext', 'gtsuite.jar')
-sys.path.append(jar)
-from gtisoft.core.application import Application                      # noqa: E402
+from toolbox.gt_session import load_gt_api                              # noqa: E402
+Application = load_gt_api()
 
 FAMILY = re.compile(r'_(HT|CO|HE|CR|PU)_\d+')
 app = None

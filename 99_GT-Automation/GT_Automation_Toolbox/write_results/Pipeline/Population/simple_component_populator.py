@@ -16,11 +16,13 @@ from __future__ import annotations
 
 import logging
 import traceback
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, Tuple
 
 from write_results.Pipeline import soc
-from write_results.Pipeline.Population.pressure import gauge_if_absolute, to_barg
-from write_results.Pipeline.Population.sheet_helpers import write_number
+from write_results.Pipeline.Population.pressure import gauge_if_absolute, pressure_drop, to_barg
+from write_results.Pipeline.Population.sheet_helpers import (
+    GI_SHEET_NAMES, find_sheet, op_row, op_row_index, report_issue, report_negative_drop,
+    write_number)
 
 logger = logging.getLogger(__name__)
 
@@ -287,16 +289,16 @@ def _write_first_page_generic(
     # ==============================================================  
     densities = op_table.get("densities", [])
     if densities:
-        triples.append(("Fluid inlet min density", min(densities), "kg/m³"))
-        triples.append(("Fluid inlet max density", max(densities), "kg/m³"))
+        triples.append(("Fluid min density", min(densities), "kg/m³"))
+        triples.append(("Fluid max density", max(densities), "kg/m³"))
 
     # ==============================================================  
     # Min/max MASS FLOW (NEW)
     # ==============================================================  
     massflows = op_table.get("massflows", [])
     if massflows:
-        triples.append(("Fluid inlet min mass flow", min(massflows), "kg/h"))
-        triples.append(("Fluid inlet max mass flow", max(massflows), "kg/h"))
+        triples.append(("Fluid min mass flow", min(massflows), "kg/h"))
+        triples.append(("Fluid max mass flow", max(massflows), "kg/h"))
 
     # ====== Write all fields ======
     write_first_page(ws, triples, diag=diag)
@@ -319,7 +321,6 @@ def _write_operating_points_horizontal(
     dbg("Writing OperatingPoints...")
 
     map_headers = helpers["map_horizontal_headers"]
-    compute_dp = helpers["compute_dp"]
     format_mix = helpers["format_mixture_str"]
 
     header = op_table["header"]
@@ -328,35 +329,7 @@ def _write_operating_points_horizontal(
 
     col_map = map_headers(ws, plot_labels, diag=diag)
 
-    existing = {}
-    r = 2
-    max_r = ws.max_row or 200
-
-    while r <= max_r:
-        s = ws.cell(row=r, column=1).value
-        o = ws.cell(row=r, column=2).value
-
-        if s is None and o is None:
-            r += 1
-            continue
-
-        s_val = str(s).strip() if s else ""
-        try:
-            
-            o_str = str(o).strip().lower()
-            if soc.is_soc_label(o_str):
-                # one assignment for every consumer (Pipeline/soc.py); None while undecided,
-                # so the row is not filled
-                op_val = soc.case_number(o_str)
-            else:
-                op_val = int(str(o).strip())
-        except:
-            op_val = None
-
-        if s_val and op_val is not None:
-            existing[(s_val, op_val)] = r
-
-        r += 1
+    op_rows = op_row_index(ws, soc_rows=True)
 
     by_state_op = {}
     for row_data in rows:
@@ -383,40 +356,21 @@ def _write_operating_points_horizontal(
         for (state, op), data in by_state_op.items():
             if op in (-1, -2) and any(v is not None for v in data.values()):
                 held_back.add(f"{state}/case {op}")
-    for (state, op), r_idx in existing.items():
-        rowmap = by_state_op.get((state, op), {})
+    for (state, op), rowmap in by_state_op.items():
+        r_idx = op_row(op_rows, state, op)
+        if r_idx is None:
+            continue
         for c, label in col_map.items():
             # Absolute pressure columns are gauge ([barg] headers); a pressure drop is
             # not offset. The drop logic below reads the raw inlet/outlet values.
             val = gauge_if_absolute(label, rowmap.get(label))
 
             # --- Combined DP logic (direct preferred, fallback allowed) ---
+            # The drop is written as it comes out, negative included (D-RF-3), and listed.
             if label in ("PressureDrop_bar", "PressureLoss_bar", "PressureDrop", "PressureLoss"):
-            
-                # 1) DIRECT DP PROVIDED → use it if numeric
-                direct = rowmap.get(label)
-                is_numeric = False
-                try:
-                    direct_val = float(direct)
-                    is_numeric = True
-                except:
-                    direct_val = None
-            
-                if is_numeric:
-                    val = direct_val
-            
-                else:
-                    # 2) FALLBACK: only if direct DP is missing or not numeric
-                    p_in = rowmap.get("PressureInlet_bar")
-                    p_out = rowmap.get("PressureOutlet_bar")
-            
-                    try:
-                        if p_in is not None and p_out is not None:
-                            val = float(p_in) - float(p_out)
-                        else:
-                            val = None   # nothing to fill
-                    except:
-                        val = None
+                val = pressure_drop(rowmap.get("PressureInlet_bar"), rowmap.get("PressureOutlet_bar"),
+                                    direct=rowmap.get(label))
+                report_negative_drop(helpers, label, state, op, val)
 
 
             if label in ("MixtureInlet_molf", "MixtureOutlet_molf"):
@@ -430,8 +384,9 @@ def _write_operating_points_horizontal(
                 write_number(ws, r_idx, c, val)       # full precision, one decimal shown
 
     if held_back:
-        ((helpers or {}).get("issues") or {}).setdefault("list", []).append(
-            "soc|SoC rows not written, the assignment of the cases -1 and -2 to SOC-HP and "
+        report_issue(
+            helpers, "soc",
+            "SoC rows not written, the assignment of the cases -1 and -2 to SOC-HP and "
             "SOC-LP is not established (register I-26): " + ", ".join(sorted(held_back)))
 
 
@@ -454,8 +409,6 @@ def populate_simple_component(
 
     dbg("Simple component population begins")
 
-    names = [ws.title for ws in wb.worksheets]
-
     op_table = _build_operating_points_table(
         component_obj, helpers["parse_case_label"]
     )
@@ -463,24 +416,23 @@ def populate_simple_component(
     component_obj.setdefault("meta", {})["type_map_override"] = helpers.get("type_map_override", {})
 
     # First Page
-    for name in ("GeneralInformation", "General", "Info"):
-        if name in names:
-            _write_first_page_generic(
-                ws=wb[name],
-                component_obj=component_obj,
-                project=project,
-                pid_revision=pid_revision,
-                pid_number=pid_number,
-                write_first_page=helpers["write_first_page"],
-                op_table=op_table,
-                fluid_name_map=fluid_name_map,
-                fluid_info_by_component_and_case=fluid_info_by_component_and_case,
-                diag=diag,
-            )
-            break
+    gi_sheet = find_sheet(wb, *GI_SHEET_NAMES)
+    if gi_sheet is not None:
+        _write_first_page_generic(
+            ws=gi_sheet,
+            component_obj=component_obj,
+            project=project,
+            pid_revision=pid_revision,
+            pid_number=pid_number,
+            write_first_page=helpers["write_first_page"],
+            op_table=op_table,
+            fluid_name_map=fluid_name_map,
+            fluid_info_by_component_and_case=fluid_info_by_component_and_case,
+            diag=diag,
+        )
 
     # Operating Points
-    if "OperatingPoints" in names:
+    if "OperatingPoints" in wb.sheetnames:
         _write_operating_points_horizontal(
             ws=wb["OperatingPoints"],
             op_table=op_table,

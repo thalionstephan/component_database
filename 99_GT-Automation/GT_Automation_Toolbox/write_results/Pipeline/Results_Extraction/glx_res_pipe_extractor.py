@@ -2,21 +2,6 @@
 import os
 import logging
 
-# ----------------------------------------------------------
-# GT API BOOTSTRAP
-# ----------------------------------------------------------
-GTIHOME = os.environ.get("GTIHOME")
-
-if not GTIHOME:
-    raise EnvironmentError("GTIHOME must be set.")
-
-JAR_PATH = os.path.join(GTIHOME, "v2026", "GTsuite", "ext", "gtsuite.jar")
-
-if JAR_PATH not in sys.path:
-    sys.path.append(JAR_PATH)
-
-from gtisoft.core.application import Application
-
 logger = logging.getLogger(__name__)
 
 
@@ -34,17 +19,8 @@ def _get_last_value(ds):
             return None
 
 
-def map_dn(d_mm):
-    if d_mm is None:
-        return None
-
-    dn_table = {
-        15: 17.3, 20: 26.9, 25: 33.7, 32: 42.4,
-        40: 48.3, 50: 60.3, 65: 76.1, 80: 82.5,
-        100: 114.3, 125:131.7,  150: 168.3, 200: 219.1,
-    }
-
-    return min(dn_table.keys(), key=lambda dn: abs(dn_table[dn] - d_mm))
+# One DN table for the toolbox (D-RF-2): toolbox/units.py. Kept importable from here.
+from toolbox.units import map_dn  # noqa: F401
 
 
 # ==========================================================

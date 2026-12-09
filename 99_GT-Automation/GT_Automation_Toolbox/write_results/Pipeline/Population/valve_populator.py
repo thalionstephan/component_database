@@ -6,20 +6,15 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
 from typing import Any, Dict, List, Tuple
 
 logger = logging.getLogger(__name__)
 
 # We import the same global config as HE-populator
-from write_results.Pipeline.Population.sheet_helpers import (canonical_columns, header_text_columns, label_rows, norm_label)
-from write_results.Pipeline.Population.pressure import gauge_if_absolute, to_barg
-from write_results.Pipeline.config import (
-    PROJECT,
-    PID_REVISION,
-    PID_NUMBER,
-    FLUID_CODE_MAP,
-)
+from write_results.Pipeline.Population.sheet_helpers import (
+    GI_SHEET_NAMES, find_sheet, header_text_columns, label_rows, op_row, op_row_index, report_issue,
+    report_negative_drop, write_label_values)
+from write_results.Pipeline.Population.pressure import gauge_if_absolute, pressure_drop, to_barg
 
 # ======================================================================
 # VALVE TYPE DEFINITIONS (PRESERVED FROM ORIGINAL FUNCTIONALITY)
@@ -111,44 +106,6 @@ def valve_prefix(meta: Dict[str, Any], component_long: str) -> str:
     """
     return str((meta or {}).get("component_type") or "").strip().upper() or extract_prefix(component_long)
 
-
-def get_header_map_for_sheet(ws, helpers) -> Dict[str, int]:
-    """
-    Wrapper for excel_io helper: helpers["map_horizontal_headers"].
-
-    EXPECTED helper signature:
-        helpers["map_horizontal_headers"](worksheet) -> Dict[label, column_index]
-
-    RETURNS:
-        { "Mass flow [kg/h]": 12, "Fluid inlet temperature [°C]": 3, ... }
-    """
-    if helpers is None:
-        return {}
-
-    func = helpers.get("map_horizontal_headers")
-    if func is None:
-        return {}
-
-    # Excel_io helper must return a dict {label: column}
-    return header_text_columns(ws)
-
-def resolve_target_row(ws, system_state: str, op_point: str) -> int | None:
-    """
-    Dynamic row detection (Option 2).
-    Finds the row where:
-        Column A == system_state
-        Column B == op_point
-    This works for ANY template structure as long as it stores
-    state in column A and operating point in column B.
-    """
-    for r in range(1, ws.max_row + 1):
-        state_val = ws.cell(r, 1).value
-        op_val = ws.cell(r, 2).value
-
-        if state_val == system_state and str(op_val).strip() == str(op_point).strip():
-            return r
-
-    return None
 
 def is_valve(prefix: str) -> bool:
     """
@@ -257,14 +214,10 @@ def extract_valve_operating_points(
         if ("PressureDrop_bar" not in row and
             "PressureInlet_bar" in row and
             "PressureOutlet_bar" in row):
-            try:
-                row["PressureDrop_bar"] = (
-                    float(row["PressureInlet_bar"]) -
-                    float(row["PressureOutlet_bar"])
-                )
-                dps.append(row["PressureDrop_bar"])
-            except:
-                pass
+            fallback_dp = pressure_drop(row["PressureInlet_bar"], row["PressureOutlet_bar"])
+            if fallback_dp is not None:
+                row["PressureDrop_bar"] = fallback_dp
+                dps.append(fallback_dp)
 
         # Store row
         rows.append(row)
@@ -376,128 +329,6 @@ def compute_valve_statistics(stats_dict: Dict[str, List[float]]) -> ValveStats:
     return stats
 	
 # ======================================================================
-# BLOCK D â€” Dynamic Triple Builder for Valve GeneralInformation Page
-# Builds template-driven (label, value) tuples from ValveStats + Meta
-# ======================================================================
-
-def build_valve_general_info_triples(
-    *,
-    component_obj: Dict[str, Any],
-    valve_stats: ValveStats,
-    project: str,
-    pid_revision: str,
-    pid_number: str,
-    fluid_name_map: Dict[str, str] | None,
-    fluid_info_by_component_and_case: Dict[str, Dict[str, Any]] | None,
-    position_feedback: bool
-) -> List[Tuple[str, Any]]:
-    """
-    Creates the list of (label, value) pairs needed for the
-    GeneralInformation sheet of valve templates.
-
-    This block dynamically builds the semantic content.
-    Block E/G will write these values into the template.
-    """
-
-    triples: List[Tuple[str, Any]] = []
-
-    meta = component_obj.get("meta", {}) or {}
-    comp_long = meta.get("component_long", "") or meta.get("component", "")
-    prefix = valve_prefix(meta, comp_long)
-
-    # ------------------------------------------------------------
-    # Project / Revision / Component Identity
-    # ------------------------------------------------------------
-    triples.append(("Project", project))
-    triples.append(("P&ID Revision", pid_revision))
-    triples.append(("P&ID Number", pid_number))
-
-    # ------------------------------------------------------------
-    # Fluid Name Resolution (fully preserved)
-    # ------------------------------------------------------------
-    fluid_name = "-"
-    if fluid_name_map:
-        for key, val in fluid_name_map.items():
-            if comp_long in key:
-                fluid_name = val
-                break
-    triples.append(("Fluid", fluid_name))
-
-    # ------------------------------------------------------------
-    # Fluid Composition (preserved original logic)
-    # ------------------------------------------------------------
-    composition = ""
-    comp_info = (fluid_info_by_component_and_case or {}).get(comp_long, {})
-
-    # Prefer case with "100" in name
-    for ck, entry in comp_info.items():
-        if "100" in ck and entry.get("composition"):
-            composition = entry.get("composition")
-            break
-
-    # Fallback: any composition
-    if not composition:
-        for entry in comp_info.values():
-            if entry.get("composition"):
-                composition = entry.get("composition")
-                break
-
-    triples.append(("Fluid composition", composition or (fluid_name + ": 100")))
-
-    # ------------------------------------------------------------
-    # Temperatures
-    # ------------------------------------------------------------
-    if valve_stats.temps:
-        triples.append(("Fluid inlet min temperature", valve_stats.t_min))
-        triples.append(("Fluid inlet max temperature", valve_stats.t_max))
-
-    # ------------------------------------------------------------
-    # Pressures (bara â†’ barg)
-    # ------------------------------------------------------------
-    if valve_stats.press_in:
-        triples.append(("Fluid inlet min pressure", valve_stats.p_in_min_barg))
-        triples.append(("Fluid inlet max pressure", valve_stats.p_in_max_barg))
-
-    # ------------------------------------------------------------
-    # Density
-    # ------------------------------------------------------------
-    if valve_stats.densities:
-        triples.append(("Fluid min density", valve_stats.d_min))
-        triples.append(("Fluid max density", valve_stats.d_max))
-
-    # ------------------------------------------------------------
-    # Mass flow
-    # ------------------------------------------------------------
-    if valve_stats.massflows:
-        triples.append(("Fluid min mass flow", valve_stats.mf_min))
-        triples.append(("Fluid max mass flow", valve_stats.mf_max))
-
-    # ------------------------------------------------------------
-    # Volume flow
-    # ------------------------------------------------------------
-    if valve_stats.volflows:
-        triples.append(("Fluid min volume flow", valve_stats.vf_min))
-        triples.append(("Fluid max volume flow", valve_stats.vf_max))
-
-    # ------------------------------------------------------------
-    # Pressure drop
-    # ------------------------------------------------------------
-    if valve_stats.dp_max_mbar is not None:
-        triples.append(("Fluid max pressure drop", valve_stats.dp_max_mbar))
-
-    # ------------------------------------------------------------
-    # Position Feedback (must preserve original behavior)
-    # ------------------------------------------------------------
-    triples.append(("Position Feedback", position_feedback_text(position_feedback)))
-
-    # ------------------------------------------------------------
-    # Designation (unchanged logic)
-    # ------------------------------------------------------------
-    triples.append(("Designation", f"{fluid_name} {prefix}"))
-
-    return triples
-	
-# ======================================================================
 # BLOCK E â€” Dynamic OperatingPoints Writer (Valve)
 # Writes all OP rows using excel_io header mapping, fully dynamic.
 # ======================================================================
@@ -534,7 +365,8 @@ def write_valve_operating_points(
     # ------------------------------------------------------------
     # 1. Dynamic column mapping from template header row
     # ------------------------------------------------------------
-    header_map = get_header_map_for_sheet(ws, helpers)
+    header_map = header_text_columns(ws)
+    op_rows = op_row_index(ws)
 
     # ------------------------------------------------------------
     # 2. Write each OP row into template
@@ -544,7 +376,7 @@ def write_valve_operating_points(
         op    = entry["OperatingPoint"]
 
         # Find template row dynamically â†’ Option 2 logic
-        row_index = resolve_target_row(ws, state, op)
+        row_index = op_row(op_rows, state, op)
         if row_index is None:
             # this operating point does not exist in template
             continue
@@ -573,6 +405,7 @@ def write_valve_operating_points(
 
             # Write into template cell
             ws.cell(row=row_index, column=col_index).value = value
+            report_negative_drop(helpers, sig, state, op, value)
 
     # Finished writing OP rows
     return
@@ -719,28 +552,7 @@ def write_valve_general_information(
       â€¢ No hardcoding of row numbers or ordering
     """
 
-    # ------------------------------------------------------------
-    # 1) Dynamic header mapping for GeneralInformation sheet
-    # ------------------------------------------------------------
-    header_map = label_rows(ws_info)
-
-    if not header_map:
-        # If template has no recognized headers, nothing can be written
-        return
-
-    # ------------------------------------------------------------
-    # 2) Write each provided triple into its matching template row
-    # ------------------------------------------------------------
-    for label, value in triples:
-        label = norm_label(label)          # label_rows() keys are normalised
-        if label not in header_map:
-            # Template does not define this field â†’ skip
-            continue
-
-        row_index = header_map[label]
-
-        # Always write into column 2 per HE/Valve template convention
-        ws_info.cell(row=row_index, column=2).value = value
+    write_label_values(ws_info, triples)
 
     # Finished GeneralInformation write
     return
@@ -814,11 +626,7 @@ def populate_valve(
         return
 
     # GeneralInformation may have different names in older templates
-    gi_sheet = None
-    for name in ("GeneralInformation", "General", "Info"):
-        if name in wb.sheetnames:
-            gi_sheet = wb[name]
-            break
+    gi_sheet = find_sheet(wb, *GI_SHEET_NAMES)
     if gi_sheet is None:
         if diag:
             logger.warning("No GeneralInformation sheet found.")
@@ -881,8 +689,9 @@ def populate_valve(
 
     # An unresolved association is reported, not left to look like an answer.
     if not position_feedback and "position feedback" in label_rows(gi_sheet):
-        ((helpers or {}).get("issues") or {}).setdefault("list", []).append(
-            "unresolved|Position Feedback is written as 'unresolved': no source for the pairing "
+        report_issue(
+            helpers, "unresolved",
+            "Position Feedback is written as 'unresolved': no source for the pairing "
             "of a valve with its feedback is decided (register D-WR-6)")
 
     # ------------------------------------------------------------

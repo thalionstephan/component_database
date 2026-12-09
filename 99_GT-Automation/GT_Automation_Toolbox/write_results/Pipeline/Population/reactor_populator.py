@@ -6,19 +6,15 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
 from typing import Any, Dict, List, Tuple
 
 logger = logging.getLogger(__name__)
 
-from write_results.Pipeline.Population.sheet_helpers import (canonical_columns, header_key, header_text_columns, label_rows, norm_label)
-from write_results.Pipeline.Population.pressure import gauge_if_absolute, to_barg
+from write_results.Pipeline.Population.sheet_helpers import (
+    GI_SHEET_NAMES, find_sheet, header_key, header_text_columns, issue_list, op_row, op_row_index,
+    report_issue, report_negative_drop, write_label_values)
+from write_results.Pipeline.Population.pressure import gauge_if_absolute, pressure_drop, to_barg
 from write_results.Pipeline.Population.units import header_problem
-from write_results.Pipeline.config import (
-    PROJECT,
-    PID_REVISION,
-    PID_NUMBER,
-)
 
 # ======================================================================
 # SUPPORTED REACTOR SIGNALS (unchanged from original)
@@ -109,36 +105,6 @@ def is_reactor(component_obj: Dict[str, Any]) -> bool:
 # ======================================================================
 # GENERIC HELPERS SHARED BY ALL BLOCKS
 # ======================================================================
-
-def get_header_map_for_sheet(ws, helpers) -> Dict[str, int]:
-    """
-    Wrapper for excel_io['map_horizontal_headers'].
-    Returns: { 'Header Label': column_index }
-    """
-    if helpers is None:
-        return {}
-
-    func = helpers.get("map_horizontal_headers")
-    if func is None:
-        return {}
-
-    return header_text_columns(ws)
-
-
-def resolve_target_row(ws, state: str, op_point: str) -> int | None:
-    """
-    Dynamic row detection:
-    Finds the row where:
-        Column A == state
-        Column B == op_point
-    Works for ANY reactor template.
-    """
-    for r in range(1, ws.max_row + 1):
-        s_val = ws.cell(r, 1).value
-        o_val = ws.cell(r, 2).value
-        if s_val == state and str(o_val).strip() == str(op_point).strip():
-            return r
-    return None
 
 # ======================================================================
 # END OF BLOCK A
@@ -327,12 +293,9 @@ def compute_reactor_statistics(
         p_in = row.get("Inlet-Pressure")
         p_out = row.get("PressureOutlet_bar")
 
-        try:
-            if p_in is not None and p_out is not None:
-                dp_mbar = (float(p_in) - float(p_out)) * 1000.0
-                stats.dp_mbar.append(dp_mbar)
-        except Exception:
-            pass
+        dp = pressure_drop(p_in, p_out)
+        if dp is not None:
+            stats.dp_mbar.append(dp * 1000.0)
 
     return stats
 
@@ -463,7 +426,7 @@ def write_reactor_operating_points(
 
     RULES:
       â€¢ Column-selection is fully dynamic via excel_io (â€œmap_horizontal_headersâ€)
-      â€¢ Row-selection fully dynamic via resolve_target_row()
+      â€¢ Row-selection fully dynamic via op_row_index() / op_row()
       â€¢ Pressure signals converted abs â†’ barg
       â€¢ Mixture writing is delegated to Block F
     """
@@ -471,7 +434,8 @@ def write_reactor_operating_points(
     # ------------------------------------------------------------
     # 1) Dynamische Spaltenzuordnung aus Template
     # ------------------------------------------------------------
-    header_map = get_header_map_for_sheet(ws, helpers)
+    header_map = header_text_columns(ws)
+    op_rows = op_row_index(ws)
     if not header_map:
         return
 
@@ -488,7 +452,7 @@ def write_reactor_operating_points(
         op    = entry["OperatingPoint"]
 
         # dynamische Zeilenfindung
-        row_index = resolve_target_row(ws, state, op)
+        row_index = op_row(op_rows, state, op)
         if row_index is None:
             continue
 
@@ -502,7 +466,7 @@ def write_reactor_operating_points(
 
             problem = header_problem(REACTOR_SIGNAL_LABEL[sig], label)
             if problem:                      # the unit does not fit: write nothing, report it
-                (helpers.get("issues") or {}).get("list", []).append("unit|" + problem)
+                report_issue(helpers, "unit", problem)
                 continue
 
             # Wert aus GLX?
@@ -566,17 +530,15 @@ def write_reactor_mixtures(
     ]
 
     # ------------------------------------------------------------
-    # 2) Fill mixture values row-by-row
+    # 2) Fill mixture values per (State, OperatingPoint) through the shared row index
+    #    (the sheet's operating point is text, the case's an integer: op_row compares them
+    #    as numbers)
     # ------------------------------------------------------------
-    for r in range(2, ws.max_row + 1):
-        state = ws.cell(r, 1).value
-        op    = ws.cell(r, 2).value
-
-        key = (state, op)
-        if key not in index_map:
+    op_rows = op_row_index(ws)
+    for (state, op), case_key in index_map.items():
+        r = op_row(op_rows, state, op)
+        if r is None:
             continue
-
-        case_key = index_map[key]
 
         # --- inlet mixture strings ---
         for col in mixture_inlet_cols:
@@ -617,29 +579,7 @@ def write_reactor_general_information(
       â€¢ No changes to reactor logic, only formatting
     """
 
-    # ------------------------------------------------------------
-    # 1. Get dynamic header map for the GI sheet
-    # ------------------------------------------------------------
-    header_map = label_rows(ws_info)
-
-    if not header_map:
-        if diag:
-            logger.warning("No recognizable headers found in GI sheet.")
-        return
-
-    # ------------------------------------------------------------
-    # 2. Write triples dynamically
-    # ------------------------------------------------------------
-    for label, value in triples:
-        label = norm_label(label)          # label_rows() keys are normalised
-        if label not in header_map:
-            # Field does not exist in template â†’ skip silently
-            continue
-
-        row_index = header_map[label]
-
-        # Always column 2 in your template conventions
-        ws_info.cell(row=row_index, column=2).value = value
+    write_label_values(ws_info, triples)
 
     if diag:
         logger.debug("GeneralInformation written dynamically.")
@@ -694,7 +634,7 @@ def populate_reactor(
     rows, index_map, stats_raw = extract_reactor_operating_points(
         component_obj,
         helpers["parse_case_label"],
-        issues=(helpers.get("issues") or {"list": []})["list"],
+        issues=issue_list(helpers),
     )
 
     # ------------------------------------------------------------
@@ -704,6 +644,13 @@ def populate_reactor(
         rows=rows,
         stats_raw=stats_raw
     )
+
+    # The reactor writes its pressure drop to the GeneralInformation page only (the maximum
+    # of the cases); every case below zero is listed (D-RF-3).
+    for row in rows:
+        report_negative_drop(
+            helpers, "PressureDrop_bar", row["State"], row["OperatingPoint"],
+            pressure_drop(row.get("Inlet-Pressure"), row.get("PressureOutlet_bar")))
 
     # ------------------------------------------------------------
     # 4. Build GeneralInformation triples (Block D)
@@ -749,11 +696,7 @@ def populate_reactor(
     # ------------------------------------------------------------
     # 7. Write GeneralInformation sheet â€” Block G
     # ------------------------------------------------------------
-    gi_sheet = None
-    for name in ("GeneralInformation", "General", "Info"):
-        if name in wb.sheetnames:
-            gi_sheet = wb[name]
-            break
+    gi_sheet = find_sheet(wb, *GI_SHEET_NAMES)
 
     if gi_sheet is not None:
         write_reactor_general_information(

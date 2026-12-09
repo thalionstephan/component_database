@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import logging
 import os
-import sys
+
+from toolbox.gt_session import close_session, load_gt_api
 
 logger = logging.getLogger(__name__)
 
@@ -27,8 +28,12 @@ class HeadlessPipingAutomation:
     - Prefix, fluid state, and output path come from run_headless().
     """
 
-    def __init__(self, port: int):
+    def __init__(self, port: int, select_file=None):
         self._port = port
+        # select_file(title) -> path, must be safe to call from this (worker)
+        # thread, e.g. a wrapper around UiQueue.call. Default: raise a clear error.
+        if select_file is not None:
+            self.select_file = select_file
         # Replicate PipingAutomation.__init__ without calling it directly,
         # so our overridden initialize_gt_environment() is used.
         try:
@@ -46,12 +51,7 @@ class HeadlessPipingAutomation:
 
     def initialize_gt_environment(self) -> None:
         """Identical to PipingAutomation.initialize_gt_environment but uses self._port."""
-        gtihome = os.environ["GTIHOME"]
-        desiredVersionPath = os.path.abspath(
-            gtihome + "/v2026/GTsuite/ext/gtsuite.jar"
-        )
-        sys.path.append(desiredVersionPath)
-        from gtisoft.core.application import Application  # noqa: PLC0415
+        Application = load_gt_api()
 
         logger.info("Connecting to GT-SUITE on port %d...", self._port)
         self.app = Application.get_instance(self._port)
@@ -93,10 +93,11 @@ class HeadlessPipingAutomation:
     # Delegate all processing methods to PipingAutomation
     # ------------------------------------------------------------------
 
-    def _delegate(self, method_name: str, *args, **kwargs):
-        from piping_creation.core.PipingAutomation import PipingAutomation  # noqa: PLC0415
-
-        return getattr(PipingAutomation, method_name)(self, *args, **kwargs)
+    def select_file(self, title: str) -> str:
+        """Headless file selection: never opens Tk from the worker thread."""
+        raise RuntimeError(
+            f"No file path for PDM '{title}': add 'file_path' for this entry in the "
+            "YAML blueprint (a file dialog cannot be opened from the worker thread).")
 
     def __getattr__(self, name: str):
         # Fall back to PipingAutomation for any method not explicitly defined here.
@@ -145,11 +146,10 @@ class HeadlessPipingAutomation:
         if gt_app is None:
             return
 
-        try:
-            gt_app.close(force=True)
+        # Only the app is left: the documents above are closed one by one
+        # because they are held as attributes, not looked up in app.documents.
+        if close_session(gt_app, force=True, log=logger.warning, label="GT-SUITE"):
             logger.info("GT-SUITE session closed.")
-        except Exception:
-            logger.warning("Could not close GT-SUITE application session.")
 
     # ------------------------------------------------------------------
     # Public entry point

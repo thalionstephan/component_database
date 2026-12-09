@@ -4,8 +4,8 @@ results.py
 ----------
 The results side of the model viewer: reads the case results and time signals of a
 GT result file (`.glx`) for the parts of one model, without GT-SUITE / GT-POST and so
-without a licence. Pure stdlib on top of `glx_sqlite` (which does the unpacking and
-the SQL); this module adds what a viewer needs and `glx_sqlite` does not:
+without a licence. Pure stdlib on top of `toolbox.glx_db` (which does the unpacking and
+the SQL, over one connection); this module adds what a viewer needs and it does not:
 
     ModelResults(glx, part_names, cache_dir, keep)   context manager
         .cases()                 the cases (label from the file, "Case N" if none)
@@ -25,15 +25,12 @@ the constructor in a worker thread.
 from __future__ import annotations
 
 import logging
-import sqlite3
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 
-from write_results.Pipeline.Results_Extraction import glx_sqlite
-from write_results.Pipeline.Results_Extraction.glx_sqlite import GlxDb, TimeSeries, open_glx
+from toolbox import glx_db
+from toolbox.glx_db import GlxDb, TimeSeries, open_glx
 
-from . import gt_units
 
 log = logging.getLogger(__name__)
 
@@ -52,39 +49,8 @@ EXCLUDED_NAMES: frozenset = frozenset({
 # ---------------------------------------------------------------------------
 # Units
 # ---------------------------------------------------------------------------
-def _units() -> Dict[int, Tuple[str, str]]:
-    """The vendored GT unit table (id -> (unit name, category)).
-
-    A copy of GT's own table ships as a Python module (the repository tracks only
-    Python and GT sources) so the runtime never needs the GT install.
-    """
-    return gt_units.UNITS
-
-
-def _as_int(unit_id) -> Optional[int]:
-    try:
-        return int(unit_id)
-    except (TypeError, ValueError):
-        return None
-
-
-def unit_text(unit_id) -> str:
-    """The text for a GT unit id: the pipeline's own spelling (`glx_sqlite.UNIT_NAMES`,
-    e.g. "°C" for 34) first, then GT's unit table, else the id itself."""
-    key = _as_int(unit_id)
-    if key is None:
-        return str(unit_id)
-    if key in glx_sqlite.UNIT_NAMES:
-        return glx_sqlite.UNIT_NAMES[key]
-    entry = _units().get(key)
-    return entry[0] if entry else str(key)
-
-
-def unit_category(unit_id) -> str:
-    """GT's category name for a unit id ("PRESSURE", ...), '' if unknown."""
-    key = _as_int(unit_id)
-    entry = _units().get(key) if key is not None else None
-    return entry[1] if entry else ""
+# The GT unit table is toolbox/gt_units.py (WP-R4); the names stay importable here.
+from toolbox.gt_units import unit_text, unit_category  # noqa: E402,F401
 
 
 # ---------------------------------------------------------------------------
@@ -114,7 +80,6 @@ class ModelResults:
     def __init__(self, glx_path, part_names: Iterable[str], cache_dir=None, keep: bool = True):
         self._parts = frozenset(part_names)
         self._db: GlxDb = open_glx(glx_path, cache_dir=cache_dir, keep=keep)
-        self._ro: Optional[sqlite3.Connection] = None
         self._cases: Optional[List[CaseInfo]] = None
         self._results: Dict[str, List[ResultValue]] = {}
         self._signals: Dict[str, List[Tuple[str, str]]] = {}
@@ -126,9 +91,6 @@ class ModelResults:
         return self._db.skipped
 
     def close(self) -> None:
-        if self._ro is not None:
-            self._ro.close()
-            self._ro = None
         self._db.close()
 
     def __enter__(self) -> "ModelResults":
@@ -137,33 +99,15 @@ class ModelResults:
     def __exit__(self, *exc) -> None:
         self.close()
 
-    def _con(self) -> sqlite3.Connection:
-        """Own read-only connection for the queries `GlxDb` has no method for."""
-        if self._ro is None:
-            self._ro = sqlite3.connect(Path(self._db.db_path).resolve().as_uri() + "?mode=ro", uri=True)
-        return self._ro
-
     # -- cases -------------------------------------------------------------
     def cases(self) -> List[CaseInfo]:
-        """The cases that hold data. Some files (2032.glx) have an empty
-        `tblsimulationcase`, so `GlxDb.cases()` is empty; the case numbers then come
-        from the result tables themselves."""
+        """The cases that hold data. `GlxDb.cases()` covers files with an empty
+        `tblsimulationcase` (2032.glx) itself; labels that mean "none" become "Case N"."""
         if self._cases is None:
-            found = self._db.cases()
-            if not found:
-                found = self._cases_from_results()
             self._cases = [CaseInfo(n, label if label not in _NO_LABEL and label is not None
                                     else f"Case {n}")
-                           for n, label in sorted(found.items())]
+                           for n, label in sorted(self._db.cases().items())]
         return list(self._cases)
-
-    def _cases_from_results(self) -> Dict[int, Optional[str]]:
-        con = self._con()
-        numbers = [int(r[0]) for r in con.execute(
-            "SELECT casenumber FROM tblcaserlt UNION SELECT casenumber FROM tbltimerlt")
-            if r[0] is not None]
-        labels = {int(n): lab for n, lab in con.execute("SELECT case_number, label FROM tblgpcase")}
-        return {n: labels.get(n) for n in numbers}
 
     # -- case results ------------------------------------------------------
     def case_results(self, part_name: str) -> List[ResultValue]:
@@ -192,9 +136,9 @@ class ModelResults:
             return []
         if part_name not in self._signals:
             # One query for all cases; the unit is the first one seen per name.
-            rows = self._con().execute(
+            rows = self._db.query(
                 "SELECT name, unitid FROM tbltimerlt WHERE partid=? ORDER BY name, casenumber",
-                (part_name,)).fetchall()
+                (part_name,))
             units: Dict[str, str] = {}
             for name, unitid in rows:
                 if name not in EXCLUDED_NAMES and name not in units:

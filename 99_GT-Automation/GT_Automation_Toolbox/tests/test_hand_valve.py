@@ -155,6 +155,7 @@ def ploss(user1=(0.0, 1.0), user2=(0.0, KVS)):
 def make_h_ctx(mapping_xlsx):
     """Factory for a ProcessingContext over a synthetic hand-valve sheet."""
     from component_creation.core.component_creation_core import ProcessingContext
+    from component_creation.core.run_context import RunContext
 
     def _make(**kwargs):
         return ProcessingContext(
@@ -162,6 +163,7 @@ def make_h_ctx(mapping_xlsx):
             mapping_path=mapping_xlsx,
             short_name="H",
             units=H_UNITS,
+            run=RunContext(units=H_UNITS),
         )
 
     return _make
@@ -186,8 +188,8 @@ def run_pressure_loss(ccc, ctx, part_name="Template", with_simple=True):
     flowcoeff = FakeObject("FlowCoefficient", "Cd-Table")
     objects = [o for o in (simple, xytable, flowcoeff) if o is not None]
 
-    ccc.UNITS = H_UNITS
-    ccc.doc_gtc = FakeDoc([part], objects)
+    ctx.run.units = H_UNITS
+    ctx.run.doc_gtc = FakeDoc([part], objects)
 
     result = ccc.process_pressure_loss_conn(part_name, "PressureLossConn", PDM, ctx)
 
@@ -197,8 +199,8 @@ def run_pressure_loss(ccc, ctx, part_name="Template", with_simple=True):
         simple=simple,
         xytable=xytable,
         flowcoeff=flowcoeff,
-        names={key["object_name"] for key in ccc.doc_gtc.objects.keys()},
-        lookups=ccc.doc_gtc.objects.lookups,
+        names={key["object_name"] for key in ctx.run.doc_gtc.objects.keys()},
+        lookups=ctx.run.doc_gtc.objects.lookups,
     )
 
 
@@ -499,7 +501,7 @@ class TestFlowPDropSimpleWrite:
 
         ctx.ploss_data = run.result
         inlet = FakePart("Inlet", "Inlet")
-        ccc.doc_gtm = FakeDoc([inlet], [])
+        ctx.run.doc_gtm = FakeDoc([inlet], [])
         ccc.process_boundary_flow("Inlet", "Inlet", PDM, ctx)
 
         assert (inlet.attribute_values.written["FLOW"]

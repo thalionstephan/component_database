@@ -24,14 +24,14 @@ def contrast(a, b):
 
 @pytest.fixture(scope="module")
 def root():
-    try:
-        window = tk.Tk()
-    except tk.TclError as exc:
-        pytest.skip(f"Tk cannot start here: {exc}")
-    window.withdraw()
+    # The process-wide shared root (tests/mv_tk.py): creating and destroying a Tk() per
+    # module makes a later Tk() in the same process fail at random.
+    from mv_tk import get_root
+    window = get_root()
+    if window is None:
+        pytest.skip("Tk cannot start here")
     style.apply_theme(window)
     yield window
-    window.destroy()
 
 
 @pytest.mark.parametrize("fg,bg", [

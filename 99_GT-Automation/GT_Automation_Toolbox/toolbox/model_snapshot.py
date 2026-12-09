@@ -48,6 +48,8 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict
 from pathlib import Path
 
+from toolbox.gt_files import find_files
+
 DROPPED_TAGS = frozenset({"compound_icons", "image_section"})
 MASKED_ATTRS = frozenset({("comment", "date")})
 EMBEDDED_MODEL = ("on_the_fly_gtc", "value")
@@ -259,7 +261,7 @@ TEMPLATE_PATTERNS = ("*_Template-GTC.gtc", "*_StandAlone.gtm")
 
 
 def _models(directory: Path) -> list[Path]:
-    return sorted(p for p in directory.rglob("*") if p.suffix.lower() in MODEL_SUFFIXES)
+    return sorted(Path(p) for p in find_files(directory, MODEL_SUFFIXES))
 
 
 def _is_template(path: Path) -> bool:
