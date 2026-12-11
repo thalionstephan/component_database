@@ -60,14 +60,14 @@ class TestResolveNormallyOpenClose:
 
     def test_blank_short_name_in_mapping_is_not_relied_upon(self, ccc, make_ctx):
         """
-        Guard for the nan-key trap: call_variable_mapping() keys this row under
-        the literal 'nan' because the blank 'Short Name in GT' cell arrives as
-        float('nan'). resolve_normally_open_close() must not depend on that
-        accident, so it keeps working regardless.
+        Guard: this mapping row has a blank 'Short Name in GT' (float nan), so
+        call_variable_mapping() skips it (WP-B B7; it used to key it under
+        'nan'). resolve_normally_open_close() reads the cell directly and works
+        regardless.
         """
         ctx = make_ctx("SV", [("Normally Open/Close", "NC", None)])
         via_mapping, _ = ccc.call_variable_mapping(ctx, ["NormallyOpenClose"])
-        assert "nan" in via_mapping          # documents the quirk
+        assert via_mapping == {}
         assert ccc.resolve_normally_open_close(ctx) == "NC"
 
 
@@ -306,8 +306,11 @@ class TestSignalGeneratorConstant:
     The switch-valve ball-valve standalone (`2_SwitchValves/BV_StandAlone.gtm`)
     no longer has the opening-time tables: the valve is driven from a constant
     written straight into `NAMXYT`, which is a "Constant or Dependency
-    Reference Object" and takes either an object name or a number. The
-    constant is the valve's full-stroke angle.
+    Reference Object" and takes either an object name or a number. For an SV
+    the constant is the fully open COMMAND (1 for NC, 0 for NO), because the Gain
+    equation takes `open` as a fraction (WP-B B10); for a standalone BV it is
+    the fully open command in percent (100 for NC, 0 for NO), which the Gain
+    equation `=open/100*angle` turns into the stroke (owner, 2026-12-11).
 
     Both template styles report `SGNLTYPE = 'constant_or_reference'`, so the
     tables' presence is the discriminator - not that attribute.
@@ -321,28 +324,33 @@ class TestSignalGeneratorConstant:
         )
         return part.attribute_values.written
 
-    def test_the_angle_is_written_as_a_constant(self, ccc, make_ctx):
+    def test_an_sv_gets_the_fully_open_command_not_the_angle(self, ccc, make_ctx):
         ctx = make_ctx("SV", [("Max. valve angle", 90.0, None),
                               ("Normally Open/Close", "NC", None)])
-        assert self._run(ccc, ctx)["NAMXYT"][0] == [pytest.approx(90.0)]
+        assert self._run(ccc, ctx)["NAMXYT"][0] == [pytest.approx(1.0)]
 
-    def test_a_non_ninety_stroke_is_carried_through(self, ccc, make_ctx):
-        """
-        The point of reading the sheet rather than hardcoding: a valve whose
-        full stroke is not 90 degrees gets its own angle.
-        """
+    def test_a_non_ninety_stroke_does_not_change_the_sv_command(self, ccc, make_ctx):
+        """The angle scales inside the Gain equation, not in the command."""
         ctx = make_ctx("SV", [("Max. valve angle", 60.0, None),
                               ("Normally Open/Close", "NC", None)])
-        assert self._run(ccc, ctx)["NAMXYT"][0] == [pytest.approx(60.0)]
+        assert self._run(ccc, ctx)["NAMXYT"][0] == [pytest.approx(1.0)]
 
-    def test_a_sheet_without_an_angle_falls_back_to_ninety(self, ccc, make_ctx):
-        """
-        Same fallback `resolve_ball_valve_angle()` uses everywhere else - a
-        genuine standalone BV records its stroke as "Max. valve lift".
-        """
+    def test_a_nc_ball_valve_gets_one_hundred_percent_not_the_angle(self, ccc, make_ctx):
+        """The percentage equation maps 100 % to the full stroke (90 deg here)."""
         ctx = make_ctx("BV", [("Max. valve lift", 90.0, "deg"),
                               ("Normally Open/Close", "NC", None)])
-        assert self._run(ccc, ctx)["NAMXYT"][0] == [pytest.approx(90.0)]
+        assert self._run(ccc, ctx)["NAMXYT"][0] == [pytest.approx(100.0)]
+
+    def test_a_no_ball_valve_gets_zero_percent(self, ccc, make_ctx):
+        """'=(100-open)/100*angle': open = 0 gives the full stroke."""
+        ctx = make_ctx("BV", [("Max. valve lift", 90.0, "deg"),
+                              ("Normally Open/Close", "NO", None)])
+        assert self._run(ccc, ctx)["NAMXYT"][0] == [pytest.approx(0.0)]
+
+    def test_a_non_ninety_stroke_does_not_change_the_bv_command(self, ccc, make_ctx):
+        ctx = make_ctx("BV", [("Max. valve lift", 60.0, "deg"),
+                              ("Normally Open/Close", "NC", None)])
+        assert self._run(ccc, ctx)["NAMXYT"][0] == [pytest.approx(100.0)]
 
     def test_it_is_written_as_a_list(self, ccc, make_ctx):
         """`set_value()` treats every attribute as a vector."""

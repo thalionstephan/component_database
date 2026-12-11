@@ -100,6 +100,8 @@ def test_two_runs_share_neither_results_nor_model_state(ccc, fake_run):
     assert seen[0].supplier_name == seen[1].supplier_name == "Sup"
     assert seen[0].short_name == "PV"
     assert seen[0].units == _FakeApp.gtt.units
+    # _FakeApp has no `version`, so the end-of-run liveness probe finds it dead and
+    # drops the session each time (reuse itself is covered in test_gt_session_reuse.py)
     assert len(closed) == 2
 
 

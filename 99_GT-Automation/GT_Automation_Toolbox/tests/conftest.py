@@ -40,6 +40,15 @@ def _module_uses_tk(module) -> bool:
 
 
 @pytest.fixture(autouse=True)
+def _no_gt_session_between_tests():
+    """The GUI-wide GT session cache is module state; no test may inherit another's."""
+    from component_creation.core import component_creation_core as core
+    core._gt_session._clear()
+    yield
+    core._gt_session._clear()
+
+
+@pytest.fixture(autouse=True)
 def _collect_tk_garbage_on_main_thread(request):
     """Free destroyed Tk widgets, variables and images here, on the main thread.
 
@@ -169,7 +178,7 @@ class FakeParts:
 
 class FakeCaseSetup:
     def __init__(self):
-        self.parameters = {"Lift": [None]}
+        self.parameters = {"Lift": [None], "TimeConstant": [None]}
 
 
 class FakeDoc:

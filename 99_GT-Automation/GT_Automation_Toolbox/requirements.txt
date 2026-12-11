@@ -6,13 +6,14 @@
 #   pip install -r requirements.txt
 #
 # NOTE: `gtisoft` is deliberately absent. It is NOT a pip package - it is
-# loaded out of %GTIHOME%\v2026\GTsuite\ext\gtsuite.jar at runtime, so it
+# loaded out of %GTIHOME%\<gt_version>\GTsuite\ext\gtsuite.jar at runtime, so it
 # only needs a valid GTIHOME environment variable.
 
 # --- GT-SUITE gateway -----------------------------------------------------
 # Must match the py4j jar shipped with your GT-SUITE install.
-# GT-SUITE 2026 ships py4j-0.10.9.7.jar, so this pin is required.
-py4j==0.10.9.7
+# GT-SUITE 2027 ships py4j-0.10.9.9.jar, so this pin is required
+# (GT-SUITE 2026 shipped 0.10.9.7).
+py4j==0.10.9.9
 
 # --- Windows COM (SolidWorks automation, Excel) ---------------------------
 pywin32==312

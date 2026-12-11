@@ -368,15 +368,15 @@ class TestCallVariableMappingIntegration:
         )
         assert attributes == {"INPUT1": [2.0], "INPUT2": [4.0]}
 
-    def test_nan_short_name_quirk_is_preserved(self, ccc, make_ctx):
+    def test_blank_short_name_is_skipped(self, ccc, make_ctx):
         """
-        The blank 'Short Name in GT' still arrives as float('nan') and still
-        keys under 'nan'. The cache must not quietly normalise this — code
-        elsewhere was misdiagnosed once already because of it.
+        The blank 'Short Name in GT' arrives as float('nan'). It used to key
+        the result under the literal 'nan'; since WP-B (B7) a mapping row
+        without a GT name is skipped like a missing one.
         """
         ctx = make_ctx("SV", [("Normally Open/Close", "NC", None)])
         attributes, _ = ccc.call_variable_mapping(ctx, ["NormallyOpenClose"])
-        assert "nan" in attributes
+        assert attributes == {}
 
     def test_repeated_calls_read_the_mapping_once(self, ccc, make_ctx, counted_reads):
         ctx = make_ctx("SV", [("Opening Time", 2.0, "s")])

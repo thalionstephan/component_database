@@ -10,11 +10,12 @@ from openpyxl.styles import PatternFill # for ExtractData
 import gc
 import re
 import socket
+import traceback
 
 from toolbox import excel_cache
 from toolbox.gt_files import safe_remove
 from toolbox.gt_session import (
-    close_sessions, load_gt_api, open_document, wait_for_port as _wait_for_port,
+    GTSessionCache, close_documents, close_sessions, load_gt_api, open_document, open_template, wait_for_port as _wait_for_port,
 )
 from toolbox.progress import OperationCancelled
 from component_creation.core.run_context import RunContext
@@ -62,11 +63,25 @@ def save_result(run, supplier_name, sheet_name, short_name, relative_error):
         "error": NOT_VERIFIED if relative_error is None else relative_error,
     })
     
+class ComponentBuildError(Exception):
+    """One or more part handlers failed, so the model would carry template values."""
+
+
+def _run_of(args, kwargs):
+    """The RunContext behind a handler call (handlers get (part, object, sheet, ctx))."""
+    ctx = kwargs.get("ctx")
+    if ctx is None and len(args) > 3:
+        ctx = args[3]
+    return getattr(ctx, "run", None)
+
+
 #process wrapper
 def make_safe_process(func):
     def wrapper(*args, **kwargs):
         try:
             return func(*args, **kwargs)
+        except OperationCancelled:
+            raise
         except Exception as e:
             print("===================================")
             print(f"ERROR in {func.__name__}")
@@ -74,11 +89,33 @@ def make_safe_process(func):
             print(f"KWARGS: {kwargs}")
             print(f"DETAIL: {e}")
             print("===================================")
+            # Remember the failure: a model saved after a failed handler holds
+            # template values, so the caller must not save it as a success.
+            run = _run_of(args, kwargs)
+            if run is not None:
+                part_name = args[0] if args else kwargs.get("part_name")
+                run.part_errors.append((func.__name__, part_name, repr(e)))
             return None
     return wrapper
 
-    
 
+def _raise_if_part_errors(run, stage):
+    if run.part_errors:
+        details = "; ".join(
+            f"{name}({part}): {err}" for name, part, err in run.part_errors)
+        raise ComponentBuildError(f"{stage}: {details}")
+
+
+def _close_doc(doc):
+    """Close a GT document; never raises (a close failure must not mask the cause)."""
+    if doc is None:
+        return
+    try:
+        doc.close()
+    except Exception as e:
+        print(f"[WARNING] Could not close document: {e}")
+
+    
 #Clean files
 
 def cleanup_simulation_files(path_01, short_name):
@@ -150,6 +187,11 @@ def get_excel_table(ctx, excel_var):
 
                 print(f"[DEBUG] Found TABLE '{excel_var}' at row {row}, col {col}")
 
+                if row + 1 >= len(df):
+                    # The header is the last row: no unit row, no data rows.
+                    print(f"[WARNING] TABLE '{excel_var}' header is the last row - no data")
+                    return [], None
+
                 unit = df.loc[row + 1, col]
 
                 values = []
@@ -220,6 +262,46 @@ def validate_regression_input(Q_vals, dp_vals):
     return True
 
 
+def validate_flow_table(dp, q, label=""):
+    """
+    Refuse a pressure-drop / flow table GT-SUITE would reject at publish time.
+
+    A table is acceptable when dp and q have the same length, hold at least two
+    points, are all finite and non-negative, the flow rises strictly from point
+    to point and the pressure drop never falls. (A plateau in dp with rising
+    flow is a vertical step and still monotone; a flow that repeats or falls
+    is not a function of dp.)
+
+    Raises ValueError naming the first offending index and the values.
+    """
+    where = f" in {label}" if label else ""
+    dp, q = list(dp), list(q)
+
+    if len(dp) != len(q):
+        raise ValueError(f"flow table{where}: dp has {len(dp)} points but flow has {len(q)}")
+    if len(dp) < 2:
+        raise ValueError(f"flow table{where}: needs at least 2 points, has {len(dp)}")
+
+    for i, (d, f) in enumerate(zip(dp, q)):
+        try:
+            d, f = float(d), float(f)
+        except (TypeError, ValueError):
+            raise ValueError(f"flow table{where}: point {i} is not numeric (dp={dp[i]!r}, flow={q[i]!r})")
+        if not (np.isfinite(d) and np.isfinite(f)):
+            raise ValueError(f"flow table{where}: point {i} is not finite (dp={d}, flow={f})")
+        if d < 0 or f < 0:
+            raise ValueError(f"flow table{where}: point {i} is negative (dp={d}, flow={f})")
+
+    for i in range(1, len(q)):
+        if not float(q[i]) > float(q[i - 1]):
+            raise ValueError(
+                f"flow table{where}: flow does not increase at point {i} "
+                f"(flow[{i - 1}]={q[i - 1]}, flow[{i}]={q[i]}; dp[{i - 1}]={dp[i - 1]}, dp[{i}]={dp[i]})")
+        if float(dp[i]) < float(dp[i - 1]):
+            raise ValueError(
+                f"flow table{where}: pressure drop decreases at point {i} "
+                f"(dp[{i - 1}]={dp[i - 1]}, dp[{i}]={dp[i]}; flow[{i - 1}]={q[i - 1]}, flow[{i}]={q[i]})")
+
 
 
 ################################################################################################################################################################
@@ -258,6 +340,10 @@ def get_attribute_value_and_unit(ctx, excel_variable, attribute_name):
         # TABLE
         # =========================
         if attribute_name in CalcData:
+
+            if attribute_row + 1 >= len(df):
+                # The header is the last row: no unit row, no data rows.
+                return [], None
 
             values = []
             row = attribute_row + 2
@@ -355,7 +441,7 @@ def call_variable_mapping(ctx, attribute_names):
 
         excel_var, short_gt = mapping_dict.get(attr, (None, None))
 
-        if excel_var is None or short_gt is None:
+        if pd.isna(excel_var) or pd.isna(short_gt):
             print("[WARNING] No mapping found")
             continue
 
@@ -372,8 +458,8 @@ def call_variable_mapping(ctx, attribute_names):
             if attr in CalcData:
                 value, unit = get_excel_table(ctx, var)
 
-                if value is None:
-                    print(f"[ERROR] TABLE not found for {var}")
+                if value is None or len(value) == 0:
+                    print(f"[ERROR] TABLE not found or empty for {var}")
                     continue
 
                 attributes[gt] = value
@@ -384,6 +470,19 @@ def call_variable_mapping(ctx, attribute_names):
                 if value is None or pd.isna(value):
                     print(f"[ERROR] Invalid or missing value for {var}")
                     continue
+
+                if isinstance(value, str):
+                    text = value.strip()
+                    if text in ("", "-", "nan"):
+                        print(f"[ERROR] Empty value {value!r} for {var}")
+                        continue
+                    if not is_size_designation(text):
+                        try:
+                            value = float(text.replace(",", "."))
+                        except ValueError:
+                            print(f"[ERROR] Non-numeric value {value!r} for {var} "
+                                  "- treated as missing, not passed to GT")
+                            continue
 
                 attributes[gt] = [value]
 
@@ -448,6 +547,12 @@ def call_variable_mapping(ctx, attribute_names):
 
     return attributes, units
 
+# The WD template names its pipe OBJECTS "Main" and "Condensate"; the parts
+# using them are called 'Main-Inlet.Pipe', 'Condensate-Outlet-Pipe' and so on,
+# so the diameter is chosen by the object name.
+WD_PIPE_ATTRIBUTES = {"Main": "MainPipeDia", "Condensate": "CondensPipeDia"}
+
+
 def process_pipe_wd(part_name, object_name, sheet_name, ctx):
 
     part = ctx.run.doc_gtc.parts.get_part(part_name)
@@ -455,25 +560,60 @@ def process_pipe_wd(part_name, object_name, sheet_name, ctx):
     if part is None:
         return
 
-    if part_name == "Main":
-        attr_name = "MainPipeDia"
-    elif part_name == "Condensate":
-        attr_name = "CondensPipeDia"
-    else:
+    attr_name = WD_PIPE_ATTRIBUTES.get(object_name)
+
+    if attr_name is None:
         return
 
     attributes, units = call_variable_mapping(ctx, [attr_name])
 
-    # DN conversion
-    for key in attributes:
-        val = attributes[key][0]
-        mm = convert_dn_to_mm(val)
-        if mm:
-            attributes[key] = [mm]
+    values = attributes.get("D1") if attributes else None
 
-    part.attribute_values.copy_values(attributes, units)
-    
-    
+    if not values:
+        raise ValueError(f"{attr_name}: no pipe diameter on the sheet for part {part_name}")
+
+    mm = _valid_diameter_mm(values[0])
+
+    if mm is None:
+        raise ValueError(f"{attr_name}: {values[0]!r} is not a usable port size (part {part_name})")
+
+    part.attribute_values.copy_values({"D1": [mm]}, {"D1": ctx.units["mm"]})
+
+
+_VOLUME_UNIT_FACTORS_TO_LITRE = {
+    "l": 1.0, "liter": 1.0, "litre": 1.0, "liters": 1.0, "litres": 1.0,
+    "m^3": 1000.0, "m3": 1000.0, "m\u00b3": 1000.0,
+    "cm^3": 0.001, "cm3": 0.001, "cm\u00b3": 0.001, "ml": 0.001,
+}
+
+
+def volume_to_litres(value, unit):
+    """
+    A volume in litres, from the sheet's unit text (l, liter, m^3, m3, cm^3,
+    ml; case-insensitive). A blank unit cell means litres, the WD sheets'
+    convention. Any other unit raises ValueError: a guess would scale the
+    volume wrongly.
+    """
+    if unit is None or (not isinstance(unit, str) and pd.isna(unit)):
+        return value
+    key = str(unit).strip().lower()
+    if key in ("", "-", "nan"):
+        return value
+    if key not in _VOLUME_UNIT_FACTORS_TO_LITRE:
+        raise ValueError(f"Volume unit {unit!r} is not one of l, m^3, cm^3, ml")
+    return value * _VOLUME_UNIT_FACTORS_TO_LITRE[key]
+
+
+def _sheet_unit_of(ctx, attribute_name):
+    """The raw unit text of a mapped single value on the sheet (None when absent)."""
+    mapping = excel_cache.read_mapping(ctx.mapping_path, mapping_sheet_for(ctx.short_name))
+    excel_var, _ = mapping.get(attribute_name, (None, None))
+    if pd.isna(excel_var):
+        return None
+    _, unit = get_attribute_value_and_unit(ctx, str(excel_var).split(",")[0].strip(), attribute_name)
+    return unit
+
+
 def process_flowsplit_wd(part_name, object_name, sheet_name, ctx):
 
     print("\n===================================")
@@ -519,6 +659,8 @@ def process_flowsplit_wd(part_name, object_name, sheet_name, ctx):
         print("[WD] Invalid Volume:", e)
         return
 
+    # The sheet's unit decides; GT gets litres.
+    V = volume_to_litres(V, _sheet_unit_of(ctx, "Volume"))
     V_m3 = V / 1000.0
 
     # =========================
@@ -574,15 +716,11 @@ def process_flowsplit_wd(part_name, object_name, sheet_name, ctx):
     # =========================
     # WRITE TO GT
     # =========================
-    try:
-        part.attribute_values['VOL'].set_value([V], ctx.run.units['L'])
-        part.attribute_values['DIAC'].set_value([Dia], ctx.run.units['mm'])
-        part.attribute_values['DX'].set_value([r_mm], ctx.run.units['mm'])
+    part.attribute_values['VOL'].set_value([V], ctx.run.units['L'])
+    part.attribute_values['DIAC'].set_value([Dia], ctx.run.units['mm'])
+    part.attribute_values['DX'].set_value([r_mm], ctx.run.units['mm'])
 
-        print("[WD OK] FlowSplit write successful")
-
-    except Exception as e:
-        print(f"[WD ERROR] FlowSplit write failed: {e}")
+    print("[WD OK] FlowSplit write successful")
     
 def process_hysteresis(part_name, object_name, sheet_name, ctx):
 
@@ -591,10 +729,13 @@ def process_hysteresis(part_name, object_name, sheet_name, ctx):
     if part is None:
         return
 
+    # MappingWD keys, not GT names. "Threshold close" -> THRES1 and
+    # "Threshold open" -> THRES2 as the mapping sheet pairs them. OutputHysteresis
+    # (Y2) is left out: its mapping row points at "Kondensat Nennweite", a pipe
+    # size, so the template value is kept until that row is corrected.
     attributes, units = call_variable_mapping(ctx, [
-        "THRES1",
-        "THRES2",
-        "Y2"
+        "ThresholdOpen",
+        "ThresholdClose",
     ])
     
     print("[WD DEBUG] Hysteresis attributes:", attributes)
@@ -607,13 +748,125 @@ def process_hysteresis(part_name, object_name, sheet_name, ctx):
     print("[WD] Hysteresis updated")
 
     
+# Smoothing of the cracking step of a check valve (owner's spec, 2026-12-11).
+# A supplier table jumps from zero flow to the first flow point within a few
+# mbar; the owner wants that rise smooth. The zero-flow start point is moved
+# CV_RAMP_FRACTION below the first flow point and CV_SMOOTHING_POINTS points
+# on a monotone S-curve are put in between. Every supplier point from index 1
+# on is kept exactly, so the smoothed table still passes through all of them.
+CV_SMOOTHING_POINTS = 8
+CV_RAMP_FRACTION = 0.2
+
+
+def smooth_cracking_step(dp, q, n_insert=CV_SMOOTHING_POINTS):
+    """
+    Return (dp_new, q_new), new lists, with the cracking step turned into a ramp.
+
+    The start point (dp[0], 0) moves to min(dp[0], (1 - CV_RAMP_FRACTION)*dp[1])
+    (a crack point that already lies further down stays, so a gentle curve is
+    never made steeper). Between it and the first flow point (dp[1], q[1]),
+    n_insert points at equal dp spacing are placed on a cubic Hermite curve:
+    slope 0 at the start, slope m1 at the end, where m1 is the slope of the
+    next table segment (or the secant when there is none), clamped to
+    [0, 3*secant] so the curve stays monotone (Fritsch-Carlson).
+
+    A table that does not have the shape dp[1] > dp[0] >= 0, q[0] == 0,
+    q[1] > 0 is returned as unchanged copies, with a printed reason.
+    """
+    dp_in, q_in = list(dp), list(q)
+
+    def skip(reason):
+        print(f"[CV] Smoothing skipped: {reason}")
+        return list(dp_in), list(q_in)
+
+    if len(dp_in) != len(q_in):
+        return skip(f"table lengths differ (dp={len(dp_in)}, q={len(q_in)})")
+    if len(dp_in) < 2:
+        return skip(f"table has {len(dp_in)} point(s), need at least 2")
+    if q_in[0] != 0:
+        return skip(f"first flow point is {q_in[0]}, not 0")
+    if not q_in[1] > 0:
+        return skip(f"second flow point is {q_in[1]}, not > 0")
+    if not dp_in[1] > dp_in[0] >= 0:
+        return skip(f"pressure points {dp_in[0]}, {dp_in[1]} are not 0 <= dp0 < dp1")
+    if n_insert < 1:
+        return skip("no points to insert")
+
+    dp1, q1 = float(dp_in[1]), float(q_in[1])
+    dp_start = min(float(dp_in[0]), (1.0 - CV_RAMP_FRACTION) * dp1)
+    h = dp1 - dp_start
+    secant = q1 / h
+    if len(dp_in) >= 3 and dp_in[2] > dp1:
+        m1 = (q_in[2] - q1) / (dp_in[2] - dp1)
+    else:
+        m1 = secant
+    m1 = min(max(m1, 0.0), 3.0 * secant)
+
+    dp_new, q_new = [dp_start], [0.0]
+    for k in range(1, n_insert + 1):
+        t = k / (n_insert + 1)
+        dp_new.append(dp_start + t * h)
+        q_new.append(q1 * (3 * t**2 - 2 * t**3) + h * m1 * (t**3 - t**2))
+    dp_new.extend(float(v) for v in dp_in[1:])
+    q_new.extend(float(v) for v in q_in[1:])
+
+    print(f"[CV] Cracking step smoothed: start {dp_in[0]} -> {dp_start:.6g}, "
+          f"{n_insert} points inserted before dp={dp1:.6g}")
+    return dp_new, q_new
+
+
+def _read_valve_lift_time_s(ctx):
+    """The supplier's valve lift time in seconds, or None (with a printed note)."""
+    attributes, units = call_variable_mapping(ctx, ["ValveLiftTime"])
+    values = attributes.get("TAU")
+    if not values:
+        print("[CV] No Valve Lift Time on the sheet - template TimeConstant kept")
+        return None
+    try:
+        value = float(values[0])
+    except (TypeError, ValueError):
+        print(f"[CV] Valve Lift Time {values[0]!r} is not numeric - template TimeConstant kept")
+        return None
+    if value != value:  # NaN
+        print("[CV] Valve Lift Time is empty - template TimeConstant kept")
+        return None
+    unit = units.get("TAU")
+    if unit == ctx.units["s"]:
+        return value
+    if "ms" in ctx.units and unit == ctx.units["ms"]:
+        return value / 1000.0
+    print(f"[WARNING] [CV] Valve Lift Time unit {unit!r} is neither s nor ms - "
+          "template TimeConstant kept")
+    return None
+
+
 def process_check_valve(part_name, object_name, sheet_name,ctx):
     checkValve = ctx.run.doc_gtc.objects.get_object('CheckValve', object_name)
     checkValve = ctx.run.doc_gtc.parts.get_part(part_name)
     checkValve.part_name = sheet_name
-    attribute_names = ["ValveLiftTime", "ValveFlowRate"]
-    attributes, units = call_variable_mapping(ctx, attribute_names)
-    checkValve.attribute_values.copy_values(attributes, units)
+
+    # TAU is a promoted parameter of the template (the part field reads
+    # [TimeConstant]), so it is set there and never written on the part.
+    tau = _read_valve_lift_time_s(ctx)
+    if tau is not None:
+        try:
+            ctx.run.doc_gtc.case_setup.parameters['TimeConstant'][0] = tau
+            print(f"[CV] TimeConstant set to {tau} s")
+        except (KeyError, IndexError, TypeError, AttributeError) as exc:
+            print(f"[WARNING] [CV] Parameter 'TimeConstant' not found in the template "
+                  f"({exc!r}) - template default kept")
+
+    attributes, units = call_variable_mapping(ctx, ["ValveFlowRate"])
+    # The part gets the smoothed table; the raw supplier table is returned,
+    # because verification must compare against supplier data (the smoothed
+    # table passes through every supplier point from index 1 on anyway).
+    if not attributes.get("Q") or not attributes.get("DP"):
+        raise ValueError(f"{sheet_name}: no Volume Flow / Pressure Drop table on the sheet")
+    validate_flow_table(attributes["DP"], attributes["Q"], f"{sheet_name} (supplier table)")
+    written = dict(attributes)
+    written["DP"], written["Q"] = smooth_cracking_step(attributes["DP"], attributes["Q"])
+    validate_flow_table(written["DP"], written["Q"], f"{sheet_name} (smoothed table)")
+    checkValve.attribute_values.copy_values(written, units)
     
     valvepart = ctx.run.doc_gtc.parts.get_part(sheet_name)      
     # This section is used to access the plot and active them
@@ -701,71 +954,86 @@ def process_pipe_round(part_name, object_name, sheet_name, ctx):
 
     Pipe.attribute_values.copy_values(attributes, units)
     
+def _valid_diameter_mm(raw):
+    """A port-size cell as a finite diameter > 0 in mm, or None."""
+    if raw is None:
+        return None
+    try:
+        mm = convert_dn_to_mm(raw)
+        mm = float(mm)
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(mm) or mm <= 0:
+        return None
+    return mm
+
+
+def _pipe_diameter_to_write(ctx, mapping_name):
+    """
+    (attributes, units) to write for a pipe's diameter, in mm with the mm unit,
+    or None when the sheet gives no diameter at all.
+
+    Source: the mapped row, then the plain "Nennweite" row. A diameter that is
+    present but cannot be turned into a finite value > 0 raises ValueError: the
+    pipe would keep the template's diameter while the run reports success.
+    Only a diameter that is absent (no row, blank cell) is skipped - the
+    diameter is optional, the template value then stays and a warning says so.
+    """
+    attributes, units = call_variable_mapping(ctx, [mapping_name])
+
+    if not attributes:
+        print(f"[DEBUG] {mapping_name} not found -> fallback to Nennweite")
+
+        value, _ = get_excel_single(ctx, "Nennweite")
+
+        if value is None or pd.isna(value):
+            print(f"[WARNING] No {mapping_name} and no Nennweite on the sheet - "
+                  "template pipe diameter kept")
+            return None
+
+        val_mm = _valid_diameter_mm(value)
+
+        if val_mm is None:
+            raise ValueError(f"Nennweite {value!r} is not a usable port size")
+
+        print(f"[DEBUG] Fallback DN {value} -> {val_mm} mm")
+        return {"D1": [val_mm]}, {"D1": ctx.units["mm"]}
+
+    converted = {}
+    converted_units = dict(units)
+
+    for key, values in attributes.items():
+        if not values or values[0] is None or pd.isna(values[0]):
+            raise ValueError(f"{mapping_name} ({key}) is empty on the sheet")
+
+        val_mm = _valid_diameter_mm(values[0])
+
+        if val_mm is None:
+            raise ValueError(f"{mapping_name} ({key}) {values[0]!r} is not a usable port size")
+
+        converted[key] = [val_mm]
+        converted_units[key] = ctx.units["mm"]
+
+    return converted, converted_units
+
+
 def process_pipe_inlet(part_name, object_name, sheet_name, ctx):
 
-    def handle_document(doc):
-        PipeInlet = doc.objects.get_object('PipeRound', object_name)
-        PipeInlet = doc.parts.get_part(part_name)
-        return PipeInlet
-
-    try:
-        PipeInlet = handle_document(ctx.run.doc_gtc)
-    except (AttributeError, KeyError):
-        PipeInlet = handle_document(ctx.run.doc_gtm)
+    # The stage's own document (GTC or GTM); run.doc_gtc is closed in the GTM stage.
+    PipeInlet = ctx.doc.parts.get_part(part_name)
 
     if PipeInlet is None:
         print(f"PipeInlet not found: {part_name}")
         return
 
-    # =========================
-    # MAPPING
-    # =========================
-    attributes, units = call_variable_mapping(ctx, ["PipeInletDia"])
+    resolved = _pipe_diameter_to_write(ctx, "PipeInletDia")
 
-    # =========================
-    # FALLBACK → Nennweite
-    # =========================
-    if not attributes:
-        print("[DEBUG] PipeInletDia not found → fallback to Nennweite")
+    if resolved is None:
+        return
 
-        value, unit = get_excel_single(ctx, "Nennweite")
+    PipeInlet.attribute_values.copy_values(*resolved)
 
-        if value is not None:
-            val_mm = convert_dn_to_mm(value)
 
-            if val_mm is not None:
-                attributes = {"D1": [val_mm]}
-                units = {"D1": ctx.units.get("mm", ctx.units["No Unit"])}
-
-                print(f"[DEBUG] Fallback DN → {value} → {val_mm} mm")
-            else:
-                print("[WARNING] Could not convert DN value")
-                return
-        else:
-            print("[WARNING] No fallback value for PipeInletDia")
-            return
-
-    # =========================
-    # DN → mm conversion
-    # =========================
-    for key, value in attributes.items():
-        if not value or value[0] is None:
-            continue
-
-        val_mm = convert_dn_to_mm(value[0])
-
-        if val_mm is not None:
-            attributes[key] = [val_mm]
-
-    # =========================
-    # WRITE TO MODEL
-    # =========================
-    try:
-        PipeInlet.attribute_values.copy_values(attributes, units)
-    except Exception as e:
-        print(f"[ERROR] Failed writing PipeInlet values: {e}")
-        
-        
 def process_pipe_outlet(part_name, object_name, sheet_name, ctx):
 
     # The stage's own document: run.doc_gtm can still hold the
@@ -776,59 +1044,14 @@ def process_pipe_outlet(part_name, object_name, sheet_name, ctx):
         print(f"PipeOutlet part not found: {part_name}")
         return
 
-    # =========================
-    # MAPPING
-    # =========================
-    attributes, units = call_variable_mapping(ctx, ["PipeOutletDia"])
+    resolved = _pipe_diameter_to_write(ctx, "PipeOutletDia")
 
-    # =========================
-    # FALLBACK → Nennweite
-    # =========================
-    if not attributes:
-        print("[DEBUG] PipeOutletDia not found → fallback to Nennweite")
+    if resolved is None:
+        return
 
-        value, unit = get_excel_single(ctx, "Nennweite")
-
-        if value is not None:
-            val_mm = convert_dn_to_mm(value)
-
-            if val_mm is not None:
-                attributes = {"D1": [val_mm]}
-                units = {"D1": ctx.units.get("mm", ctx.units["No Unit"])}
-
-                print(f"[DEBUG] Fallback DN → {value} → {val_mm} mm")
-            else:
-                print("[WARNING] Could not convert DN value")
-                return
-        else:
-            print("[WARNING] No fallback value for PipeOutletDia")
-            return
-
-    # =========================
-    # CONVERT VALUES
-    # =========================
-    for key, value in attributes.items():
-        if not value or value[0] is None:
-            continue
-
-        val_mm = convert_dn_to_mm(value[0])
-
-        if val_mm is not None:
-            attributes[key] = [val_mm]
-
-    # =========================
-    # WRITE
-    # =========================
-    try:
-        part.attribute_values.copy_values(attributes, units)
-    except Exception as e:
-        print(f"[ERROR] Failed writing PipeOutlet values: {e}")
+    part.attribute_values.copy_values(*resolved)
 
 
-
-
-
-    
 def process_position_switch(part_name, object_name, sheet_name, ctx):
 
     part = ctx.run.doc_gtc.parts.get_part(part_name)
@@ -1151,9 +1374,18 @@ def process_pressure_loss_conn(part_name, object_name, sheet_name, ctx):
     print(attributes)
     print("[DEBUG] ATTRIBUTE KEYS:", list(attributes.keys()))
 
-    if attributes is None:
-        print("[ERROR] No attributes found")
-        return None
+    if not is_kv_driven(ctx):
+        # The Δp/flow table of FT, F and WD. Without it the object would keep
+        # the template's table while the component is reported as built.
+        flow = attributes.get("FLOWF_VFR")
+        dp = attributes.get("DPRP")
+
+        if not flow or not dp:
+            raise ValueError(
+                f"{sheet_name}: no usable Volume Flow / Pressure Drop table "
+                f"(found keys {sorted(attributes)})")
+
+        validate_flow_table(dp, flow, f"{sheet_name} (FLOWF_VFR/DPRP)")
 
     # ==================================================
     # WRITE TO MODEL
@@ -1214,6 +1446,9 @@ def process_pressure_loss_conn(part_name, object_name, sheet_name, ctx):
 
     except Exception as e:
         print(f"[ERROR] write FAILED: {e}")
+        if not is_kv_driven(ctx):
+            # The table is the component; a failed write must not look built.
+            raise
         return None
     
 def process_proportional_valve(part_name, object_name, sheet_name, ctx):
@@ -1250,8 +1485,13 @@ def process_safety_valve(part_name, object_name, sheet_name, ctx):
 
     act_pressure, _ = get_attribute_value_and_unit(ctx, "Actuation Pressure", "ActuationPressure")
 
-    if not attributes or act_pressure is None:
+    if not attributes:
         return
+
+    # The actuation pressure is what masks the flow below cracking; without it
+    # the valve would flow from dp = 0 on, so a blank cell is an error.
+    if act_pressure is None or pd.isna(act_pressure):
+        raise ValueError(f"{sheet_name}: Actuation Pressure is missing on the sheet")
 
     try:
         MDOT = np.array(attributes["MDOT"])
@@ -1483,23 +1723,30 @@ def process_sub_assembly_external(part_name, object_name, sheet_name, ctx):
         print(f"SubAssembly part not found: {part_name}")
         return
 
-    # ===== BUILD PATH CLEAN =====
-    gtc_dir  = os.path.dirname(ctx.gtc_file)
-    gtc_name = os.path.basename(ctx.gtc_file)
+    value = sbasfile_value(ctx.gtc_file)
+    print(f"[DEBUG] SBASFILE FINAL → {value}")
 
-    full_path = os.path.join(gtc_dir, gtc_name)
-
-    # Normalize (VERY IMPORTANT on Windows)
-    full_path = os.path.normpath(full_path)
-
-    # OPTIONAL (GT-safe)
-    full_path = full_path.replace("\\", "/")
-
-    print(f"[DEBUG] SBASFILE FINAL → <{full_path}>")
-
-    part.attribute_values['SBASFILE'].set_value(f'<{full_path}>')
+    part.attribute_values['SBASFILE'].set_value(value)
     part.part_name = sheet_name
-    
+
+
+def sbasfile_value(gtc_file):
+    """The SBASFILE attribute text for a compound: `<D:/normalised/forward/slash.gtc>`."""
+    return "<" + os.path.normpath(gtc_file).replace("\\", "/") + ">"
+
+
+def point_subassemblies_to(doc, gtc_file):
+    """Point every SubAssemblyExternal part of `doc` at `gtc_file`; returns how many."""
+    value = sbasfile_value(gtc_file)
+    count = 0
+    for part_name in doc.parts:
+        part = doc.parts.get_part(part_name)
+        if part is not None and part.object_name == "SubAssemblyExternal":
+            part.attribute_values['SBASFILE'].set_value(value)
+            count += 1
+    print(f"[DEBUG] {count} external subassembly reference(s) → {value}")
+    return count
+
 
 def resolve_normally_open_close(ctx):
     """
@@ -1564,10 +1811,22 @@ def process_signal_generator(part_name, object_name, sheet_name, ctx):
         print(f"[DEBUG] SignalGenerator NAMXYT → {table_name} (valve={ctx.short_name}, state={val})")
         return
 
-    angle = resolve_ball_valve_angle(ctx)
+    if ctx.short_name == "SV":
+        # The SV Gain equation takes `open` as a fraction 0..1
+        # ('=(1-open)*angle' for NO, '=open*angle' for NC), so the constant
+        # is the fully open COMMAND: 1 for NC, 0 for NO - never the angle.
+        command = 0.0 if resolve_normally_open_close(ctx) == "NO" else 1.0
+        part.attribute_values['NAMXYT'].set_value([command])
+        print(f"[DEBUG] SignalGenerator NAMXYT -> {command} (fully open command, valve=SV)")
+        return
 
-    part.attribute_values['NAMXYT'].set_value([angle])
-    print(f"[DEBUG] SignalGenerator NAMXYT → {angle} (constant, valve={ctx.short_name})")
+    # PV/BV: the Gain equation takes `open` in percent
+    # ('=(100-open)/100*angle' for NO, '=open/100*angle' for NC), so fully
+    # open is 100 % for NC and 0 % for NO; the equation turns that into the
+    # valve angle (owner, 2026-12-11: "recalculate from 100 % to 90°").
+    command = 0.0 if resolve_normally_open_close(ctx) == "NO" else 100.0
+    part.attribute_values['NAMXYT'].set_value([command])
+    print(f"[DEBUG] SignalGenerator NAMXYT -> {command} % (fully open command, valve={ctx.short_name})")
 
 def process_math_equation(part_name, object_name, sheet_name, ctx):
 
@@ -1718,7 +1977,9 @@ process_functions = { # "Prefix/Object_name": functions
     "Inlet_Pipe": process_pipe_inlet,
     "Outlet_Pipe": process_pipe_outlet,  
     "FlowSplitGeneral": process_flowsplit_wd,
-    "Hysteresis": process_hysteresis,
+    # The WD template's object is "Hysteresis-1" (its part is "Hysteresis");
+    # the GTC stage routes by object name.
+    "Hysteresis-1": process_hysteresis,
     "Main": process_pipe_wd,
     "Condensate": process_pipe_wd
 
@@ -1874,93 +2135,99 @@ def creating_gtc_model(run, ExcelFile, sheet_name, component_type, short_name, v
     # ========================
     print("Opening GTC:", run.gtc_model)
     print(f"[DEBUG] opening GTC template: '{run.gtc_model}'")
-    run.doc_gtc = run.app.documents.open_document(run.gtc_model)
+    run.doc_gtc = open_template(run.app, run.gtc_model)
 
     if run.doc_gtc is None:
         raise RuntimeError(f"Failed to open GTC template: {run.gtc_model}")
 
-    print("GTC successfully opened")
-    ctx.doc = run.doc_gtc
+    run.part_errors = []
+    try:
+        print("GTC successfully opened")
+        ctx.doc = run.doc_gtc
 
-    if run.doc_gtm is None:
-        run.doc_gtm = run.doc_gtc
+        if run.doc_gtm is None:
+            run.doc_gtm = run.doc_gtc
 
-    # ========================
-    # CREATE FOLDERS
-    # ========================
-    PDMFolderName = os.path.join(run.supplier_folder_path, sheet_name)
+        # ========================
+        # CREATE FOLDERS
+        # ========================
+        PDMFolderName = os.path.join(run.supplier_folder_path, sheet_name)
 
-    if not os.path.exists(PDMFolderName):
-        os.makedirs(PDMFolderName)
+        if not os.path.exists(PDMFolderName):
+            os.makedirs(PDMFolderName)
 
-    path_01 = os.path.join(PDMFolderName, Folder_01)
-    if not os.path.exists(path_01):
-        os.makedirs(path_01)
+        path_01 = os.path.join(PDMFolderName, Folder_01)
+        if not os.path.exists(path_01):
+            os.makedirs(path_01)
 
-    path_02 = os.path.join(PDMFolderName, Folder_02)
-    if not os.path.exists(path_02):
-        os.makedirs(path_02)
+        path_02 = os.path.join(PDMFolderName, Folder_02)
+        if not os.path.exists(path_02):
+            os.makedirs(path_02)
 
-    # ========================
-    # PROCESS PARTS
-    # ========================
-    for part_name in run.doc_gtc.parts:
+        # ========================
+        # PROCESS PARTS
+        # ========================
+        for part_name in run.doc_gtc.parts:
         
-        part = run.doc_gtc.parts.get_part(part_name)
-        object_name = part.object_name
-        print(f"Object name: {object_name}")
+            part = run.doc_gtc.parts.get_part(part_name)
+            object_name = part.object_name
+            print(f"Object name: {object_name}")
         
-        # FIX: Template → PDM umbenennen
-        if part_name == "Template":
-            print(f"[DEBUG] Renaming Template → {sheet_name}")
-            part.part_name = sheet_name
-            part_name = sheet_name   # wichtig für weiteren Flow
+            # FIX: Template → PDM umbenennen
+            if part_name == "Template":
+                print(f"[DEBUG] Renaming Template → {sheet_name}")
+                part.part_name = sheet_name
+                part_name = sheet_name   # wichtig für weiteren Flow
     
-        # routing wie vorher
-        prefix_process = object_name
-        if object_name == "PipeRound":
-            prefix_process = part_name
+            # routing wie vorher
+            prefix_process = object_name
+            if object_name == "PipeRound":
+                prefix_process = part_name
 
 
-        if prefix_process in process_functions:
-            results = process_functions[prefix_process](
-                part_name,
-                object_name,
-                sheet_name,
-                ctx
-            )
+            if prefix_process in process_functions:
+                results = process_functions[prefix_process](
+                    part_name,
+                    object_name,
+                    sheet_name,
+                    ctx
+                )
             
-            if prefix_process in ["PressureLossConn", "CheckValve"] and results is not None:
-                ploss_data = results
+                if prefix_process in ["PressureLossConn", "CheckValve"] and results is not None:
+                    ploss_data = results
 
+        # A failed handler left template values in the model: do not save it.
+        _raise_if_part_errors(run, "GTC")
 
-    # ========================
-    # SAVE MODEL
-    # ========================
-    # NOTE: saved under the ORIGINAL identity (short_name), not short_name_resolved —
-    # a PV/SV realized as a ball valve is built from the BV template internally, but
-    # is still a PV/SV component and must be named/tracked as such downstream.
-    FileNamePDM = sheet_name.replace('.', '-')
-    SaveFileName = short_name + '_' + FileNamePDM + '.gtc'
-    FilePath = os.path.join(path_02, SaveFileName)
+        # ========================
+        # SAVE MODEL
+        # ========================
+        # NOTE: saved under the ORIGINAL identity (short_name), not short_name_resolved —
+        # a PV/SV realized as a ball valve is built from the BV template internally, but
+        # is still a PV/SV component and must be named/tracked as such downstream.
+        FileNamePDM = sheet_name.replace('.', '-')
+        SaveFileName = short_name + '_' + FileNamePDM + '.gtc'
+        FilePath = os.path.join(path_02, SaveFileName)
 
-    if overwrites_existing(run.overwrite):
-        run.doc_gtc.save_as(FilePath)
-        print(f"File saved: {sheet_name}.gtc")
+        if overwrites_existing(run.overwrite):
+            run.doc_gtc.save_as(FilePath)
+            print(f"File saved: {sheet_name}.gtc")
 
-    elif not os.path.exists(FilePath):
-        run.doc_gtc.save_as(FilePath)
-        print(f"File saved: {sheet_name}.gtc")
+        elif not os.path.exists(FilePath):
+            run.doc_gtc.save_as(FilePath)
+            print(f"File saved: {sheet_name}.gtc")
 
-    else:
-        print(f"{sheet_name}.gtc already exists → skipping")
+        else:
+            print(f"{sheet_name}.gtc already exists → skipping")
 
-    # ========================
-    # CLOSE
-    # ========================
-    run.doc_gtc.close()
-
-    return FilePath, path_01, short_name_resolved, ploss_data
+        return FilePath, path_01, short_name_resolved, ploss_data
+    finally:
+        # Every exit path closes the template (saved or not); the alias to
+        # doc_gtm must not outlive it.
+        _close_doc(run.doc_gtc)
+        if run.doc_gtm is run.doc_gtc:
+            run.doc_gtm = None
+        run.doc_gtc = None
 
 
 ################################################################################################################################################################
@@ -1995,204 +2262,263 @@ def process_gtm_model(run, gtc_file, sheet_name, path_01, ExcelFile,
 
     print("Opening GTM TEMPLATE:", run.gtm_model)
     print(f"[DEBUG] opening GTM template: '{run.gtm_model}'")
-    doc_gtm_pre = run.app.documents.open_document(run.gtm_model)
+    doc_gtm_pre = open_template(run.app, run.gtm_model)
 
     if doc_gtm_pre is None:
         raise RuntimeError(f"Failed to open GTM template: {run.gtm_model}")
 
     print("GTM template opened")
 
-    # ========================
-    # SAVE NEW GTM
-    # ========================
-    run.model_name = sheet_name.replace('.', '-')
-    SaveFileName = short_name + '_' + run.model_name + '.gtm'
-    FilePath = os.path.join(path_01, SaveFileName)
+    run.part_errors = []
+    generated = False   # the generated GTM exists on disk because of THIS call
+    handed_over = False  # running_simulation owns (and closes) run.doc_gtm
+    try:
+        # The template refers to its compound by a path relative to the template
+        # folder; saved into 01_Standalone that reference points at nothing, and
+        # GT-SUITE 2027 refuses to reopen a model with a missing reference (2026
+        # opened it and the SubAssemblyExternal handler fixed it afterwards).
+        point_subassemblies_to(doc_gtm_pre, gtc_file)
 
-    if overwrites_existing(run.overwrite):
+        # ========================
+        # SAVE NEW GTM
+        # ========================
+        run.model_name = sheet_name.replace('.', '-')
+        SaveFileName = short_name + '_' + run.model_name + '.gtm'
+        FilePath = os.path.join(path_01, SaveFileName)
 
-        print(f"[DEBUG] FilePath='{FilePath}'")
-        print(f"[DEBUG] Exists={os.path.exists(FilePath)}")
+        if overwrites_existing(run.overwrite):
 
-        doc_gtm_pre.save_as(FilePath)
-        doc_gtm_pre.close()
+            print(f"[DEBUG] FilePath='{FilePath}'")
+            print(f"[DEBUG] Exists={os.path.exists(FilePath)}")
 
-    elif not os.path.exists(FilePath):
-        doc_gtm_pre.save_as(FilePath)
-        doc_gtm_pre.close()
+            doc_gtm_pre.save_as(FilePath)
+            generated = True
 
-    else:
-        doc_gtm_pre.close()
-        print(f"{sheet_name}.gtm already exists → skipping")
-        return GTM_EXISTS
+        elif not os.path.exists(FilePath):
+            doc_gtm_pre.save_as(FilePath)
+            generated = True
+
+        else:
+            print(f"{sheet_name}.gtm already exists → skipping")
+            return GTM_EXISTS
+    finally:
+        _close_doc(doc_gtm_pre)
 
     # ========================
     # OPEN GENERATED GTM
     # ========================
-    print("Opening generated GTM:", FilePath)
-    print(f"[DEBUG] opening generated GTM: '{FilePath}'")
-    run.doc_gtm = run.app.documents.open_document(FilePath)
-
-    if run.doc_gtm is None:
-        raise RuntimeError(f"Failed to open generated GTM: {FilePath}")
-
-    print("Generated GTM opened")
-    
-    df_local = excel_cache.read_sheet(ExcelFile, sheet_name)
-
-    ctx = ProcessingContext(
-        df=df_local,
-        mapping_path=variable_mapping_path,
-        short_name=short_name,
-        units=run.units,
-        doc=run.doc_gtm,
-        run=run)
-    ctx.gtc_file = gtc_file
-    # The GTM part loop passes only (part_name, object_name, sheet_name, ctx),
-    # so the Kv table the GTC stage produced rides along on the context - same
-    # pattern as gtc_file above.
-    ctx.ploss_data = ploss_data
-
-    # ========================
-    # PROCESS PARTS
-    # ========================
-    for part_name in run.doc_gtm.parts:
-        part = run.doc_gtm.parts.get_part(part_name)
-        part_name = part.part_name
-        object_name = part.object_name
-
-        prefix = object_name
-        
-        if object_name == "PipeRound":
-            prefix = part_name
-                   
-        
-        if prefix in process_functions:
-            process_functions[prefix](
-                part_name,
-                object_name,
-                sheet_name,
-                ctx
-            )
-
-
-    # ========================
-    # SAVE + SIMULATION
-    # ========================
-    run.doc_gtm.save()
-
-    if not run_simulation:
-        print(f"[SKIP] Simulation disabled → leaving {sheet_name} unsimulated")
-        return GTM_SIM_DISABLED
-
-    progress_callback(current, total, f"{short_name}-{run.supplier_name} | Run Simulation")
-
-
     try:
-        running_simulation(run, FilePath, path_01, short_name)
-    except RuntimeError as e:
-        print(f"Error during simulation: {e}")
+        print("Opening generated GTM:", FilePath)
+        print(f"[DEBUG] opening generated GTM: '{FilePath}'")
+        run.doc_gtm = run.app.documents.open_document(FilePath)
 
-    # The simulation was attempted in this call (even if it errored), so the
-    # postprocessing stage judges its files.
-    return GTM_SIMULATED
+        if run.doc_gtm is None:
+            raise RuntimeError(f"Failed to open generated GTM: {FilePath}")
 
-def running_simulation(run, FilePath, path_01, short_name):
-    run.doc_gtm.close() # Close the GTM template model
+        print("Generated GTM opened")
+
+        df_local = excel_cache.read_sheet(ExcelFile, sheet_name)
+
+        ctx = ProcessingContext(
+            df=df_local,
+            mapping_path=variable_mapping_path,
+            short_name=short_name,
+            units=run.units,
+            doc=run.doc_gtm,
+            run=run)
+        ctx.gtc_file = gtc_file
+        # The GTM part loop passes only (part_name, object_name, sheet_name, ctx),
+        # so the Kv table the GTC stage produced rides along on the context - same
+        # pattern as gtc_file above.
+        ctx.ploss_data = ploss_data
+
+        # ========================
+        # PROCESS PARTS
+        # ========================
+        for part_name in run.doc_gtm.parts:
+            part = run.doc_gtm.parts.get_part(part_name)
+            part_name = part.part_name
+            object_name = part.object_name
+
+            prefix = object_name
+
+            if object_name == "PipeRound":
+                prefix = part_name
+
+            if prefix in process_functions:
+                process_functions[prefix](
+                    part_name,
+                    object_name,
+                    sheet_name,
+                    ctx
+                )
+
+        # A failed handler left template values in the model: neither save nor
+        # simulate it.
+        try:
+            _raise_if_part_errors(run, "GTM")
+        except ComponentBuildError:
+            _close_doc(run.doc_gtm)
+            run.doc_gtm = None
+            if generated:
+                # The file on disk is the unprocessed template copy; leaving it
+                # would make a non-overwrite rerun treat it as finished.
+                safe_remove(FilePath)
+            raise
+
+        # ========================
+        # SAVE + SIMULATION
+        # ========================
+        run.doc_gtm.save()
+
+        if not run_simulation:
+            print(f"[SKIP] Simulation disabled → leaving {sheet_name} unsimulated")
+            return GTM_SIM_DISABLED
+
+        if progress_callback:
+            progress_callback(current, total, f"{short_name}-{run.supplier_name} | Run Simulation")
+
+        handed_over = True   # running_simulation closes run.doc_gtm first thing
+        try:
+            running_simulation(
+                run, FilePath, path_01, short_name,
+                cancel_check=(
+                    (lambda: progress_callback(
+                        current, total,
+                        f"{short_name}-{run.supplier_name} | Run Simulation"))
+                    if progress_callback else None))
+        except OperationCancelled:
+            raise
+        except Exception as e:
+            # Print, but still return GTM_SIMULATED: the postprocess judges
+            # whatever files exist (and reports "no result file" if none).
+            print(f"Error during simulation: {type(e).__name__}: {e}")
+            print(traceback.format_exc())
+
+        # The simulation was attempted in this call (even if it errored), so the
+        # postprocessing stage judges its files.
+        return GTM_SIMULATED
+    finally:
+        if not handed_over:
+            _close_doc(run.doc_gtm)
+        run.doc_gtm = None
+
+
+# Waiting limits of running_simulation (module level so tests can shorten them).
+SIM_DAT_TIMEOUT = 60     # s until the .dat file must exist
+SIM_TIMEOUT = 600        # s until the simulation must have finished
+SIM_POLL = 1             # s between two looks at the result files
+
+
+def running_simulation(run, FilePath, path_01, short_name, cancel_check=None):
+    # cancel_check: optional callable invoked every poll; it raises
+    # OperationCancelled when the user cancelled (it is never swallowed here).
+    _close_doc(run.doc_gtm) # Close the GTM template model
+    run.doc_gtm = None
     print(f"[DEBUG] opening simulation GTM: '{FilePath}'")
     time.sleep(2)
     doc_new = run.app.documents.open_document(FilePath) # Open newly created .gtm model
-    
-    
-    # Running the simulation
-    def remove_file(file_path):
 
-        if not os.path.isfile(file_path):
-            return
-    
-        for attempt in range(10):
-    
-            try:
-                os.remove(file_path)
-                print(f"[DELETE] {file_path}")
+    try:
+        # Running the simulation
+        def remove_file(file_path):
+
+            if not os.path.isfile(file_path):
                 return
-    
-            except PermissionError as e:
-                print(
-                    f"[LOCKED] {os.path.basename(file_path)} "
-                    f"attempt {attempt+1}/10"
-                )
-                time.sleep(2)
-    
-        print(f"[FAILED] Could not remove {file_path}")
-    
-    dat_file_path = os.path.join(path_01, f"{short_name}_{run.model_name}.dat")
-    out_file_path = os.path.join(path_01, f"{short_name}_{run.model_name}.out")
-    
-    # .glx and .err too: extracting_data judges whatever .glx/.err it finds in path_01,
-    # so a previous run's files would decide this run's outcome (review P1).
-    file_names = ['dat', 'out', 'sim', 'wrn', 'glx', 'err']
-    for file_name in file_names:
-        file_path = os.path.join(path_01, f"{short_name}_{run.model_name}.{file_name}")
-        remove_file(file_path)
-        
-    # Run the simulation, include g='on' if want to enable the simulation monitor in GT-Post
-    run.app.simulations.run_simulation(doc_new, p='off', m='on', implicitConflict='keep', SAObjectConflict='keep', doe='off', q='off')
-    #app.simulations.run_simulation(doc_new, p='off', m='on', implicitConflict='keep', SAObjectConflict='keep', doe='off', q='off') 
-    
-    # Make sure .dat is created
-    created_dat = False
 
-    start_time = time.time()
-    while time.time() - start_time < 60:
-        if os.path.isfile(dat_file_path):
-            created_dat = True
-            break
-        time.sleep(0.5)
+            for attempt in range(10):
 
-    if created_dat is False:
-        print('Failed to create .dat file within 60 second time limit. Aborting simulation.')
-    
-    else:
-        print(f'Starting GT-SUITE Simulation for {run.model_name}')
-    
+                try:
+                    os.remove(file_path)
+                    print(f"[DELETE] {file_path}")
+                    return
+
+                except PermissionError as e:
+                    print(
+                        f"[LOCKED] {os.path.basename(file_path)} "
+                        f"attempt {attempt+1}/10"
+                    )
+                    time.sleep(2)
+
+            # A stale .glx/.err/.out left behind would be judged as this run's
+            # result, so this is an error, not a warning.
+            raise RuntimeError(f"Could not remove stale file {file_path}")
+
+        stem = os.path.join(path_01, f"{short_name}_{run.model_name}")
+        dat_file_path = stem + ".dat"
+        out_file_path = stem + ".out"
+        err_file_path = stem + ".err"
+
+        # .glx and .err too: extracting_data judges whatever .glx/.err it finds in path_01,
+        # so a previous run's files would decide this run's outcome (review P1).
+        file_names = ['dat', 'out', 'sim', 'wrn', 'glx', 'err']
+        for file_name in file_names:
+            remove_file(f"{stem}.{file_name}")
+
+        # Run the simulation, include g='on' if want to enable the simulation monitor in GT-Post
+        run.app.simulations.run_simulation(doc_new, p='off', m='on', implicitConflict='keep', SAObjectConflict='keep', doe='off', q='off')
+
+        # Make sure .dat is created
+        created_dat = False
+
         start_time = time.time()
-        timeout = 600  # seconds
-    
-        while True:
-    
-            if os.path.isfile(out_file_path):
-    
-                with open(out_file_path, 'r') as f:
-                    lines = f.readlines()[-20:]  #only last lines
-    
-                for line in lines:
-                    if "GLX generated successfully" in line:
+        while time.time() - start_time < SIM_DAT_TIMEOUT:
+            if cancel_check:
+                cancel_check()
+            if os.path.isfile(dat_file_path):
+                created_dat = True
+                break
+            if os.path.isfile(err_file_path):
+                break
+            time.sleep(SIM_POLL / 2)
+
+        if created_dat is False:
+            print(f'No .dat file for {run.model_name} (error file or {SIM_DAT_TIMEOUT} s time limit). Aborting simulation.')
+
+        else:
+            print(f'Starting GT-SUITE Simulation for {run.model_name}')
+
+            start_time = time.time()
+
+            # Every iteration looks at cancel, .err, .out and the clock, so no
+            # state of the files can keep it waiting forever.
+            while True:
+
+                if cancel_check:
+                    cancel_check()
+
+                if os.path.isfile(err_file_path):
+                    print(f' Simulation error file for {run.model_name}')
+                    break
+
+                if os.path.isfile(out_file_path):
+                    try:
+                        with open(out_file_path, 'r', encoding='utf-8', errors='replace') as f:
+                            lines = f.readlines()[-20:]  #only last lines
+                    except OSError:
+                        lines = []   # GT still holds the file; look again
+
+                    if any("GLX generated successfully" in line for line in lines):
                         print(f' Simulation finished for {run.model_name}')
                         break
-                else:
-                    time.sleep(1)
-                    continue
-    
-                break  #exit while loop
-    
-            if time.time() - start_time > timeout:
-                print(" Timeout waiting for simulation end")
-                break
-    
-            time.sleep(1)
-    
-        print(f'Completed running simulation for {run.model_name}')
 
-    doc_new.close()
+                if time.time() - start_time > SIM_TIMEOUT:
+                    print(" Timeout waiting for simulation end")
+                    break
+
+                time.sleep(SIM_POLL)
+
+            print(f'Completed running simulation for {run.model_name}')
+    finally:
+        _close_doc(doc_new)
 
     try:
         del doc_new
     except:
         pass
-    
+
     gc.collect()
-    
+
     print("[DEBUG] Waiting for GT to release files...")
     time.sleep(3)
 
@@ -2377,11 +2703,12 @@ def calculate_KVs_Value(case_rlts, PDM, ExcelFile,
 
     print(f"\n[DEBUG] KV VALUE CALCULATION → {PDM}")
 
-    part_name = f"{PDM}!{PDM}"
+    parts = find_result_part(case_rlts, PDM)
+    if parts is None:
+        return None
 
-    flow_ds = case_rlts.get_all_parts(part_name)\
-        .get_all_plots('Average Volumetric Flow Rate')\
-        .get_dataset()
+    flow_plots = parts.get_all_plots('Average Volumetric Flow Rate')
+    flow_ds = flow_plots.get_dataset() if flow_plots is not None else None
 
     if flow_ds is None:
         print("[ERROR] Flow dataset missing")
@@ -2409,11 +2736,14 @@ def calculate_KVs_Value(case_rlts, PDM, ExcelFile,
     df_local = excel_cache.read_sheet(ExcelFile, PDM, header=None)
 
     row_index = df_local.iloc[:, 0].last_valid_index()
-    Kv = df_local.iloc[row_index, 4]
+    if row_index is None:
+        print("[ERROR] No data rows in the Excel sheet")
+        return None
 
     try:
+        Kv = df_local.iloc[row_index, 4]
         Kv = float(Kv)
-    except:
+    except (IndexError, TypeError, ValueError):
         print("[ERROR] Invalid Kv from Excel")
         return None
 
@@ -2512,9 +2842,18 @@ def calculate_KVs_from_pressure_loss(case_rlts, PDM, ExcelFile,
     # ==========================================================
     # 1. SIMULATION DATA
     # ==========================================================
-    part_name = f"{PDM}!{PDM}"
+    # This comparison uses the single-entity API (get_part / get_plot); the
+    # candidate names are the ones find_result_part() tries, flat PDM first.
+    part = None
+    for candidate in (PDM, f"{PDM}!{PDM}"):
+        try:
+            part = case_rlts.get_part(candidate)
+        except Exception:
+            part = None
+        if part is not None:
+            print(f"[DEBUG] results part matched as {candidate!r}")
+            break
 
-    part = case_rlts.get_part(part_name)
     if part is None:
         print("[ERROR] Part not found")
         return None
@@ -2528,6 +2867,10 @@ def calculate_KVs_from_pressure_loss(case_rlts, PDM, ExcelFile,
 
     flow_ds = flow_plot.get_dataset()
     dp_ds   = dp_plot.get_dataset()
+
+    if flow_ds is None or dp_ds is None:
+        print("[ERROR] Missing datasets")
+        return None
 
     flow_vals = flow_ds.data.Y
     dp_vals_sim = dp_ds.data.Y
@@ -2764,39 +3107,85 @@ def resolve_comparison(short_name, ploss_data=None, short_name_resolved=None):
 
 
 # Extracting simulation results and compare to the provided supplier data in excel    
-def extracting_data(run, sheet_name, path_01, ExcelFile, port_post, short_name, progress_callback=None, current=None, total=None, port_ise=None, variable_mapping_path=None, ploss_data=None, short_name_resolved=None):
+def _open_results_sheet(run):
+    """(book, sheet) of the component type in the results workbook; created when missing."""
+    try:
+        book = load_workbook(simulation_result_excel)
+    except FileNotFoundError:
+        book = Workbook()
+        book.save(simulation_result_excel)
+        book = load_workbook(simulation_result_excel)
 
     try:
-        try:
-            book = load_workbook(simulation_result_excel)
-        except FileNotFoundError:
-            book = Workbook()
-            book.save(simulation_result_excel)
-            book = load_workbook(simulation_result_excel)
+        sheet = book[run.component_type_folder]
+    except KeyError:
+        book.create_sheet(run.component_type_folder)
+        sheet = book[run.component_type_folder]
+        sheet.append(['PDM Number', 'Supplier', 'Kvs Relative Error [%]'])
+    return book, sheet
 
-        try:
-            sheet = book[run.component_type_folder]
-        except KeyError:
-            book.create_sheet(run.component_type_folder)
-            sheet = book[run.component_type_folder]
-            sheet.append(['PDM Number', 'Supplier', 'Kvs Relative Error [%]'])
+
+def _write_error_row(run, sheet_name, book=None, sheet=None):
+    """Red GENERAL ERROR row for the component; a failure to write it is only printed."""
+    try:
+        if sheet is None:
+            if run.component_type_folder is None:
+                return
+            book, sheet = _open_results_sheet(run)
+        create_excel(run, sheet, sheet_name, book, None, True)
+    except OperationCancelled:
+        raise
+    except Exception as e:
+        print(f"[WARNING] Could not write the error row of {sheet_name}: {type(e).__name__}: {e}")
+
+
+def record_component_error(run, sheet_name, short_name, message, book=None, sheet=None,
+                           write_row=True):
+    """
+    One component failed: tell the popup first (the result must survive a
+    locked workbook), then paint its row in the results workbook.
+
+    write_row=False is for a failure above component level (an unreadable
+    supplier workbook, a supplier backstop): `sheet_name` is then a file or
+    supplier name, not a PDM, so it gets a popup entry but no workbook row.
+    """
+    save_result(run, run.supplier_name, sheet_name, short_name, message)
+    if write_row:
+        _write_error_row(run, sheet_name, book, sheet)
+
+
+def _error_text(e):
+    return f"ERROR: {type(e).__name__}: {e}"
+
+
+NO_RESULT_FILE = "ERROR: no result file"
+
+
+def extracting_data(run, sheet_name, path_01, ExcelFile, port_post, short_name, progress_callback=None, current=None, total=None, port_ise=None, variable_mapping_path=None, ploss_data=None, short_name_resolved=None):
+
+    n_results = len(run.results)
+    book = sheet = None
+
+    try:
+        book, sheet = _open_results_sheet(run)
 
         for glx_file in os.listdir(path_01):
 
             if glx_file.endswith(".err"):
                 print(f"Simulation error in '{glx_file}'")
-                create_excel(run, sheet, sheet_name, book, None, True)
-                # The sheet got its red row; the popup has to hear about it
-                # too, or a failed simulation is simply missing from the
-                # report while every other outcome is listed.
-                save_result(run, run.supplier_name, sheet_name, short_name, GENERAL_ERROR)
+                # The popup has to hear about it too, or a failed simulation is
+                # simply missing from the report while every other outcome is
+                # listed. Popup first: a locked workbook must not hide it.
+                record_component_error(run, sheet_name, short_name, GENERAL_ERROR,
+                                       book, sheet)
                 break
 
             elif glx_file.startswith(short_name) and glx_file.endswith('.glx'):
 
                 print(f"Processing {glx_file}")
                
-                progress_callback(current, total, f"{short_name}-{run.supplier_name} | Postprocess")
+                if progress_callback:
+                    progress_callback(current, total, f"{short_name}-{run.supplier_name} | Postprocess")
 
 
                 glx_path = os.path.join(path_01, glx_file)
@@ -2816,6 +3205,14 @@ def extracting_data(run, sheet_name, path_01, ExcelFile, port_post, short_name, 
                     short_name_resolved = short_name_resolved
                 )
 
+        if len(run.results) == n_results:
+            # The simulation was attempted but left neither .glx nor .err
+            # (timeout, no .dat, run_simulation raised): that is a failure, not
+            # a component to drop silently.
+            print(f"[ERROR] No result file for {sheet_name} in {path_01}")
+            record_component_error(run, sheet_name, short_name, NO_RESULT_FILE,
+                                   book, sheet)
+
     except OperationCancelled:
         # This blanket handler exists to keep one bad component from aborting
         # the whole run — but a user cancellation is not a per-component
@@ -2827,6 +3224,10 @@ def extracting_data(run, sheet_name, path_01, ExcelFile, port_post, short_name, 
 
     except Exception as e:
         print(f"Extraction error: {e}")
+        print(traceback.format_exc())
+        if len(run.results) == n_results:
+            record_component_error(run, sheet_name, short_name, _error_text(e),
+                                   book, sheet)
 
 # Written into the result column when a comparison could not be computed.
 NOT_VERIFIED = "NOT VERIFIED"
@@ -2840,7 +3241,11 @@ _FILL_NOT_VERIFIED = "BFBFBF"   # comparison could not be computed at all
 
 
 def _fill_cells(sheet, row, colour, columns=(1, 2, 3)):
-    fill = PatternFill(start_color=colour, end_color=colour, fill_type="solid")
+    """Paint the cells; colour None clears the fill."""
+    if colour is None:
+        fill = PatternFill(fill_type=None)
+    else:
+        fill = PatternFill(start_color=colour, end_color=colour, fill_type="solid")
     for col in columns:
         sheet.cell(row=row, column=col).fill = fill
 
@@ -2866,8 +3271,12 @@ def create_excel(run, sheet, PDM, book, relative_error = None, is_warning=False)
         for row in range(2, sheet.max_row + 1):
             if sheet.cell(row=row, column=1).value == PDM:
                 sheet.cell(row=row, column=2, value=run.supplier_name)
+                # Drop the previous run's colour first: a pass only paints
+                # column 3 and would otherwise keep an old red/orange row.
+                _fill_cells(sheet, row, None)
                 if is_warning: # .err file from the simulation
-                    _fill_cells(sheet, row, _FILL_FAIL, (1,))
+                    sheet.cell(row=row, column=3, value=GENERAL_ERROR)
+                    _fill_cells(sheet, row, _FILL_FAIL)
                 elif relative_error is None: # ran, but could not be verified
                     sheet.cell(row=row, column=3, value=NOT_VERIFIED)
                     _fill_cells(sheet, row, _FILL_NOT_VERIFIED)
@@ -2956,7 +3365,14 @@ def process_glx_file(run, glx_file, sheet_name, ExcelFile, sheet, book, short_na
         else:
             print("Missing function for relative error calculation")
 
-        create_excel(run, sheet, PDM, book, relative_error, is_warning = None)
+        # Popup first: a locked results workbook (open in Excel) must not
+        # make the finished comparison vanish from the report.
+        save_result(run, run.supplier_name, PDM, short_name, relative_error)
+        try:
+            create_excel(run, sheet, PDM, book, relative_error, is_warning = None)
+        except Exception as e:
+            print(f"[WARNING] Could not write {PDM} to {simulation_result_excel}: "
+                  f"{type(e).__name__}: {e}")
     finally:
         # Close even if comparison/excel writing raised, so a failed
         # component doesn't leave a GLX document open in the GT POST session.
@@ -2973,14 +3389,143 @@ def process_glx_file(run, glx_file, sheet_name, ExcelFile, sheet, book, short_na
         pass
     
     gc.collect()
-    
-    save_result(run, run.supplier_name, PDM, short_name, relative_error)
 
         
 ################################################################################################################################################################
 #%%   Function for Process Steps
 ################################################################################################################################################################
     
+def _cleanup_after_component(run):
+    """Close whatever a failed component left open in GT-ISE / GT-POST."""
+    close_documents(run.app, label="GT ISE")
+    if run.post_app is not None:
+        close_documents(run.post_app, label="GT POST")
+    run.doc_gtc = run.doc_gtm = None
+
+
+def _component_failed(run, sheet_name, short_name, e, supplier_level=False):
+    """
+    One component (or the supplier workbook) failed: log it, release every
+    document it left open and record an ERROR result, so the run goes on with
+    the next one. A supplier-level failure (supplier_level=True) is reported
+    in the popup only; the results workbook holds rows of real components.
+    """
+    print("===================================")
+    print(f"[ERROR] {sheet_name}: {type(e).__name__}: {e}")
+    print(traceback.format_exc())
+    print("===================================")
+    _cleanup_after_component(run)
+    record_component_error(run, sheet_name, short_name, _error_text(e),
+                           write_row=not supplier_level)
+
+
+def _build_component(run, short_name, component_type, variable_mapping_path, port_post,
+                     ExcelFile, sheet_name, progress_callback, current, total,
+                     delete_sim_files, port_ise, do_simulation):
+    """GTC -> GTM -> simulation -> postprocessing of ONE sheet (PDM)."""
+    FileNamePDM = sheet_name.replace('.', '-')
+
+    PDMFolderName = os.path.join(run.supplier_folder_path, sheet_name)
+    path_02 = os.path.join(PDMFolderName, Folder_02)
+    path_01 = os.path.join(PDMFolderName, Folder_01)
+
+    SaveNameGTC = short_name + "_" + FileNamePDM + ".gtc"
+    FilePathGTC = os.path.join(path_02, SaveNameGTC)
+
+    # skip existing
+    if not overwrites_existing(run.overwrite) and os.path.exists(FilePathGTC):
+        print(f"{SaveNameGTC} exists → SKIP COMPLETE COMPONENT")
+        return
+
+    # ========================
+    # CREATE GTC
+    # ========================
+    progress_callback(current, total, f"{short_name}-{run.supplier_name} | Create GTC")
+               
+    result = creating_gtc_model(
+        run,
+        ExcelFile,
+        sheet_name,
+        component_type,
+        short_name,
+        variable_mapping_path
+    )
+
+    if result is None:
+        return
+
+    gtc_file, path_01, short_name_resolved,  ploss_data = result
+
+    # short_name_resolved may be "BV" for a PV/SV realized as a ball valve —
+    # that only picks the GTM template; the component is still saved/tracked
+    # downstream under its original identity (short_name).
+    print(f"[FLOW] {sheet_name} → using {short_name_resolved} template")
+
+    # ========================
+    # CREATE GTM
+    # ========================
+    progress_callback(current, total, f"{short_name}-{run.supplier_name} | Create GTM")
+
+
+    gtm_stage = process_gtm_model(
+        run,
+        gtc_file,
+        sheet_name,
+        path_01,
+        ExcelFile,
+        component_type,
+        short_name,
+        short_name_resolved,
+        variable_mapping_path,
+        progress_callback,
+        current,
+        total,
+        ploss_data=ploss_data,
+        run_simulation=do_simulation
+    )
+
+
+    # ========================
+    # POST PROCESSING
+    # ========================
+    if gtm_stage == GTM_SIMULATED:
+        extracting_data(
+            run,
+            sheet_name,
+            path_01,
+            ExcelFile,
+            port_post,
+            short_name,
+            progress_callback,
+            current,
+            total,
+            port_ise,
+            variable_mapping_path,
+            ploss_data=ploss_data,
+            short_name_resolved=short_name_resolved
+        )
+    else:
+        # No simulation ran in this call: old .glx/.err files must not
+        # decide this component's outcome.
+        print(f"[SKIP] Postprocessing {sheet_name}: {gtm_stage}")
+        progress_callback(current, total,
+                          f"{short_name}-{run.supplier_name} | Postprocess skipped ({gtm_stage})")
+
+
+    #==========================
+    # CLEAN UP
+    #==========================
+
+    if delete_sim_files:
+
+        print("[DEBUG] Waiting before cleanup...")
+        gc.collect()
+        time.sleep(5)
+        print("=== START CLEANUP ===")
+        cleanup_simulation_files(path_01, short_name)
+        print("=== END CLEANUP ===")
+
+
 # Sequence of creating gtc then gtm model
 def creating_model_sequence(run, short_name, component_type, variable_mapping_path, port_post, progress_callback=None, current=None, total=None, delete_sim_files=False, port_ise=None, do_generation=True, do_simulation=True):
 
@@ -3013,10 +3558,19 @@ def creating_model_sequence(run, short_name, component_type, variable_mapping_pa
 
         
         ExcelFile = ExcelFilePath
-        ExcelObj = pd.ExcelFile(ExcelFilePath)
-        PDMs = input_supplier(ExcelObj)
+        try:
+            ExcelObj = pd.ExcelFile(ExcelFilePath)
+            PDMs = input_supplier(ExcelObj)
+            sheets = sheets_to_build(PDMs, run.overwrite)
+        except OperationCancelled:
+            raise
+        except Exception as e:
+            # An unreadable supplier workbook (locked, corrupt) costs only
+            # this workbook, reported under its file name.
+            _component_failed(run, file_name, short_name, e, supplier_level=True)
+            continue
 
-        for sheet_name in sheets_to_build(PDMs, run.overwrite):
+        for sheet_name in sheets:
 
             print(f"[PROCESS] Sheet: {sheet_name}")
 
@@ -3024,107 +3578,15 @@ def creating_model_sequence(run, short_name, component_type, variable_mapping_pa
                 print(f"[SKIP] Model generation disabled → skipping {sheet_name}")
                 continue
 
-            FileNamePDM = sheet_name.replace('.', '-')
-
-            PDMFolderName = os.path.join(run.supplier_folder_path, sheet_name)
-            path_02 = os.path.join(PDMFolderName, Folder_02)
-            path_01 = os.path.join(PDMFolderName, Folder_01)
-
-            SaveNameGTC = short_name + "_" + FileNamePDM + ".gtc"
-            FilePathGTC = os.path.join(path_02, SaveNameGTC)
-
-            # skip existing
-            if not overwrites_existing(run.overwrite) and os.path.exists(FilePathGTC):
-                print(f"{SaveNameGTC} exists → SKIP COMPLETE COMPONENT")
-                continue
-
-            # ========================
-            # CREATE GTC
-            # ========================
-            progress_callback(current, total, f"{short_name}-{run.supplier_name} | Create GTC")
-                       
-            result = creating_gtc_model(
-                run,
-                ExcelFile,
-                sheet_name,
-                component_type,
-                short_name,
-                variable_mapping_path
-            )
-
-            if result is None:
-                continue
-
-            gtc_file, path_01, short_name_resolved,  ploss_data = result
-
-            # short_name_resolved may be "BV" for a PV/SV realized as a ball valve —
-            # that only picks the GTM template; the component is still saved/tracked
-            # downstream under its original identity (short_name).
-            print(f"[FLOW] {sheet_name} → using {short_name_resolved} template")
-
-            # ========================
-            # CREATE GTM
-            # ========================
-            progress_callback(current, total, f"{short_name}-{run.supplier_name} | Create GTM")
-
-
-            gtm_stage = process_gtm_model(
-                run,
-                gtc_file,
-                sheet_name,
-                path_01,
-                ExcelFile,
-                component_type,
-                short_name,
-                short_name_resolved,
-                variable_mapping_path,
-                progress_callback,
-                current,
-                total,
-                ploss_data=ploss_data,
-                run_simulation=do_simulation
-            )
-
-
-            # ========================
-            # POST PROCESSING
-            # ========================
-            if gtm_stage == GTM_SIMULATED:
-                extracting_data(
-                    run,
-                    sheet_name,
-                    path_01,
-                    ExcelFile,
-                    port_post,
-                    short_name,
-                    progress_callback,
-                    current,
-                    total,
-                    port_ise,
-                    variable_mapping_path,
-                    ploss_data=ploss_data,
-                    short_name_resolved=short_name_resolved
-                )
-            else:
-                # No simulation ran in this call: old .glx/.err files must not
-                # decide this component's outcome.
-                print(f"[SKIP] Postprocessing {sheet_name}: {gtm_stage}")
-                progress_callback(current, total,
-                                  f"{short_name}-{run.supplier_name} | Postprocess skipped ({gtm_stage})")
-
-
-            #==========================
-            # CLEAN UP
-            #==========================
-
-            if delete_sim_files:
-
-                print("[DEBUG] Waiting before cleanup...")
-                gc.collect()
-                time.sleep(5)
-                print("=== START CLEANUP ===")
-                cleanup_simulation_files(path_01, short_name)
-                print("=== END CLEANUP ===")
+            try:
+                _build_component(
+                    run, short_name, component_type, variable_mapping_path, port_post,
+                    ExcelFile, sheet_name, progress_callback, current, total,
+                    delete_sim_files, port_ise, do_simulation)
+            except OperationCancelled:
+                raise
+            except Exception as e:
+                _component_failed(run, sheet_name, short_name, e)
 
 
 def input_PDM(ExcelFile,selected_input): # auxiliary function for user input: PDM number
@@ -3248,13 +3710,55 @@ def _close_gt_sessions(ise_app_ref, post_app_ref) -> None:
         print("[INFO] GT ISE session closed.")
 
 
+# One GT-ISE (+ GT-POST view) per GUI, reused by every run: the site has a single
+# automation licence and a start costs ~30 s. Closed by release_gt_session().
+_gt_session = GTSessionCache()
+
+
+def _open_gt_session(Application, port_ise, port_post):
+    """Start GT-ISE, then the GT-POST view adapted from it; (ise, post)."""
+    print("[INIT] Starting GT ISE...")
+    ise = _start_ise(Application, port_ise)
+    print("[INIT] Starting GT POST (attached to ISE)...")
+    try:
+        post = Application.get_instance(
+            application_type='gtpost',
+            port=port_post,
+            from_application=ise
+        )
+    except BaseException:
+        # No handle for POST, but ISE is ours: do not leave its licence seat held.
+        _close_gt_sessions(ise, None)
+        raise
+    return ise, post
+
+
+def release_gt_session() -> bool:
+    """
+    Close the cached GT-ISE / GT-POST session (same order as `_close_gt_sessions`)
+    and forget it. True when a session was released; a no-op when none is cached.
+    Never raises. Call it from the GUI thread only while no run is going (window
+    close, the "Release GT licence" button).
+    """
+    try:
+        return _gt_session.release(_close_gt_sessions)
+    except Exception:
+        return False
+
+
+# Supplier folders that are not suppliers (counted nowhere, processed nowhere).
+SYSTEM_FOLDER_PREFIXES = ("97_", "98_", "99_")
+
+
 def run_model_generation(root_dir, comp_numbers, overwrite,
                          port_ise, port_post, variable_mapping_path,
                          progress_callback=None,
                          options=None,
-                         delete_sim_files=False):
-    
-    
+                         delete_sim_files=False,
+                         gt_version=None):
+    # gt_version: GT-SUITE install to run in ("v2026", "v2027"); None = the
+    # `gt_version` setting. A session of another version is released first.
+
     if options is None:
         options = {
         "do_generation": True,
@@ -3277,7 +3781,11 @@ def run_model_generation(root_dir, comp_numbers, overwrite,
     # -----------------------------
     # INIT GT
     # -----------------------------
-    Application = load_gt_api()
+    if gt_version and _gt_session.has_session() and _gt_session.version != gt_version:
+        # gtisoft must never be re-imported while a session of the old version lives.
+        print(f"[INIT] GT version changed to {gt_version}; releasing the previous session.")
+        release_gt_session()
+    Application = load_gt_api(gt_version) if gt_version else load_gt_api()
 
 
     # ------------------------------------------------------------------
@@ -3287,16 +3795,12 @@ def run_model_generation(root_dir, comp_numbers, overwrite,
     # session - otherwise it keeps a license seat occupied when another tool
     # (e.g. Write Results) tries to start its own GT-SUITE session next.
     # ------------------------------------------------------------------
+    run_error = None
     try:
-        print("[INIT] Starting GT ISE...")
-        run.ise_app = _start_ise(Application, port_ise)
-
-        print("[INIT] Starting GT POST (attached to ISE)...")
-        run.post_app = Application.get_instance(
-            application_type='gtpost',
-            port=port_post,
-            from_application=run.ise_app
-        )
+        run.ise_app, run.post_app = _gt_session.acquire(
+            port_ise, port_post,
+            lambda pi, pp: _open_gt_session(Application, pi, pp),
+            _close_gt_sessions, version=gt_version)
 
         # existing code uses "app" → point it to ISE
         run.app = run.ise_app
@@ -3309,6 +3813,11 @@ def run_model_generation(root_dir, comp_numbers, overwrite,
         # =============================
         total = 0
 
+        # The same folders the main loop skips must not be counted, or the
+        # progress bar never reaches 100 %.
+        def counted(names):
+            return [d for d in names if not d.startswith(SYSTEM_FOLDER_PREFIXES)]
+
         for current_root, dirs, files in os.walk(run.root_dir):
             for comp in comp_numbers:
                 comp_folder, _, _ = component_type_path(comp)
@@ -3320,13 +3829,13 @@ def run_model_generation(root_dir, comp_numbers, overwrite,
                         mass_flow_dir = os.path.join(current_root, "1_MassFlowSensor")
                         supplier_count = 0
                         if os.path.isdir(mass_flow_dir):
-                            supplier_count = sum(
-                                1 for d in os.listdir(mass_flow_dir)
+                            supplier_count = len(counted(
+                                d for d in os.listdir(mass_flow_dir)
                                 if os.path.isdir(os.path.join(mass_flow_dir, d))
-                            )
+                            ))
                         total += max(supplier_count, 1)
                     else:
-                        total += max(len(dirs), 1)
+                        total += max(len(counted(dirs)), 1)
 
         total = max(total, 1)
         current = 0
@@ -3372,7 +3881,7 @@ def run_model_generation(root_dir, comp_numbers, overwrite,
                         os.path.join("1_MassFlowSensor", d) for d in supplier_subnames
                     ]
 
-                invalid_folder_prefixes = ("97_", "98_", "99_")
+                invalid_folder_prefixes = SYSTEM_FOLDER_PREFIXES
 
                 for supplier_rel in effective_dirs:
 
@@ -3404,25 +3913,39 @@ def run_model_generation(root_dir, comp_numbers, overwrite,
                     # =============================
                     # RUN PIPELINE
                     # =============================
-                    creating_model_sequence(
-                        run,
-                        run.short_name,
-                        run.component_type,
-                        variable_mapping_path,
-                        port_post,
-                        progress_callback,
-                        current,
-                        total,
-                        delete_sim_files,
-                        port_ise,
-                        do_generation=do_generation,
-                        do_simulation=do_simulation
-                    )
+                    try:
+                        creating_model_sequence(
+                            run,
+                            run.short_name,
+                            run.component_type,
+                            variable_mapping_path,
+                            port_post,
+                            progress_callback,
+                            current,
+                            total,
+                            delete_sim_files,
+                            port_ise,
+                            do_generation=do_generation,
+                            do_simulation=do_simulation
+                        )
+                    except OperationCancelled:
+                        raise
+                    except Exception as e:
+                        # Backstop: creating_model_sequence isolates each
+                        # component itself; whatever still escapes costs only
+                        # this supplier, never the whole run.
+                        _component_failed(run, supplier_display, run.short_name, e,
+                                          supplier_level=True)
 
         return run.results
 
+    except BaseException as exc:
+        run_error = exc
+        raise
+
     finally:
-        # Always end the GT-ISE/GT-POST session — success or error — so
-        # it doesn't keep a license seat occupied when another tool
-        # (e.g. Write Results) starts its own GT-SUITE session next.
-        _close_gt_sessions(run.ise_app, run.post_app)
+        # The session stays up for the next run (one licence seat, ~30 s per
+        # start): only close the documents this run left open, so the next run
+        # starts clean. A connection failure drops the session instead. The apps
+        # are closed by release_gt_session() (window close / "Release GT licence").
+        _gt_session.end_of_run(_close_gt_sessions, run_error)

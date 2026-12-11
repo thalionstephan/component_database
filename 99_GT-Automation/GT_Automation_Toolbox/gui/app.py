@@ -11,6 +11,7 @@ from toolbox.config_loader import load_settings
 from toolbox.logging_setup import setup_logging
 from toolbox.progress import ProgressReporter, UiQueue
 
+from component_creation.core.component_creation_core import release_gt_session
 from gui import style
 from gui.tabs.component_tab import ComponentTab
 from gui.tabs.version_tab import VersionTab
@@ -81,6 +82,8 @@ class App:
 
         setup_logging(log_widget=self._log_panel, ui_queue=self.ui)
 
+        root.protocol("WM_DELETE_WINDOW", self._on_close)
+
     # ------------------------------------------------------------------
     # Interface used by tab modules
     # ------------------------------------------------------------------
@@ -121,6 +124,38 @@ class App:
                            rows())
 
     # ------------------------------------------------------------------
+
+    CLOSE_WAIT_MS = 20000      # how long a close waits for a running job to stop
+    _CLOSE_POLL_MS = 200
+
+    def _on_close(self) -> None:
+        """
+        Window close: free the GT licence, then destroy the window.
+
+        A job still running is cancelled and given up to CLOSE_WAIT_MS to end, polled
+        with `after` so the Tk thread never blocks; then the session is released
+        regardless (the worker is a daemon thread and dies with the process).
+        """
+        if self._running:
+            self.cancel()
+            self._close_waited = 0
+            self._poll_close()
+            return
+        self._release_and_destroy()
+
+    def _poll_close(self) -> None:
+        self._close_waited += self._CLOSE_POLL_MS
+        if self._running and self._close_waited < self.CLOSE_WAIT_MS:
+            self.root.after(self._CLOSE_POLL_MS, self._poll_close)
+        else:
+            self._release_and_destroy()
+
+    def _release_and_destroy(self) -> None:
+        try:
+            release_gt_session()
+        except Exception:
+            pass
+        self.root.destroy()
 
     def _clear_log(self) -> None:
         self._log_panel.configure(state="normal")

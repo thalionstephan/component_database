@@ -48,9 +48,9 @@ class TestLoadGtApi:
                             lambda *a, **k: config_loader.Settings(gt_version="v2099"))
         assert gt_session.load_gt_api().marker == "fake"
 
-    def test_default_setting_is_v2026(self):
+    def test_default_setting_is_v2027(self):
         from toolbox.config_loader import Settings
-        assert Settings().gt_version == "v2026"
+        assert Settings().gt_version == "v2027"
 
 
 class TestWaitForPort:

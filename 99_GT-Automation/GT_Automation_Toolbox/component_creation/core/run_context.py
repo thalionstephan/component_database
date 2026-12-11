@@ -34,6 +34,9 @@ class RunContext:
     units: Any = None
     unit_categories: Any = None
     results: List[dict] = field(default_factory=list)
+    # (handler name, part name, repr(error)) of every part handler that raised
+    # while the current model was built; reset per component.
+    part_errors: List[tuple] = field(default_factory=list)
 
     # per supplier / component
     root: Optional[str] = None

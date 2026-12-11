@@ -57,7 +57,7 @@ The GT Automation Toolbox is a Python desktop application (Tkinter GUI) that aut
 **Python dependencies:** `pywin32`, `numpy`, `pandas`, `openpyxl`, `pyyaml`, `py4j`, and for the Visualization tab `matplotlib`, `asammdf`, `mplcursors` (all pinned in `requirements.txt`; `mplcursors` is optional at run time, it only adds the hover read-out)  
 All other dependencies (`tkinter`, `tomllib`, `re`, `threading`, `logging`) are stdlib.
 
-`py4j` must match the gateway jar shipped with the GT-SUITE install it talks to — for GT-SUITE 2026 that is `py4j-0.10.9.7.jar` (in `%GTIHOME%\v2026\GTsuite\ext\libs\`), so pin `py4j==0.10.9.7`. `gtisoft` is **not** a pip package: it is loaded out of `%GTIHOME%\<gt_version>\GTsuite\ext\gtsuite.jar` by the one shared loader `toolbox.gt_session.load_gt_api()`, which every backend calls before using GT-SUITE (`gt_version` in `[gt_suite]`, default `v2026`; changed 2026-12-08, before that each backend appended a hardcoded `v2026` path itself). It therefore only requires a valid `GTIHOME` (a missing one raises `EnvironmentError` with a message) — never `pip install`. Only the standalone PID script (`controller_parameter_creation/`, hardcoded `v2025`; its repair waits for the owner's controller-to-parameter table) and the archived scripts in `write_results/Pipeline/00_Archive/` still build the path themselves.
+`py4j` must match the gateway jar shipped with the GT-SUITE install it talks to — for GT-SUITE 2027 that is `py4j-0.10.9.9.jar` (in `%GTIHOME%\v2027\GTsuite\ext\libs\`), so pin `py4j==0.10.9.9` (GT-SUITE 2026 shipped 0.10.9.7; switched to 2027 on 2026-12-11). `gtisoft` is **not** a pip package: it is loaded out of `%GTIHOME%\<gt_version>\GTsuite\ext\gtsuite.jar` by the one shared loader `toolbox.gt_session.load_gt_api()`, which every backend calls before using GT-SUITE (`gt_version` in `[gt_suite]`, default `v2027` since 2026-12-11, `v2026` before; changed 2026-12-08, before that each backend appended a hardcoded `v2026` path itself). It therefore only requires a valid `GTIHOME` (a missing one raises `EnvironmentError` with a message) — never `pip install`. Only the standalone PID script (`controller_parameter_creation/`, hardcoded `v2025`; its repair waits for the owner's controller-to-parameter table) and the archived scripts in `write_results/Pipeline/00_Archive/` still build the path themselves.
 
 Install the dependencies with `pip install -r requirements.txt` (generated from the working `.venv`; `gtisoft` is deliberately absent, see above).
 
@@ -91,7 +91,7 @@ glx_eol     = ""
 [gt_suite]
 port_ise    = 25333   # GT-ISE application port
 port_post   = 25335   # GT-POST application port
-gt_version  = "v2026" # version folder under %GTIHOME%; the jar is <GTIHOME>/<gt_version>/GTsuite/ext/gtsuite.jar
+gt_version  = "v2027" # version folder under %GTIHOME%; the jar is <GTIHOME>/<gt_version>/GTsuite/ext/gtsuite.jar
 
 [project]
 name         = "Nazara"
@@ -1310,6 +1310,15 @@ Per-change rationale lives inline in the sections above (search for the year-mon
 
 ### 2026-12
 
+**Component Creation — GT-SUITE v2027, check-valve smoothing, review and robustness fixes (2026-12-11)**
+
+- GT-SUITE v2027 is the default (`gt_version`, `py4j==0.10.9.9`). Templates saved by an older version are opened evolved (`toolbox.gt_session.open_template`, option `rec`, not renamed); GT-ISE writes the evolved template back over the same file, so the first run per type upgrades its templates. The standalone `.gtm` is pointed at the generated compound before it is saved (`point_subassemblies_to`), because v2027 refuses a model with a dangling reference; `RV_StandAlone.gtm`'s subassembly object was renamed `SubAssemblyExternal` like the other templates.
+- Check valves: TAU is the promoted parameter `TimeConstant` of `CV_Template-GTC.gtc`, filled from the sheet's "Valve Lift Time". The cracking step is smoothed (`smooth_cracking_step`): the zero-flow point moves to 80 % of the first flow point's Δp (never upwards) and 8 points on a monotone Hermite S-curve are inserted; every supplier point from the first flow point on is kept, and the raw table is used for verification.
+- One failing component no longer aborts the run: it is closed without saving, reported as `ERROR: …` in the results window and as `GENERAL ERROR` in the results workbook, and the run continues. A failed part handler (`make_safe_process` records it in `run.part_errors`) stops the save instead of leaving template values in a file named after the PDM. Δp/flow tables are checked before writing (`validate_flow_table`: equal length, finite, non-negative, flow strictly rising, Δp never falling).
+- Fixed: endless wait when a simulation's `.out` lacks the success line (now 600 s limit, stops on `.err`, cancel works); documents left open (simulation off, error paths); errors in postprocessing and runs without a result file now produce a result; stale values and colours in existing result rows; WD pipe diameters were never written (chosen by part name instead of object name); the standalone inlet pipe was written to the closed `.gtc`; NaN, `-` and DN cells written to GT; a ball-valve standalone was driven with the angle instead of the fully open command (SV 0/1, PV/BV 0/100 %); WD hysteresis was never routed (object `Hysteresis-1`); WD volume unit ignored; progress total counted system folders.
+- GUI (owner, 2026-12-11): one GT session per GUI instead of per run (`toolbox.gt_session.GTSessionCache`; reused while ports and version match and `app.version` answers; only documents are closed after a run). "Release GT licence" (next to Cancel) and closing the window close GT-ISE/GT-POST and free the single GTautomation licence, which a reused session otherwise holds. A "GT version" dropdown above the ISE port lists the installed `v20xx` folders under `%GTIHOME%` (default `gt_version`); a version change releases the session and re-imports `gtisoft` from that version's jar. A py4j mismatch (v2026 ships 0.10.9.7, the venv has 0.10.9.9) is logged as a warning, not blocked; untested against a running v2026.
+- Tests: 2397 passed (`test_gt_session_reuse.py`, `test_gt_version_select.py`, `tests/test_cv_smoothing.py`, `test_run_robustness.py`, `test_data_correctness.py`, `test_template_evolution.py`, `test_subassembly_reference.py`, `test_gui_runner_output.py`). Not yet run against GT-SUITE for all component types.
+
 **Write Results — sensors and pipes read without `Res-` parts (WP-10, 2026-12-08)**
 
 Sensor values come from the `SN_<name>` node and the sensed part (inlet end of a pipe chosen by the flow sign, no interpolation); the pipe table reads BoL from `BoL_100` and Max from the time traces with the D-WR-5 hold rule; component `Res-<short>` blocks are found inside `.gtc`/`.gtsub` as `<instance>%Res-<short>`; missing sensors are warned, listed and make the run `partial`; new `[write_results]` keys `pipe_max_ignore_first_s`, `pipe_max_min_hold_s`. Details under Tab 3, "Extraction without GT-SUITE".
@@ -1976,8 +1985,12 @@ Documented inline: GT-ISE/GT-POST session lifecycle (Component Creation, Write R
 | Guaranteed ownership of a launched GT-ISE | `_start_ise()` | The wait-for-port retry is a mitigation; `get_instance()` can still launch a second instance on a failed handshake, and an instance launched inside a call that raises cannot be closed from here. Needs the gateway launched and owned by this code (see Tab 1), validated on a GT-SUITE machine. |
 | Delete Files default selects every extension, `.gtsub` included | `delete_tab.py` | A confirmation now lists the counts, but the default itself is unchanged until the operator says whether pre-selecting `.gtsub` is intended. |
 | Snapshot baseline has no simulation results | `tests/snapshots/` | See the 2026-10 changelog entry. |
-| A redirected run needs `PYTHONUTF8=1` | `run_model_generation()` prints | The core prints `→`; with stdout redirected to a file Python uses cp1252 and the run dies on the first such print. The GUI is unaffected (log handler). |
+| A redirected run outside the GUI needs `PYTHONUTF8=1` | `run_model_generation()` prints | `gui_runner.py` switches stdout/stderr to UTF-8 since 2026-12-11; a script calling the core directly with redirected output still needs `PYTHONUTF8=1`. |
+| WD hysteresis output `Y2` | `process_hysteresis()`, `MappingWD` | Routing fixed 2026-12-11 (owner: rename in the handler): the handler answers the object `Hysteresis-1` and writes THRES1 = "Threshold close", THRES2 = "Threshold open" as `MappingWD` pairs them. `Y2` stays at the template value because its mapping row points at "Kondensat Nennweite" (a pipe size); needs a real source row. |
+| ~~Genuine ball valve drive signal~~ | `process_signal_generator()` | Fixed 2026-12-11 (owner: "recalculate from 100 % to 90°"): PV/BV get 100 % (NC) or 0 % (NO); the Gain equation `=open/100*angle` gives the stroke. |
+| F standalone template refers to `FT_Template-GTC.gtc` | `15_Sensor/1_MassFlowSensor/F_StandAlone.gtm` | Accepted by the owner (2026-12-11): the sensor is a filter-type pressure loss. The model carries an embedded copy, and the reference is re-pointed to the generated compound before saving. |
+| Supplier data refused by the table check | `CV_Gestra.xlsx` 2250 and 4736 (flow 411.3 at 200 mbar, likely 41.13); `CV_Nieruf.xlsx` CheckValveFromAirSupplyModule, DN25Intermediate and `FT_Schwer.xlsx` Archive-003.037.0002 (unmapped header labels); `F_Bosch.xlsx` 2285 (no rows) | These components are reported as ERROR and not saved until the sheets are fixed. |
 
 ---
 
-*Last updated: 2026-12-09*
+*Last updated: 2026-12-11*

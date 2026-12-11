@@ -32,7 +32,7 @@ _PID_NUM     = "00"
 
 _PIPING_SW_EXE = r"C:/Program Files/SOLIDWORKS Corp/SOLIDWORKS/SLDWORKS.exe"
 _PIPING_PORT   = 25125
-_GT_VERSION    = "v2026"
+_GT_VERSION    = "v2027"
 
 
 @dataclass
